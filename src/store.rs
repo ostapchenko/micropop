@@ -1,0 +1,1057 @@
+//! History and settings in an `SQLite` database, and the thread that serves it.
+
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::dictation::Status;
+use crate::settings::Settings;
+
+/// How many entries a History page holds.
+const PAGE_SIZE: u32 = 20;
+
+/// The key of the one row that holds all of [`Settings`].
+const SETTINGS_KEY: &str = "settings";
+
+/// Each step brings the database one version further. Never edit a released step.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE dictations (
+        id INTEGER PRIMARY KEY,
+        created_ms INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        text TEXT NOT NULL
+    );
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"];
+
+/// Why the history database could not do its work.
+///
+/// No variant may carry dictated text or setting values.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The database folder or file could not be prepared.
+    Io(io::Error),
+    /// `SQLite` reported an error.
+    Database(rusqlite::Error),
+    /// The database has a version this Micropop does not know.
+    UnknownVersion,
+    /// An entry has a status this Micropop does not know.
+    UnknownStatus,
+    /// The settings could not be converted to or from JSON.
+    // The JSON error is not kept, because its message can quote the values.
+    Settings,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "could not prepare the history file: {error}"),
+            Self::Database(error) => write!(f, "the history database failed: {error}"),
+            Self::UnknownVersion => {
+                f.write_str("the history database is from a different version of Micropop")
+            }
+            Self::UnknownStatus => f.write_str("a history entry has an unknown status"),
+            Self::Settings => f.write_str("the saved settings could not be read or written"),
+        }
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Database(error) => Some(error),
+            Self::UnknownVersion | Self::UnknownStatus | Self::Settings => None,
+        }
+    }
+}
+
+impl From<io::Error> for StoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// One dictation in History.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Identifies the entry for updates and deletion.
+    pub id: i64,
+    /// When the dictation started, in milliseconds since the Unix epoch.
+    pub created_ms: i64,
+    /// How the dictation ended.
+    pub status: Status,
+    /// The dictated text.
+    pub text: String,
+}
+
+impl fmt::Debug for Entry {
+    /// Leaves out the text, which must not end up in a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Entry")
+            .field("id", &self.id)
+            .field("created_ms", &self.created_ms)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One page of History, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// The entries on this page.
+    pub entries: Vec<Entry>,
+    /// The number of this page, starting at 0.
+    pub page: usize,
+    /// How many pages there are; at least 1.
+    pub pages: usize,
+}
+
+/// The open history database.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens or creates the database, readable only by this account.
+    ///
+    /// Entries still in progress are marked as failed: only one Micropop runs
+    /// at a time, so they are left over from one that stopped unexpectedly.
+    ///
+    /// # Errors
+    /// If the file cannot be prepared or read, or has an unknown version.
+    pub fn open(path: &Path) -> Result<Store, StoreError> {
+        make_private(path)?;
+        let mut conn = Connection::open(path)?;
+        // First, so that what a migration removes is overwritten too.
+        conn.pragma_update(None, "secure_delete", true)?;
+        migrate(&mut conn, MIGRATIONS)?;
+        conn.execute(
+            "UPDATE dictations SET status = ?1 WHERE status = ?2",
+            [status_name(Status::Failed), status_name(Status::InProgress)],
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Adds an in-progress entry and returns its ID.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn create_dictation(&mut self, created_ms: i64, text: &str) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO dictations (created_ms, status, text) VALUES (?1, ?2, ?3)",
+            params![created_ms, status_name(Status::InProgress), text],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Replaces an entry's text and status; a deleted entry stays deleted.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn update_dictation(
+        &mut self,
+        id: i64,
+        text: &str,
+        status: Status,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE dictations SET text = ?2, status = ?3 WHERE id = ?1",
+            params![id, text, status_name(status)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns a page of finished entries; past the end gives the last page.
+    ///
+    /// # Errors
+    /// If the database cannot be read or holds an unknown status.
+    pub fn dictations(&self, page: usize) -> Result<Page, StoreError> {
+        let hidden = status_name(Status::InProgress);
+        let count: u32 = self.conn.query_row(
+            "SELECT COUNT(*) FROM dictations WHERE status != ?1",
+            [hidden],
+            |row| row.get(0),
+        )?;
+        let pages = count.div_ceil(PAGE_SIZE).max(1);
+        let page = u32::try_from(page).map_or(pages - 1, |page| page.min(pages - 1));
+        let mut query = self.conn.prepare(
+            "SELECT id, created_ms, status, text FROM dictations WHERE status != ?1
+             ORDER BY created_ms DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let entries = query
+            .query_and_then(
+                params![hidden, PAGE_SIZE, i64::from(page) * i64::from(PAGE_SIZE)],
+                read_entry,
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok(Page {
+            entries,
+            page: page as usize,
+            pages: pages as usize,
+        })
+    }
+
+    fn has_dictation(&self, id: i64) -> Result<bool, StoreError> {
+        let found = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM dictations WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// Removes one entry.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn delete_dictation(&mut self, id: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM dictations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Removes every entry except those in progress.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn clear_dictations(&mut self) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM dictations WHERE status != ?1",
+            [status_name(Status::InProgress)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the saved settings, or the defaults if none were saved.
+    ///
+    /// # Errors
+    /// If the database cannot be read or the saved settings are not valid.
+    pub fn load_settings(&self) -> Result<Settings, StoreError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [SETTINGS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => serde_json::from_str(&json).map_err(|_| StoreError::Settings),
+            None => Ok(Settings::default()),
+        }
+    }
+
+    /// Replaces the saved settings.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn save_settings(&mut self, s: &Settings) -> Result<(), StoreError> {
+        let json = serde_json::to_string(s).map_err(|_| StoreError::Settings)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [SETTINGS_KEY, &json],
+        )?;
+        Ok(())
+    }
+}
+
+/// The History entry of one dictation, created by its first save.
+///
+/// Its ID is known only on the thread that uses the [`Store`], so saves queued one after
+/// another reach the same entry in order, without anyone waiting for the ID.
+#[derive(Clone)]
+pub struct DictationEntry {
+    created_ms: i64,
+    /// `None` until the entry exists, and again once the next save must create another.
+    id: Arc<Mutex<Option<i64>>>,
+}
+
+impl DictationEntry {
+    /// The entry of a dictation started at this time; nothing is written yet.
+    #[must_use]
+    pub fn new(started: SystemTime) -> Self {
+        let since_epoch = started.duration_since(UNIX_EPOCH).unwrap_or_default();
+        Self {
+            created_ms: i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX),
+            id: Arc::default(),
+        }
+    }
+
+    /// Writes the dictation, creating the entry if there is none. An entry deleted from History
+    /// stays deleted.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn save(&self, store: &mut Store, text: &str, status: Status) -> Result<(), StoreError> {
+        let mut id = self.id();
+        let id = match *id {
+            Some(id) => id,
+            None => *id.insert(store.create_dictation(self.created_ms, text)?),
+        };
+        store.update_dictation(id, text, status)
+    }
+
+    /// Removes the entry if there is one; a later save creates another.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn discard(&self, store: &mut Store) -> Result<(), StoreError> {
+        let mut id = self.id();
+        if let Some(created) = *id {
+            store.delete_dictation(created)?;
+            *id = None;
+        }
+        Ok(())
+    }
+
+    /// Notes that the owner has changed the text, so that it is saved again even if the entry
+    /// was deleted from History before.
+    ///
+    /// # Errors
+    /// If the database cannot be read.
+    pub fn edited(&self, store: &Store) -> Result<(), StoreError> {
+        let mut id = self.id();
+        if let Some(created) = *id
+            && !store.has_dictation(created)?
+        {
+            *id = None;
+        }
+        Ok(())
+    }
+
+    fn id(&self) -> MutexGuard<'_, Option<i64>> {
+        // It only ever holds a finished value, so a panic elsewhere does not spoil it.
+        self.id.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Restricts the database folder and file to this account before anything is
+/// written. `SQLite` gives its journal the same mode as the database file.
+fn make_private(path: &Path) -> Result<(), StoreError> {
+    if let Some(folder) = path.parent() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
+        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
+    }
+    // Created here so that `SQLite` never creates it with a looser mode.
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Applies the steps the database has not had yet, all or none.
+fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    let transaction = conn.transaction()?;
+    let mut version: i64 =
+        transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let applied = usize::try_from(version)
+        .ok()
+        .filter(|&applied| applied <= migrations.len())
+        .ok_or(StoreError::UnknownVersion)?;
+    for step in migrations.iter().skip(applied) {
+        transaction.execute_batch(step)?;
+        version += 1;
+    }
+    transaction.pragma_update(None, "user_version", version)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// The text a status is saved as.
+fn status_name(status: Status) -> &'static str {
+    match status {
+        Status::InProgress => "in_progress",
+        Status::Completed => "completed",
+        Status::Canceled => "canceled",
+        Status::Failed => "failed",
+    }
+}
+
+fn read_entry(row: &Row<'_>) -> Result<Entry, StoreError> {
+    let name: String = row.get(2)?;
+    let status = [
+        Status::InProgress,
+        Status::Completed,
+        Status::Canceled,
+        Status::Failed,
+    ]
+    .into_iter()
+    .find(|&status| status_name(status) == name)
+    .ok_or(StoreError::UnknownStatus)?;
+    Ok(Entry {
+        id: row.get(0)?,
+        created_ms: row.get(1)?,
+        status,
+        text: row.get(3)?,
+    })
+}
+
+type Job = Box<dyn FnOnce(Result<&mut Store, StoreError>) + Send>;
+
+/// Owns the [`Store`] on a thread of its own and runs jobs there in order.
+pub struct StoreWorker {
+    // Both are `Some` until the worker is dropped.
+    jobs: Option<Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StoreWorker {
+    /// Starts the thread; the database is opened for the first job.
+    ///
+    /// If it cannot be opened, that job gets the error and the next one tries
+    /// again, so each failure is reported and a passing one is recovered from.
+    #[must_use]
+    pub fn start(path: PathBuf) -> StoreWorker {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let thread = thread::spawn(move || {
+            let mut store = None;
+            for job in queue {
+                job(match &mut store {
+                    Some(store) => Ok(store),
+                    closed @ None => Store::open(&path).map(|opened| closed.insert(opened)),
+                });
+            }
+        });
+        Self {
+            jobs: Some(jobs),
+            thread: Some(thread),
+        }
+    }
+
+    /// Queues `job`; `done` then receives its result on the worker thread.
+    pub fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
+        done: impl FnOnce(Result<T, StoreError>) + Send + 'static,
+    ) {
+        self.send(Box::new(move |store| done(store.and_then(job))));
+    }
+
+    /// Waits until the jobs queued so far are done.
+    pub fn flush(&self) {
+        let (reached, wait) = mpsc::channel();
+        self.send(Box::new(move |_| {
+            // Fails only if nobody is waiting any more.
+            let _ = reached.send(());
+        }));
+        // Fails only if the thread has stopped. `send` reports that, unless a job queued before
+        // this one has just panicked, which prints a message of its own.
+        let _ = wait.recv();
+    }
+
+    fn send(&self, job: Job) {
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if !sent {
+            eprintln!("Micropop's storage thread has stopped");
+        }
+    }
+}
+
+impl Drop for StoreWorker {
+    fn drop(&mut self) {
+        // Closing the channel lets the thread finish the queue and end.
+        self.jobs = None;
+        if self
+            .thread
+            .take()
+            .is_some_and(|thread| thread.join().is_err())
+        {
+            eprintln!("Micropop's storage thread stopped unexpectedly");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::microphones::Device;
+
+    /// A temporary folder and the database path inside it, two levels down.
+    fn scratch() -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Micropop").join("history.sqlite");
+        (dir, path)
+    }
+
+    fn open() -> (TempDir, PathBuf, Store) {
+        let (dir, path) = scratch();
+        let store = Store::open(&path).unwrap();
+        (dir, path, store)
+    }
+
+    fn add(store: &mut Store, created_ms: i64, text: &str, status: Status) -> i64 {
+        let id = store.create_dictation(created_ms, text).unwrap();
+        store.update_dictation(id, text, status).unwrap();
+        id
+    }
+
+    fn texts(page: &Page) -> Vec<&str> {
+        page.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn save_raw_settings(store: &Store, json: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('settings', ?1)",
+                [json],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn history_is_split_into_pages_of_twenty_newest_first() {
+        let (_dir, _path, mut store) = open();
+        for n in 0..45 {
+            add(&mut store, n, &n.to_string(), Status::Completed);
+        }
+
+        let pages: Vec<Page> = (0..3).map(|n| store.dictations(n).unwrap()).collect();
+
+        let sizes: Vec<usize> = pages.iter().map(|p| p.entries.len()).collect();
+        assert_eq!(sizes, [20, 20, 5]);
+        assert!(pages.iter().all(|p| p.pages == 3));
+        assert_eq!(pages[1].page, 1);
+        let created: Vec<i64> = pages
+            .iter()
+            .flat_map(|p| p.entries.iter().map(|e| e.created_ms))
+            .collect();
+        assert_eq!(created, (0..45).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn newest_is_decided_by_creation_time_then_id() {
+        let (_dir, _path, mut store) = open();
+        add(&mut store, 2, "late", Status::Completed);
+        add(&mut store, 1, "early", Status::Completed);
+        add(&mut store, 2, "late, added last", Status::Completed);
+
+        let page = store.dictations(0).unwrap();
+
+        assert_eq!(texts(&page), ["late, added last", "late", "early"]);
+    }
+
+    #[test]
+    fn a_page_past_the_end_gives_the_last_page() {
+        let (_dir, _path, mut store) = open();
+        for n in 0..21 {
+            add(&mut store, n, &n.to_string(), Status::Completed);
+        }
+
+        let page = store.dictations(usize::MAX).unwrap();
+
+        assert_eq!((page.page, page.pages), (1, 2));
+        assert_eq!(texts(&page), ["0"]);
+    }
+
+    #[test]
+    fn empty_history_has_one_page() {
+        let (_dir, _path, store) = open();
+
+        let page = store.dictations(0).unwrap();
+
+        assert_eq!((page.page, page.pages), (0, 1));
+        assert_eq!(page.entries, []);
+    }
+
+    #[test]
+    fn an_update_replaces_text_and_status() {
+        let (_dir, _path, mut store) = open();
+        for status in [Status::Completed, Status::Canceled, Status::Failed] {
+            let id = store.create_dictation(7, "draft").unwrap();
+            store.update_dictation(id, "final", status).unwrap();
+
+            let entry = store.dictations(0).unwrap().entries.remove(0);
+
+            let expected = Entry {
+                id,
+                created_ms: 7,
+                status,
+                text: "final".into(),
+            };
+            assert_eq!(entry, expected);
+            store.delete_dictation(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn in_progress_entries_are_hidden_and_survive_clearing() {
+        let (_dir, _path, mut store) = open();
+        add(&mut store, 1, "done", Status::Completed);
+        let id = store.create_dictation(2, "live").unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["done"]);
+        store.clear_dictations().unwrap();
+        assert_eq!(store.dictations(0).unwrap().entries, []);
+
+        store
+            .update_dictation(id, "live", Status::Completed)
+            .unwrap();
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["live"]);
+    }
+
+    #[test]
+    fn reopening_marks_unfinished_entries_as_failed() {
+        let (_dir, path, mut store) = open();
+        store.create_dictation(1, "cut off").unwrap();
+        drop(store);
+
+        let page = Store::open(&path).unwrap().dictations(0).unwrap();
+
+        assert_eq!(texts(&page), ["cut off"]);
+        assert_eq!(page.entries[0].status, Status::Failed);
+    }
+
+    #[test]
+    fn delete_removes_only_that_entry() {
+        let (_dir, _path, mut store) = open();
+        let first = add(&mut store, 1, "first", Status::Completed);
+        add(&mut store, 2, "second", Status::Completed);
+
+        store.delete_dictation(first).unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["second"]);
+    }
+
+    #[test]
+    fn deleted_text_is_overwritten_in_the_file() {
+        let (_dir, path, mut store) = open();
+        let secret = "zebra-quartz-".repeat(8);
+        let id = add(&mut store, 1, &secret, Status::Completed);
+        let holds_secret = || {
+            let bytes = fs::read(&path).unwrap();
+            bytes.windows(secret.len()).any(|w| w == secret.as_bytes())
+        };
+        assert!(holds_secret());
+
+        store.delete_dictation(id).unwrap();
+
+        assert!(!holds_secret());
+    }
+
+    #[test]
+    fn an_unknown_saved_status_is_an_error() {
+        let (_dir, _path, store) = open();
+        store
+            .conn
+            .execute(
+                "INSERT INTO dictations (created_ms, status, text) VALUES (1, 'paused', 'words')",
+                [],
+            )
+            .unwrap();
+
+        let error = store.dictations(0).unwrap_err();
+
+        assert!(matches!(error, StoreError::UnknownStatus), "{error:?}");
+        assert!(!error.to_string().contains("words"));
+    }
+
+    #[test]
+    fn the_folder_and_file_are_private() {
+        let (_dir, path, _store) = open();
+
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn a_loose_folder_and_file_are_tightened() {
+        let (_dir, path, store) = open();
+        drop(store);
+        set_mode(path.parent().unwrap(), 0o755);
+        set_mode(&path, 0o644);
+
+        let _store = Store::open(&path).unwrap();
+
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn the_journal_is_private() {
+        let (_dir, path, store) = open();
+        store
+            .conn
+            .execute_batch(
+                "BEGIN; INSERT INTO dictations (created_ms, status, text) VALUES (1, 'failed', 'x')",
+            )
+            .unwrap();
+
+        assert_eq!(mode(&path.with_file_name("history.sqlite-journal")), 0o600);
+    }
+
+    #[test]
+    fn missing_settings_give_the_defaults() {
+        let (_dir, _path, store) = open();
+
+        let settings = store.load_settings().unwrap();
+
+        let shortcuts = BTreeMap::from([("dictation".into(), "ctrl+shift+KeyM".into())]);
+        assert_eq!(settings.shortcuts, shortcuts);
+        assert_eq!(settings.stt, "deepgram");
+        assert!(settings.options.is_empty());
+    }
+
+    #[test]
+    fn saved_settings_survive_reopening() {
+        let (_dir, path, mut store) = open();
+        let mut settings = Settings {
+            stt: "other".into(),
+            ..Settings::default()
+        };
+        let values = BTreeMap::from([("language".into(), vec!["en".into(), "uk".into()])]);
+        settings.options.insert("stt.deepgram".into(), values);
+        settings.microphone = Some(Device {
+            id: "usb-1".into(),
+            name: "Headset".into(),
+        });
+        store.save_settings(&Settings::default()).unwrap();
+        store.save_settings(&settings).unwrap();
+        drop(store);
+
+        let loaded = Store::open(&path).unwrap().load_settings().unwrap();
+
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn unknown_settings_fields_are_tolerated() {
+        let (_dir, _path, store) = open();
+        save_raw_settings(
+            &store,
+            r#"{"shortcuts":{},"stt":"deepgram","options":{},"theme":"dark"}"#,
+        );
+
+        assert_eq!(store.load_settings().unwrap().stt, "deepgram");
+    }
+
+    #[test]
+    fn settings_from_before_microphones_could_be_chosen_still_load() {
+        let (_dir, _path, store) = open();
+        save_raw_settings(&store, r#"{"shortcuts":{},"stt":"other","options":{}}"#);
+
+        let loaded = store.load_settings().unwrap();
+
+        assert_eq!((loaded.stt.as_str(), loaded.microphone), ("other", None));
+    }
+
+    #[test]
+    fn unreadable_settings_are_an_error_that_hides_the_values() {
+        let (_dir, _path, store) = open();
+        save_raw_settings(&store, r#"{"shortcuts":"hunter2","stt":"x","options":{}}"#);
+
+        let error = store.load_settings().unwrap_err();
+
+        assert!(matches!(error, StoreError::Settings), "{error:?}");
+        assert!(!format!("{error} {error:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn a_new_file_has_version_one() {
+        let (_dir, _path, store) = open();
+
+        assert_eq!(version(&store.conn), 1);
+    }
+
+    #[test]
+    fn a_newer_file_is_refused_and_left_unchanged() {
+        let (_dir, path, store) = open();
+        store.conn.pragma_update(None, "user_version", 2).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO dictations (created_ms, status, text) VALUES (1, 'in_progress', 'x')",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let before = fs::read(&path).unwrap();
+
+        let error = Store::open(&path).err().unwrap();
+
+        assert!(matches!(error, StoreError::UnknownVersion), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn only_missing_migrations_are_applied() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &["CREATE TABLE a (x)"]).unwrap();
+
+        migrate(&mut conn, &["CREATE TABLE a (x)", "CREATE TABLE b (x)"]).unwrap();
+
+        assert_eq!(version(&conn), 2);
+        assert!(conn.table_exists(None, "b").unwrap());
+    }
+
+    #[test]
+    fn a_failed_migration_changes_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+
+        let result = migrate(&mut conn, &["CREATE TABLE a (x)", "not sql"]);
+
+        assert!(result.is_err());
+        assert_eq!(version(&conn), 0);
+        assert!(!conn.table_exists(None, "a").unwrap());
+    }
+
+    #[test]
+    fn worker_jobs_run_in_order_off_the_calling_thread() {
+        let (_dir, path) = scratch();
+        let worker = StoreWorker::start(path);
+        let (results, received) = mpsc::channel();
+        for n in 0..3 {
+            let results = results.clone();
+            worker.run(
+                move |store| store.create_dictation(n, "x"),
+                move |id| results.send((id.unwrap(), thread::current().id())).unwrap(),
+            );
+        }
+
+        for expected in 1..=3 {
+            let (id, thread_id) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(id, expected);
+            assert_ne!(thread_id, thread::current().id());
+        }
+    }
+
+    /// Queues a job slow enough to still be running when the caller carries on.
+    fn run_slow_job(worker: &StoreWorker) -> Arc<AtomicBool> {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        worker.run(
+            |_| {
+                thread::sleep(Duration::from_millis(50));
+                Ok(())
+            },
+            move |_| flag.store(true, Ordering::SeqCst),
+        );
+        finished
+    }
+
+    #[test]
+    fn flush_waits_for_queued_jobs() {
+        let (_dir, path) = scratch();
+        let worker = StoreWorker::start(path);
+        let finished = run_slow_job(&worker);
+
+        worker.flush();
+
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dropping_the_worker_finishes_queued_jobs() {
+        let (_dir, path) = scratch();
+        let worker = StoreWorker::start(path);
+        let finished = run_slow_job(&worker);
+
+        drop(worker);
+
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_database_that_cannot_open_fails_every_job_until_it_can() {
+        let (_dir, path) = scratch();
+        let folder = path.parent().unwrap();
+        fs::write(folder, "a file where the folder belongs").unwrap();
+        let worker = StoreWorker::start(path.clone());
+        let (results, received) = mpsc::channel();
+        let load = || {
+            let results = results.clone();
+            worker.run(
+                |store| store.load_settings(),
+                move |result| results.send(result).unwrap(),
+            );
+            received.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+
+        assert!(matches!(load(), Err(StoreError::Io(_))));
+        assert!(matches!(load(), Err(StoreError::Io(_))));
+        fs::remove_file(folder).unwrap();
+        assert_eq!(load().unwrap(), Settings::default());
+    }
+
+    /// Queues a write of `entry` that must succeed.
+    fn queue(
+        worker: &StoreWorker,
+        entry: &DictationEntry,
+        write: impl FnOnce(&DictationEntry, &mut Store) -> Result<(), StoreError> + Send + 'static,
+    ) {
+        let entry = entry.clone();
+        worker.run(
+            move |store| write(&entry, store),
+            |written| written.unwrap(),
+        );
+    }
+
+    /// Every finished entry once the worker is done, newest first.
+    fn finished_entries(worker: StoreWorker, path: &Path) -> Vec<Entry> {
+        drop(worker);
+        Store::open(path).unwrap().dictations(0).unwrap().entries
+    }
+
+    #[test]
+    fn saves_queued_before_the_entry_exists_reach_the_same_entry_in_order() {
+        let (_dir, path) = scratch();
+        let worker = StoreWorker::start(path.clone());
+        let entry = DictationEntry::new(UNIX_EPOCH + Duration::from_millis(1_234));
+        run_slow_job(&worker);
+
+        queue(&worker, &entry, |entry, store| {
+            entry.save(store, "one", Status::InProgress)
+        });
+        queue(&worker, &entry, |entry, store| {
+            entry.save(store, "one two", Status::InProgress)
+        });
+        queue(&worker, &entry, |entry, store| {
+            entry.save(store, "one two three", Status::Completed)
+        });
+
+        let entries = finished_entries(worker, &path);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "one two three");
+        assert_eq!(entries[0].status, Status::Completed);
+        assert_eq!(entries[0].created_ms, 1_234);
+    }
+
+    #[test]
+    fn a_discard_queued_before_the_entry_exists_removes_it() {
+        let (_dir, path) = scratch();
+        let worker = StoreWorker::start(path.clone());
+        let entry = DictationEntry::new(UNIX_EPOCH);
+        run_slow_job(&worker);
+
+        queue(&worker, &entry, |entry, store| {
+            entry.save(store, "uh", Status::Canceled)
+        });
+        queue(&worker, &entry, DictationEntry::discard);
+        queue(&worker, &entry, DictationEntry::discard);
+
+        assert_eq!(finished_entries(worker, &path), []);
+    }
+
+    #[test]
+    fn a_save_after_a_discard_creates_the_entry_again() {
+        let (_dir, _path, mut store) = open();
+        let entry = DictationEntry::new(UNIX_EPOCH);
+        entry.save(&mut store, "uh", Status::Canceled).unwrap();
+        entry.discard(&mut store).unwrap();
+
+        entry.save(&mut store, "typed", Status::Failed).unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["typed"]);
+    }
+
+    #[test]
+    fn a_dictation_deleted_from_history_stays_deleted_when_it_is_saved_again() {
+        let (_dir, _path, mut store) = open();
+        let entry = DictationEntry::new(UNIX_EPOCH);
+        entry.save(&mut store, "one", Status::Completed).unwrap();
+        // An edit made before the deletion does not bring the text back either.
+        entry.edited(&store).unwrap();
+        store.clear_dictations().unwrap();
+
+        entry
+            .save(&mut store, "one, edited", Status::Completed)
+            .unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), [""; 0]);
+    }
+
+    #[test]
+    fn a_dictation_edited_after_it_was_deleted_is_saved_as_a_new_entry() {
+        let (_dir, _path, mut store) = open();
+        let entry = DictationEntry::new(UNIX_EPOCH);
+        entry.save(&mut store, "one", Status::Completed).unwrap();
+        store.clear_dictations().unwrap();
+
+        entry.edited(&store).unwrap();
+        assert_eq!(texts(&store.dictations(0).unwrap()), [""; 0]);
+        entry.save(&mut store, "two", Status::Completed).unwrap();
+        entry.edited(&store).unwrap();
+        entry.save(&mut store, "two!", Status::Completed).unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["two!"]);
+    }
+
+    #[test]
+    fn debug_output_of_an_entry_hides_the_text() {
+        let entry = Entry {
+            id: 1,
+            created_ms: 2,
+            status: Status::Completed,
+            text: "private words".into(),
+        };
+        let page = Page {
+            entries: vec![entry],
+            page: 0,
+            pages: 1,
+        };
+        assert!(!format!("{page:?}").contains("private"));
+    }
+
+    #[test]
+    fn an_entry_that_could_not_be_created_is_created_by_the_next_save() {
+        let (_dir, _path, mut store) = open();
+        let entry = DictationEntry::new(UNIX_EPOCH);
+        store.conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(entry.save(&mut store, "one", Status::InProgress).is_err());
+        store.conn.pragma_update(None, "query_only", false).unwrap();
+
+        entry
+            .save(&mut store, "one two", Status::Completed)
+            .unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["one two"]);
+    }
+}

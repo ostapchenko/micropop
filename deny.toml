@@ -1,0 +1,15 @@
+# Only what is built for the Mac is checked for advisories. The lockfile also
+# holds crates for other systems, such as keyring's D-Bus backend, which are
+# never compiled into the app.
+[graph]
+targets = ["aarch64-apple-darwin"]
+
+# Known vulnerabilities are always denied.
+[advisories]
+version = 2
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

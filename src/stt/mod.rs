@@ -1,0 +1,88 @@
+//! Speech-to-text services.
+
+pub mod deepgram;
+
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::secrets::ApiKey;
+use crate::services::{Failure, OptionSpec};
+use crate::settings::OptionValues;
+
+/// What a speech-to-text session reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SttEvent {
+    /// The service is connected and taking audio.
+    Ready,
+    /// The current phrase so far; a later event replaces it.
+    Interim(String),
+    /// A phrase that will not change any more.
+    Final(String),
+    /// Every result has arrived.
+    Finished,
+    /// The connection ended after the last audio, but the service did not say that every result
+    /// had arrived.
+    CutOff,
+    /// The session ended with an error.
+    Failed(Failure),
+}
+
+/// What a speech-to-text session is given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// 16 kHz mono audio.
+    Audio(Vec<i16>),
+    /// No more audio is coming; send the last results.
+    Finish,
+}
+
+/// A session in progress. Dropping it cancels the session.
+pub struct Running {
+    /// Where the audio goes. Dropping only this finishes the session.
+    pub input: mpsc::Sender<Input>,
+    /// Never sent to: the session stops when this is dropped.
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Running {
+    /// The handle to a session that stops when `cancel` is dropped.
+    #[must_use]
+    pub fn new(input: mpsc::Sender<Input>, cancel: oneshot::Sender<()>) -> Self {
+        Self {
+            input,
+            _cancel: cancel,
+        }
+    }
+}
+
+/// A speech-to-text service.
+pub trait SttService: Send + Sync {
+    /// The name it is saved under.
+    fn id(&self) -> &'static str;
+
+    /// The name on screen.
+    fn name(&self) -> &'static str;
+
+    /// What can be chosen in Settings.
+    fn options(&self) -> &'static [OptionSpec];
+
+    /// Finds out whether the service accepts the key. Must be polled on a tokio runtime.
+    fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>>;
+
+    /// Starts a session on `rt`. `on_event` is called from the session's task, in order.
+    fn start(
+        &self,
+        rt: &tokio::runtime::Handle,
+        key: ApiKey,
+        options: &OptionValues,
+        on_event: Box<dyn Fn(SttEvent) + Send>,
+    ) -> Running;
+}
+
+/// Every speech-to-text service.
+#[must_use]
+pub fn all() -> Vec<Arc<dyn SttService>> {
+    vec![Arc::new(deepgram::Deepgram::default())]
+}
