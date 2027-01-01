@@ -6,7 +6,6 @@ use objc2_foundation::NSString;
 
 pub(super) mod button;
 pub(super) mod card;
-pub(super) mod chips;
 pub(super) mod color;
 pub(super) mod field;
 pub(super) mod icon;
@@ -16,6 +15,7 @@ pub(super) mod logo;
 pub(super) mod motion;
 pub(super) mod notice;
 pub(super) mod panel;
+pub(super) mod pick_list;
 pub(super) mod picker;
 pub(super) mod rich_text;
 pub(super) mod sortable;

@@ -6,134 +6,100 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::NSStackView;
 
-use super::controls::{Send, menu};
-use crate::services::{Choice, Mode, ModeText, OptionKind, OptionSpec};
+use super::controls::Send;
+use crate::services::{Choice, Mode, ModeText, OptionSpec};
 use crate::settings_model::{Action, AudioAction, OptionView};
 use crate::ui::components::card::{entry, hint, row};
-use crate::ui::components::chips::Chips;
 use crate::ui::components::label::Label;
+use crate::ui::components::layout::column;
+use crate::ui::components::pick_list::{PickList, Picked};
 use crate::ui::components::picker::Picker;
 
 /// The controls for one option of a service.
 pub(super) struct OptionRow {
     pub(super) spec: &'static OptionSpec,
     pub(super) view: Retained<NSStackView>,
-    controls: OptionControls,
-}
-
-enum OptionControls {
-    One(Picker<Action>),
-    UpTo {
-        /// The ways to use the choices.
-        mode: Picker<Mode>,
-        /// What is said about each of them.
-        texts: Vec<(Mode, ModeText)>,
-        help: Label,
-        /// Shown only while picking.
-        chips: Box<Chips<&'static str>>,
-        max: usize,
-    },
+    /// The ways to use the choices.
+    mode: Picker<Mode>,
+    /// What is said about each of them.
+    texts: Vec<(Mode, ModeText)>,
+    help: Label,
+    /// In place of the list while it is empty.
+    empty: Label,
+    /// Shown only while picking, as is the menu that adds to it.
+    list: PickList<&'static str>,
 }
 
 impl OptionRow {
     pub(super) fn new(mtm: MainThreadMarker, spec: &'static OptionSpec, send: &Send) -> Self {
         let help = hint(mtm, spec.help);
-        let (controls, view) = match spec.kind {
-            OptionKind::One => {
-                let menu = menu(mtm, send, spec.label);
-                let choice = entry(mtm, Label::new(mtm, spec.label).view(), &[menu.view()]);
-                let view = row(mtm, &[&choice, help.view()]);
-                (OptionControls::One(menu), view)
+        let option = spec.id;
+        let mode = Picker::new(mtm, spec.label, {
+            let send = Rc::clone(send);
+            move |mode| send(Action::Audio(start(option, mode)))
+        });
+        let list = PickList::new(mtm, &format!("Add to {}", spec.label), {
+            let send = Rc::clone(send);
+            move |picked| {
+                send(Action::Audio(match picked {
+                    Picked::Added(value) => AudioAction::Pick { option, value },
+                    Picked::Removed(value) => AudioAction::Unpick { option, value },
+                    Picked::Moved(value, to) => AudioAction::Move { option, value, to },
+                }));
             }
-            OptionKind::UpTo {
-                max,
-                none,
-                together,
-                one_at_a_time,
-            } => {
-                let option = spec.id;
-                let mode = Picker::new(mtm, spec.label, {
-                    let send = Rc::clone(send);
-                    move |mode| send(Action::Audio(start(option, mode)))
-                });
-                let adds = Rc::clone(send);
-                let removes = Rc::clone(send);
-                let chips = Chips::new(
-                    mtm,
-                    &format!("Add to {}", spec.label),
-                    move |value| adds(Action::Audio(AudioAction::Pick { option, value })),
-                    move |value| removes(Action::Audio(AudioAction::Unpick { option, value })),
-                );
-                let way = entry(mtm, Label::new(mtm, spec.label).view(), &[mode.view()]);
-                let view = row(mtm, &[&way, help.view(), chips.view()]);
-                let controls = OptionControls::UpTo {
-                    mode,
-                    texts: [
-                        (Mode::None, Some(none)),
-                        (Mode::Together, together),
-                        (Mode::OneAtATime, Some(one_at_a_time)),
-                    ]
-                    .into_iter()
-                    .filter_map(|(mode, text)| Some((mode, text?)))
-                    .collect(),
-                    help,
-                    chips: Box::new(chips),
-                    max,
-                };
-                (controls, view)
-            }
-        };
+        });
+        let empty = hint(mtm, "");
+        let title = Label::new(mtm, spec.label);
+        let way = entry(mtm, title.view(), &[list.head(), mode.view()]);
+        let choosing = row(mtm, &[&way, help.view(), empty.view()]);
+        let view = column(mtm, &[&choosing, list.view()]);
+        view.setSpacing(0.0);
+        let ways = [
+            (Mode::None, Some(spec.none)),
+            (Mode::Together, spec.together),
+            (Mode::OneAtATime, Some(spec.one_at_a_time)),
+        ];
+        let texts = ways
+            .into_iter()
+            .filter_map(|(mode, text)| Some((mode, text?)))
+            .collect();
         Self {
             spec,
             view,
-            controls,
+            mode,
+            texts,
+            help,
+            empty,
+            list,
         }
     }
 
     pub(super) fn render(&self, view: &OptionView, enabled: bool) {
-        let option = self.spec.id;
-        let pick = |value| Action::Audio(AudioAction::Pick { option, value });
-        match &self.controls {
-            OptionControls::One(menu) => {
-                let choices = self.spec.choices.iter();
-                menu.offer(
-                    choices
-                        .clone()
-                        .map(|choice| (choice.label.to_owned(), pick(choice.value)))
-                        .collect(),
-                );
-                let mut choices = choices;
-                menu.select(choices.position(|choice| view.chosen.first() == Some(choice)));
-                menu.view().setEnabled(enabled);
-            }
-            OptionControls::UpTo {
-                mode,
-                texts,
-                help,
-                chips,
-                max,
-            } => {
-                let ways = texts
-                    .iter()
-                    .map(|(way, text)| (text.label.to_owned(), *way));
-                mode.set(ways.collect(), &view.mode);
-                mode.view().setEnabled(enabled);
-                let used = texts.iter().find(|(way, _)| *way == view.mode);
-                help.set_or_hide(used.map_or("", |(_, text)| text.help));
+        let ways = self
+            .texts
+            .iter()
+            .map(|(way, text)| (text.label.to_owned(), *way));
+        self.mode.set(ways.collect(), &view.mode);
+        self.mode.view().setEnabled(enabled);
+        let used = self.texts.iter().find(|(way, _)| *way == view.mode);
+        self.help
+            .set_or_hide(used.map_or("", |(_, text)| text.help));
 
-                let titled = |choice: &Choice| (choice.label.to_owned(), choice.value);
-                let none = texts.first().map_or("", |(_, text)| text.label);
-                chips.view().setHidden(view.mode == Mode::None);
-                chips.set(
-                    view.chosen.iter().map(titled).collect(),
-                    enabled,
-                    &format!("Nothing chosen yet, so {none} is used."),
-                );
-                let left = self.spec.choices.iter();
-                let left = left.filter(|choice| !view.chosen.contains(choice));
-                chips.offer(left.map(titled).collect(), enabled, *max);
-            }
-        }
+        let titled = |choice: &Choice| (choice.label.to_owned(), choice.value);
+        let none = self.texts.first().map_or("", |(_, text)| text.label);
+        let is_picking = view.mode != Mode::None;
+        let is_empty = view.chosen.is_empty();
+        self.empty
+            .set(&format!("Nothing chosen yet, so {none} is used."));
+        self.empty.view().setHidden(!is_picking || !is_empty);
+        self.list.head().setHidden(!is_picking);
+        self.list.view().setHidden(!is_picking || is_empty);
+        let chosen = view.chosen.iter().map(titled).collect();
+        self.list.set(&chosen, enabled, true);
+        let left = self.spec.choices.iter();
+        let left = left.filter(|choice| !view.chosen.contains(choice));
+        self.list
+            .offer(left.map(titled).collect(), enabled, self.spec.max);
     }
 }
 

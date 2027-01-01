@@ -12,10 +12,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRect, NSString};
 
-use crate::settings_model::{ModelList, TextView, best, found, matching, search_hint};
-use crate::ui::components::card::FIELD_WIDTH;
+use crate::settings_model::{ModelList, ModelsView, Provider, best, found, matching, search_hint};
 use crate::ui::components::label::Label;
-use crate::ui::components::layout::set_width;
 use crate::ui::components::name;
 use crate::ui::components::suggestions::Suggestions;
 
@@ -63,8 +61,8 @@ pub(super) struct Ivars {
     suggestions: Retained<Suggestions>,
     /// Every model there is to pick from.
     models: RefCell<Vec<String>>,
-    /// The ID of the service they belong to.
-    service: RefCell<String>,
+    /// Whose they are.
+    provider: Cell<Option<Provider>>,
     /// The model in use.
     chosen: RefCell<String>,
     /// Whether the owner has typed something that is not a choice yet.
@@ -151,7 +149,6 @@ impl ModelField {
         let plain = NSTextField::new(mtm);
         for field in [&*combo as &NSView, &plain] {
             name(field, "Model");
-            set_width(field, FIELD_WIDTH);
         }
         let this = Self::alloc(mtm).set_ivars(Ivars {
             combo: combo.clone(),
@@ -159,7 +156,7 @@ impl ModelField {
             hint,
             suggestions: Suggestions::new(mtm, on_pick),
             models: RefCell::default(),
-            service: RefCell::default(),
+            provider: Cell::new(None),
             chosen: RefCell::default(),
             typing: Cell::new(false),
             on_choice: Box::new(on_choice),
@@ -180,22 +177,22 @@ impl ModelField {
     }
 
     /// Shows the model and what there is to pick from. What is being typed stays.
-    pub(super) fn render(&self, service: &str, text: &TextView, can_change: bool) {
+    pub(super) fn render(&self, shown: &ModelsView, can_change: bool) {
         let ivars = self.ivars();
-        let models = match &text.list {
+        let models = match &shown.list {
             ModelList::Ready(models) => models.as_slice(),
             ModelList::NeedsKey | ModelList::Loading | ModelList::Unavailable => &[],
         };
         // A list is offered only with something in it. Without one, a name can be typed.
-        let only_typed = text.list == ModelList::Unavailable;
+        let only_typed = shown.list == ModelList::Unavailable;
         ivars.combo.setHidden(only_typed);
         ivars.plain.setHidden(!only_typed);
         ivars.combo.setEnabled(can_change && !models.is_empty());
         ivars.plain.setEnabled(can_change);
 
-        if *ivars.models.borrow() != models || *ivars.service.borrow() != service {
+        if *ivars.models.borrow() != models || ivars.provider.get() != Some(shown.provider) {
             ivars.models.replace(models.to_vec());
-            ivars.service.replace(service.into());
+            ivars.provider.set(Some(shown.provider));
             ivars.typing.set(false);
             ivars.suggestions.close();
             ivars.combo.removeAllItems();
@@ -204,17 +201,17 @@ impl ModelField {
                 unsafe { ivars.combo.addItemWithObjectValue(&NSString::from_str(id)) };
             }
         }
-        ivars.chosen.replace(text.model.clone());
+        ivars.chosen.replace(shown.model.clone());
         if ivars.typing.get() {
             return;
         }
         for field in [&ivars.combo as &NSTextField, &ivars.plain] {
-            if field.stringValue().to_string() != text.model {
-                field.setStringValue(&NSString::from_str(&text.model));
+            if field.stringValue().to_string() != shown.model {
+                field.setStringValue(&NSString::from_str(&shown.model));
             }
-            field.setPlaceholderString(Some(&NSString::from_str(&text.placeholder)));
+            field.setPlaceholderString(Some(&NSString::from_str(&shown.placeholder)));
         }
-        ivars.hint.set(&text.hint);
+        ivars.hint.set(&shown.hint);
     }
 
     /// What is in the visible field.

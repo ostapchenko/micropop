@@ -193,13 +193,24 @@ impl Settings {
     /// The model chosen for a text provider, if any.
     #[must_use]
     pub fn text_model(&self, service: &str) -> Option<&str> {
-        let model = self.options.get(&text_account(service))?.get(MODEL)?;
-        model.first().map(String::as_str)
+        self.model(&text_account(service))
     }
 
     /// Chooses the model of a text provider; an empty one takes the choice back.
     pub fn set_text_model(&mut self, service: &str, model: &str) {
-        let options = self.options.entry(text_account(service)).or_default();
+        self.set_model(text_account(service), model);
+    }
+
+    /// The model chosen for the provider whose options are saved under this name.
+    #[must_use]
+    pub fn model(&self, account: &str) -> Option<&str> {
+        chosen_model(self.options.get(account)?)
+    }
+
+    /// Chooses the model of the provider whose options are saved under this name; an empty one
+    /// takes the choice back.
+    pub fn set_model(&mut self, account: String, model: &str) {
+        let options = self.options.entry(account).or_default();
         if model.is_empty() {
             options.remove(MODEL);
         } else {
@@ -208,8 +219,14 @@ impl Settings {
     }
 }
 
-/// The option a text provider's model is saved under.
+/// The option a provider's model is saved under.
 const MODEL: &str = "model";
+
+/// The model among the options of a provider, if one is chosen.
+#[must_use]
+pub fn chosen_model(options: &OptionValues) -> Option<&str> {
+    options.get(MODEL)?.first().map(String::as_str)
+}
 
 /// The name the options and key of a text provider are saved under.
 #[must_use]

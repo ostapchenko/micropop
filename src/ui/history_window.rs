@@ -18,6 +18,7 @@ use objc2_foundation::{
     NSRect, NSSize, NSString, NSTimeZone, ns_string,
 };
 
+use super::back::is_back;
 use super::components::button::{Button, Face};
 use super::components::field::TextArea;
 use super::components::label::Label;
@@ -106,11 +107,19 @@ define_class!(
     struct KeyWindow;
 
     impl KeyWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if !self.go_back(event) {
+                // SAFETY: the superclass implements this method with this signature.
+                let () = unsafe { msg_send![super(self), sendEvent: event] };
+            }
+        }
+
         // Offered here before the menu, whose Copy needs selected text.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             // SAFETY: the superclass implements this method with this signature.
-            self.copies(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            self.copies(event) || self.go_back(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
 
         // Escape ends up here when no view uses it.
@@ -136,6 +145,15 @@ impl KeyWindow {
                 defer: true,
             ]
         }
+    }
+
+    /// Goes back to the page with the newer entries, if this asks for it, and says whether it did.
+    fn go_back(&self, event: &NSEvent) -> bool {
+        let back = is_back(event);
+        if let Some(newer) = self.ivars().shown.get().newer.filter(|_| back) {
+            (self.ivars().send)(Action::ShowPage(newer));
+        }
+        back
     }
 
     /// Copies the selected part of the text, or else all of it, if this is Command+C.

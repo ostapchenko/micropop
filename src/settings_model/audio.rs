@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use super::key::{Key, KeyView};
+use super::models::{Models, ModelsView, Provider, default_label};
 use super::{Effect, SettingsModel, Storage};
 use crate::audio::AudioService;
-use crate::secrets::ApiKey;
-use crate::services::{Choice, Mode, OptionKind, OptionSpec, Switcher};
+use crate::secrets::{ApiKey, SecretError};
+use crate::services::{Choice, Mode, OptionSpec, Switcher};
 use crate::settings::{OptionValues, audio_account};
 
 /// What Settings needs to know about an audio provider.
@@ -20,6 +21,10 @@ pub struct AudioInfo {
     pub options: &'static [OptionSpec],
     /// Whether it works only with an API key.
     pub needs_key: bool,
+    /// The model used until another is chosen; `None` if there are none to choose from.
+    pub default_model: Option<&'static str>,
+    /// What to know before choosing a model; empty if nothing is needed.
+    pub models_help: &'static str,
     /// What to know about it; empty if nothing is needed.
     pub help: &'static str,
 }
@@ -31,6 +36,8 @@ impl From<&dyn AudioService> for AudioInfo {
             name: service.name(),
             options: service.options(),
             needs_key: service.needs_key(),
+            default_model: service.default_model(),
+            models_help: service.models_help(),
             help: service.help(),
         }
     }
@@ -63,6 +70,15 @@ pub enum AudioAction {
         /// The choice's value.
         value: &'static str,
     },
+    /// Move one picked value to another place among them.
+    Move {
+        /// The option's ID.
+        option: &'static str,
+        /// The choice's value.
+        value: &'static str,
+        /// The place it goes to.
+        to: usize,
+    },
     /// Pick nothing for the option with this ID.
     PickNone(&'static str),
     /// The key field was changed.
@@ -74,6 +90,10 @@ pub enum AudioAction {
     TestKey(ApiKey),
     /// Save the key in the field.
     SaveKey(ApiKey),
+    /// Use the model of this ID, or the default one if it is empty.
+    SetModel(String),
+    /// Ask the service for its models again.
+    ReloadModels,
 }
 
 /// What the row of an option shows.
@@ -94,6 +114,7 @@ pub(super) struct Audio {
     /// Options whose choices are offered although none is picked, and how they will be used.
     pub(super) picking: BTreeMap<&'static str, Mode>,
     pub(super) key: Key,
+    pub(super) models: Models,
 }
 
 impl Audio {
@@ -102,7 +123,14 @@ impl Audio {
             services,
             picking: BTreeMap::new(),
             key: Key::default(),
+            models: Models::default(),
         }
+    }
+
+    /// Forgets what is known about the service, for another one or another window.
+    pub(super) fn start_afresh(&mut self) {
+        self.key.start_afresh();
+        self.models = Models::default();
     }
 }
 
@@ -135,6 +163,16 @@ impl SettingsModel {
                 values.retain(|chosen| *chosen != value);
                 self.set_option(option, &values)
             }
+            AudioAction::Move { option, value, to } => {
+                let mut values = self.chosen(option);
+                let from = values.iter().position(|chosen| *chosen == value);
+                let Some(from) = from.filter(|_| to < values.len()) else {
+                    return Vec::new();
+                };
+                let moved = values.remove(from);
+                values.insert(to, moved);
+                self.set_option(option, &values)
+            }
             AudioAction::PickNone(option) => self.set_option(option, &[]),
             AudioAction::EditKey { empty } => {
                 self.audio.key.edit(empty);
@@ -142,6 +180,14 @@ impl SettingsModel {
             }
             AudioAction::TestKey(key) => self.test_key(key),
             AudioAction::SaveKey(key) => self.save_key(key),
+            AudioAction::SetModel(model) => match self.account() {
+                Some(account) => self.change(|settings| settings.set_model(account, model.trim())),
+                None => Vec::new(),
+            },
+            AudioAction::ReloadModels if self.audio.key.is_present() => {
+                self.with_audio_models(Models::reload)
+            }
+            AudioAction::ReloadModels => Vec::new(),
         }
     }
 
@@ -185,7 +231,7 @@ impl SettingsModel {
                         .get(spec.id)
                         .copied()
                         .unwrap_or(Mode::None)
-                } else if spec.active(&saved).is_some() {
+                } else if spec.active(&saved).is_some() || !spec.can_mix() {
                     Mode::OneAtATime
                 } else {
                     Mode::Together
@@ -193,6 +239,64 @@ impl SettingsModel {
                 OptionView { spec, chosen, mode }
             })
             .collect()
+    }
+
+    /// The model's row; `None` if the chosen service has none to choose from.
+    #[must_use]
+    pub fn audio_models(&self) -> Option<ModelsView> {
+        let service = self.audio_service()?;
+        let fallback = default_label(service.default_model?);
+        let provider = Provider::Audio(service.id);
+        let model = self.settings.model(&provider.account()).unwrap_or_default();
+        let (models, key) = (&self.audio.models, &self.audio.key);
+        let mut view = models.view(provider, service.name, key, model, Some(fallback));
+        view.help = service.models_help;
+        Some(view)
+    }
+
+    /// Takes in whether there is a key, and asks for the models with it.
+    pub(super) fn audio_key_found(&mut self, found: Result<bool, SecretError>) -> Vec<Effect> {
+        self.audio.key.found(found);
+        self.load_audio_models()
+    }
+
+    /// The effects, and what went wrong.
+    pub(super) fn audio_key_saved(
+        &mut self,
+        result: Result<(), SecretError>,
+    ) -> (Vec<Effect>, Option<String>) {
+        let trouble = self.audio.key.saved(result);
+        let effects = if trouble.is_none() && self.open {
+            self.load_audio_models()
+        } else {
+            self.audio.models = Models::default();
+            Vec::new()
+        };
+        (effects, trouble)
+    }
+
+    fn load_audio_models(&mut self) -> Vec<Effect> {
+        if self.audio.key.is_present() {
+            self.with_audio_models(Models::load)
+        } else {
+            self.audio.models = Models::default();
+            Vec::new()
+        }
+    }
+
+    /// Does this with the models of the chosen service, if it has any.
+    fn with_audio_models(
+        &mut self,
+        load: impl FnOnce(&mut Models, Provider) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let service = self.audio_service();
+        match service.filter(|service| service.default_model.is_some()) {
+            Some(service) => {
+                let provider = Provider::Audio(service.id);
+                load(&mut self.audio.models, provider)
+            }
+            None => Vec::new(),
+        }
     }
 
     /// The key's row.
@@ -240,7 +344,7 @@ impl SettingsModel {
         let mut effects = self.change(|settings| settings.audio = id.into());
         if !effects.is_empty() {
             self.audio.picking.clear();
-            self.audio.key.start_afresh();
+            self.audio.start_afresh();
             effects.extend(self.find_key());
             effects.extend(self.start_voice_key());
         }
@@ -253,15 +357,10 @@ impl SettingsModel {
             return Vec::new();
         };
         let mut values = self.chosen(option);
-        match view.spec.kind {
-            OptionKind::One => values = vec![value],
-            OptionKind::UpTo { max, .. } => {
-                if values.len() >= max || values.contains(&value) {
-                    return Vec::new();
-                }
-                values.push(value);
-            }
+        if values.len() >= view.spec.max || values.contains(&value) {
+            return Vec::new();
         }
+        values.push(value);
         self.set_option(option, &values)
     }
 
@@ -374,8 +473,9 @@ impl SettingsModel {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::Action;
-    use super::super::tests::{choice, opened, opened_with, unopened};
+    use super::super::models::ModelList;
+    use super::super::tests::{choice, find, opened, opened_with, unopened};
+    use super::super::{Action, Answer};
     use super::*;
     use crate::settings::Settings;
 
@@ -414,7 +514,31 @@ pub(super) mod tests {
     }
 
     fn languages(model: &SettingsModel) -> OptionView {
-        model.options().remove(1)
+        model.options().remove(0)
+    }
+
+    #[test]
+    fn languages_are_switched_between_in_the_order_they_are_moved_to() {
+        let option = "languages";
+        let mut model = opened(false);
+        for value in ["en", "uk", "de"] {
+            model.act(pick(value));
+        }
+        model.act(Action::Audio(AudioAction::StartPicking {
+            option,
+            one_at_a_time: true,
+        }));
+        let go = |value, to| Action::Audio(AudioAction::Move { option, value, to });
+
+        assert_eq!(model.act(go("de", 0)).len(), 1);
+
+        let switcher = model.switcher().unwrap();
+        let order: Vec<_> = switcher.choices.iter().map(|one| one.value).collect();
+        assert_eq!(order, ["de", "en", "uk"]);
+        assert_eq!(switcher.active.value, "en", "the one in use stays");
+        for nowhere in [go("de", 0), go("de", 3), go("fr", 0)] {
+            assert_eq!(model.act(nowhere), []);
+        }
     }
 
     #[test]
@@ -533,14 +657,64 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_single_choice_replaces_the_one_before() {
-        let mut model = opened(false);
-        assert_eq!(model.options()[0].chosen, [choice("big", "Big")]);
-        model.act(Action::Audio(AudioAction::Pick {
-            option: "model",
-            value: "small",
-        }));
-        assert_eq!(model.options()[0].chosen, [choice("small", "Small")]);
+    fn models_are_loaded_with_the_key_and_one_can_be_chosen() {
+        let provider = Provider::Audio("echo");
+        let account = || "audio.echo".to_owned();
+        let mut model = opened(true);
+        assert_eq!(model.audio_models(), None, "it has none to choose from");
+        model.act(Action::Audio(AudioAction::Choose("echo")));
+        assert_eq!(model.audio_models().unwrap().list, ModelList::NeedsKey);
+        assert_eq!(model.act(Action::Audio(AudioAction::ReloadModels)), []);
+
+        let found = Ok(true);
+        let account_found = account();
+        let effects = model.answer(Answer::KeyFound {
+            account: account_found,
+            found,
+        });
+        assert_eq!(effects, [Effect::LoadModels { provider }]);
+        assert_eq!(model.audio_models().unwrap().list, ModelList::Loading);
+
+        // The list of a text provider of the same name is another one.
+        for provider in [Provider::Text("echo"), provider] {
+            let models = match provider {
+                Provider::Audio(_) => vec!["big".into(), "small".into()],
+                Provider::Text(_) => vec!["writer".into()],
+            };
+            let result = Ok(models);
+            model.answer(Answer::ModelsLoaded { provider, result });
+        }
+        model.act(Action::Audio(AudioAction::SetModel(" small ".into())));
+        let view = model.audio_models().unwrap();
+        let listed = ModelList::Ready(vec!["big".into(), "small".into()]);
+        assert_eq!((view.model.as_str(), view.list), ("small", listed));
+        assert_eq!(view.placeholder, "big (default)");
+        let saved = &model.current().unwrap().options[&account()];
+        assert_eq!(saved["model"], ["small"]);
+
+        model.act(Action::Audio(AudioAction::SetModel(String::new())));
+        assert_eq!(model.audio_models().unwrap().model, "");
+    }
+
+    #[test]
+    fn models_follow_the_key() {
+        let mut model = opened(true);
+        model.act(Action::Audio(AudioAction::Choose("echo")));
+        find(&mut model, "audio.echo", Ok(false));
+        let mut save = |key: &str| {
+            let empty = key.is_empty();
+            model.act(Action::Audio(AudioAction::EditKey { empty }));
+            model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new(key))));
+            let effects = model.answer(Answer::KeySaved {
+                account: "audio.echo".into(),
+                result: Ok(()),
+            });
+            (effects, model.audio_models().unwrap().list)
+        };
+        let provider = Provider::Audio("echo");
+        let loading = (vec![Effect::LoadModels { provider }], ModelList::Loading);
+        assert_eq!(save("new"), loading);
+        assert_eq!(save(""), (Vec::new(), ModelList::NeedsKey));
     }
 
     #[test]

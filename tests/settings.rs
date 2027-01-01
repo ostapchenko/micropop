@@ -18,11 +18,11 @@ use std::rc::Rc;
 use global_hotkey::hotkey::Modifiers;
 use micropop::login::{LoginError, OpenAtLogin};
 use micropop::secrets::ApiKey;
-use micropop::services::{Choice, ModeText, OptionKind, OptionSpec};
+use micropop::services::{Choice, ModeText, OptionSpec};
 use micropop::settings::{Settings, Theme, Tone};
 use micropop::settings_model::{
     Action, Answer, AudioAction, AudioInfo, Feature, GeneralAction, LoginAction, OwnModelAction,
-    Pane, Permission, PromptAction, SettingsModel, TestFailure, TextAction, TextInfo,
+    Pane, Permission, PromptAction, Provider, SettingsModel, TestFailure, TextAction, TextInfo,
     TranslationAction, VoiceAction, VoiceInfo,
 };
 use micropop::speech::microphone::MicAccess;
@@ -43,6 +43,7 @@ use support::{key_event, run_checks, show_unseen, views, with_window};
 
 const D: u16 = 2;
 const W: u16 = 13;
+const BRACKET: u16 = 33;
 const SPACE: u16 = 49;
 const UP: u16 = 126;
 const ESCAPE: u16 = 53;
@@ -61,23 +62,14 @@ const fn text(label: &'static str, help: &'static str) -> ModeText {
     ModeText { label, help }
 }
 
-/// Options no real service has, so that nothing can depend on one.
-const TONE: OptionSpec = OptionSpec {
-    id: "tone",
-    label: "Tone",
-    kind: OptionKind::One,
-    choices: &[choice("dry", "Dry"), choice("warm", "Warm")],
-    help: "",
-};
+/// An option no real service has, so that nothing can depend on one.
 const TOPICS: OptionSpec = OptionSpec {
     id: "topics",
     label: "Topics",
-    kind: OptionKind::UpTo {
-        max: 2,
-        none: text("Anything", "Topics help."),
-        together: Some(text("Mix up to 2", "All of them.")),
-        one_at_a_time: text("One at a time", "Only one."),
-    },
+    max: 2,
+    none: text("Anything", "Topics help."),
+    together: Some(text("Mix up to 2", "All of them.")),
+    one_at_a_time: text("One at a time", "Only one."),
     choices: &[
         choice("a", "Art"),
         choice("b", "Biology"),
@@ -124,6 +116,8 @@ impl Fixture {
             name,
             options,
             needs_key: id != "free",
+            default_model: (id == "second").then_some("quick"),
+            models_help: "Quick is for everyone.",
             help: if id == "free" { "Needs no key." } else { "" },
         };
         let voice = |id, name, help| VoiceInfo {
@@ -134,7 +128,7 @@ impl Fixture {
             voices: if id == "echo" { VOICES } else { &[] },
         };
         let mut model = SettingsModel::new(vec![
-            service("macos", "First", &[TONE, TOPICS]),
+            service("macos", "First", &[TOPICS]),
             service("second", "Second", &[]),
             service("free", "Free", &[]),
         ])
@@ -469,29 +463,33 @@ fn the_key_of_a_voice_has_a_row_unless_it_is_shown_above(mtm: MainThreadMarker) 
     assert!(settings.shows("Uses the key saved under Speech to Text."));
 }
 
-fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
-    let mut settings = Fixture::ready(mtm, false);
-    assert_eq!(
-        settings
-            .menu("Tone")
-            .titleOfSelectedItem()
-            .unwrap()
-            .to_string(),
-        "Dry"
+fn the_models_of_an_audio_provider_can_be_searched(mtm: MainThreadMarker) {
+    let mut settings = Fixture::ready(mtm, true);
+    assert!(
+        !settings.shows("Waiting for the Keychain…"),
+        "First has no models"
     );
-    let expected = Action::Audio(AudioAction::Pick {
-        option: "tone",
-        value: "warm",
+    settings.choose("Audio provider", "Second");
+    settings.model.answer(Answer::KeyFound {
+        account: "audio.second".into(),
+        found: Ok(true),
     });
-    assert_eq!(settings.choose("Tone", "Warm"), [expected]);
-    assert_eq!(
-        settings
-            .menu("Tone")
-            .titleOfSelectedItem()
-            .unwrap()
-            .to_string(),
-        "Warm"
-    );
+    settings.render();
+    let model = field_named::<NSComboBox>(&settings, "Model");
+    assert!(settings.shows("Loading the list of models from Second…"));
+    assert!(settings.shows("Quick is for everyone."));
+
+    settings.model.answer(Answer::ModelsLoaded {
+        provider: Provider::Audio("second"),
+        result: Ok(["quick", "quick-medical", "slow"].map(String::from).into()),
+    });
+    settings.render();
+    type_into(&settings, &model, "med");
+    assert!(settings.shows("1 of 3 models matches."));
+    do_command(&settings, sel!(insertNewline:));
+    let medical = Action::Audio(AudioAction::SetModel("quick-medical".into()));
+    assert_eq!(settings.settle(), [medical]);
+    assert_eq!(model.stringValue().to_string(), "quick-medical");
 }
 
 /// What the menu of this name shows as chosen.
@@ -511,7 +509,7 @@ fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) 
     assert_eq!(settings.choose("Add to Topics", "Biology"), [pick("b")]);
     assert_eq!(settings.choose("Add to Topics", "Art"), [pick("a")]);
 
-    assert!(settings.find_button("Biology").is_some());
+    assert_eq!(sorted_rows(&settings), ["Biology", "Art"]);
     assert!(settings.shows("2 of 2"));
     assert!(!settings.menu("Add to Topics").isEnabled());
 
@@ -522,7 +520,13 @@ fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) 
     let sent = settings.choose("Topics", "One at a time");
     assert_eq!(sent, [one_at_a_time]);
     assert!(settings.shows("Only one."));
-    assert!(settings.find_button("Art").is_some(), "still chosen");
+    let moved = Action::Audio(AudioAction::Move {
+        option: "topics",
+        value: "a",
+        to: 0,
+    });
+    assert_eq!(drag(&mut settings, "Art", -200.0), [moved]);
+    assert_eq!(sorted_rows(&settings), ["Art", "Biology"]);
 }
 
 fn a_choice_is_removed_with_a_click_or_the_keyboard(mtm: MainThreadMarker) {
@@ -530,16 +534,10 @@ fn a_choice_is_removed_with_a_click_or_the_keyboard(mtm: MainThreadMarker) {
     settings.model.act(pick("a"));
     settings.model.act(pick("b"));
     settings.render();
-    let art = settings.button("Art");
-    assert_eq!(art.accessibilityLabel().unwrap().to_string(), "Remove Art");
+    assert_eq!(settings.click_icon("Remove Art"), [unpick("a")]);
 
-    assert_eq!(settings.click("Art"), [unpick("a")]);
-
-    assert!(
-        settings
-            .window
-            .makeFirstResponder(Some(&settings.button("Biology")))
-    );
+    let biology = field_named::<NSButton>(&settings, "Remove Biology");
+    assert!(settings.window.makeFirstResponder(Some(&biology)));
     settings.press(SPACE, NONE);
     settings
         .window
@@ -573,9 +571,7 @@ fn an_audio_provider_without_a_key_has_no_field_for_one(mtm: MainThreadMarker) {
 fn unreadable_settings_lock_the_window_until_confirmed(mtm: MainThreadMarker) {
     let mut settings = Fixture::new(mtm, Err(StoreError::UnknownVersion), false);
     assert!(settings.shows("left as they are"));
-    for menu in ["Topics", "Tone"] {
-        assert!(!settings.menu(menu).isEnabled(), "{menu}");
-    }
+    assert!(!settings.menu("Topics").isEnabled());
     turn_to(&mut settings, DICTATION);
     assert!(!settings.button("Record").isEnabled());
 
@@ -776,7 +772,7 @@ fn a_feature_can_have_a_model_of_its_own(mtm: MainThreadMarker) {
     let chosen = settings.choose("Provider and model", "Local");
     assert_eq!(chosen, [local]);
     settings.model.answer(Answer::ModelsLoaded {
-        service: "local",
+        provider: Provider::Text("local"),
         result: Ok(vec!["small".into()]),
     });
     settings.render();
@@ -920,6 +916,15 @@ fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
     assert!(settings.find_button("All Prompts").is_none());
 }
 
+fn going_back_leaves_the_prompt_but_not_the_page(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, PROMPTS);
+    settings.click_icon("Edit Refine message");
+    assert!(settings.offer(BRACKET, COMMAND));
+    assert_eq!(settings.settle(), [Action::Back]);
+    assert!(settings.find_button("All Prompts").is_none());
+    assert_eq!(sorted_rows(&settings).len(), 2);
+}
+
 fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
     settings.click_icon("Edit Refine message");
@@ -1036,7 +1041,7 @@ fn with_models(mtm: MainThreadMarker) -> (Fixture, Retained<NSComboBox>) {
         found: Ok(true),
     });
     settings.model.answer(Answer::ModelsLoaded {
-        service: "claude",
+        provider: Provider::Text("claude"),
         result: Ok(["opus-5", "sonnet-5", "sonnet-4"].map(String::from).into()),
     });
     settings.render();
@@ -1213,7 +1218,7 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
         message: "The connection to Thinker failed.".into(),
     };
     settings.model.answer(Answer::ModelsLoaded {
-        service: "claude",
+        provider: Provider::Text("claude"),
         result: Err(TestFailure::Service(failure)),
     });
     settings.render();
@@ -1221,6 +1226,12 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
     let [field] = &*fields(&settings) else {
         panic!("expected one field");
     };
+    settings.window.layoutIfNeeded();
+    for label in views::<NSTextField>(&settings.window) {
+        let fits = label.frame().size.width + 1.0 >= label.fittingSize().width;
+        let is_model = label.stringValue().to_string() == "Model";
+        assert!(!is_model || fits, "squeezed by the button");
+    }
     assert!(field.isEnabled());
     assert!(
         field.downcast_ref::<NSComboBox>().is_none(),
@@ -1235,7 +1246,7 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
     assert_eq!(settings.click("Try Again"), [again]);
     assert!(settings.shows("Loading the list"));
     settings.model.answer(Answer::ModelsLoaded {
-        service: "claude",
+        provider: Provider::Text("claude"),
         result: Ok(vec!["one".into(), "two".into()]),
     });
     settings.render();
@@ -1388,6 +1399,7 @@ run_checks![
     a_feature_can_have_a_model_of_its_own,
     a_prompt_is_edited_in_place,
     another_prompt_brings_its_own_texts_into_the_editor,
+    going_back_leaves_the_prompt_but_not_the_page,
     recording_a_prompt_s_shortcut_takes_the_keys,
     prompts_are_dragged_into_another_order,
     languages_are_dragged_into_another_order,
@@ -1412,7 +1424,7 @@ run_checks![
     losing_the_keyboard_and_closing_are_reported,
     the_voice_is_chosen_below_the_audio_provider,
     the_key_of_a_voice_has_a_row_unless_it_is_shown_above,
-    an_option_with_one_choice_is_a_menu,
+    the_models_of_an_audio_provider_can_be_searched,
     several_choices_are_added_from_a_menu_up_to_the_limit,
     a_choice_is_removed_with_a_click_or_the_keyboard,
     another_service_brings_its_own_options,

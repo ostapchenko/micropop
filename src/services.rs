@@ -50,24 +50,6 @@ pub struct Choice {
     pub label: &'static str,
 }
 
-/// How many choices of an option can be picked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptionKind {
-    /// Exactly one.
-    One,
-    /// Any number up to a limit, including none.
-    UpTo {
-        /// The most that can be picked.
-        max: usize,
-        /// Picking none.
-        none: ModeText,
-        /// Using all that are picked together, if the service can.
-        together: Option<ModeText>,
-        /// Using one of them, which can be switched in the pop-up.
-        one_at_a_time: ModeText,
-    },
-}
-
 /// What Settings says about a way to use the choices of an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeText {
@@ -106,8 +88,14 @@ pub struct OptionSpec {
     pub id: &'static str,
     /// What Settings shows next to it.
     pub label: &'static str,
-    /// How many choices can be picked.
-    pub kind: OptionKind,
+    /// The most that can be picked.
+    pub max: usize,
+    /// Picking none.
+    pub none: ModeText,
+    /// Using all that are picked together, if the service can.
+    pub together: Option<ModeText>,
+    /// Using one of them, which can be switched in the pop-up.
+    pub one_at_a_time: ModeText,
     /// Everything that can be picked.
     pub choices: &'static [Choice],
     /// An explanation below the control; empty if none is needed.
@@ -116,8 +104,6 @@ pub struct OptionSpec {
 
 impl OptionSpec {
     /// The saved choices that can be used: known ones, each once, and no more than allowed.
-    ///
-    /// Where exactly one is needed, the first choice stands in for a missing one.
     #[must_use]
     pub fn chosen(&self, saved: &OptionValues) -> Vec<Choice> {
         let mut chosen = Vec::new();
@@ -128,16 +114,14 @@ impl OptionSpec {
                 chosen.push(*choice);
             }
         }
-        match self.kind {
-            OptionKind::One => {
-                if chosen.is_empty() {
-                    chosen.extend(self.choices.first());
-                }
-                chosen.truncate(1);
-            }
-            OptionKind::UpTo { max, .. } => chosen.truncate(max),
-        }
+        chosen.truncate(self.max);
         chosen
+    }
+
+    /// Whether several choices can be used together.
+    #[must_use]
+    pub fn can_mix(&self) -> bool {
+        self.together.is_some()
     }
 
     /// The name the choice in use is saved under, which only one-at-a-time has.
@@ -192,28 +176,17 @@ mod tests {
 
     #[test]
     fn one_at_a_time_gives_the_service_only_the_one_in_use() {
-        let spec = OptionSpec {
-            id: "letters",
-            label: "Letters",
-            kind: OptionKind::UpTo {
-                max: 3,
-                none: NO_TEXT,
-                together: Some(NO_TEXT),
-                one_at_a_time: NO_TEXT,
-            },
-            choices: CHOICES,
-            help: "",
-        };
+        let spec = letters(3);
         let values = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let letters = |used: &[&str]| OptionValues::from([("letters".into(), values(used))]);
-        let saved = letters(&["a", "b"]);
+        let picked = |used: &[&str]| OptionValues::from([("letters".into(), values(used))]);
+        let saved = picked(&["a", "b"]);
         assert_eq!(in_use(&[spec], &saved), saved);
 
         // One that is no longer picked gives way to the first.
         for (active, used) in [("b", "b"), ("c", "a"), ("?", "a")] {
             let mut saved = saved.clone();
             saved.insert("letters.active".into(), values(&[active]));
-            assert_eq!(in_use(&[spec], &saved), letters(&[used]));
+            assert_eq!(in_use(&[spec], &saved), picked(&[used]));
         }
     }
 
@@ -232,37 +205,27 @@ mod tests {
         },
     ];
 
-    fn chosen(kind: OptionKind, saved: &[&str]) -> Vec<&'static str> {
-        let spec = OptionSpec {
+    fn letters(max: usize) -> OptionSpec {
+        OptionSpec {
             id: "letters",
             label: "Letters",
-            kind,
+            max,
+            none: NO_TEXT,
+            together: Some(NO_TEXT),
+            one_at_a_time: NO_TEXT,
             choices: CHOICES,
             help: "",
-        };
-        let saved = saved.iter().map(ToString::to_string).collect();
-        spec.chosen(&OptionValues::from([("letters".into(), saved)]))
-            .iter()
-            .map(|choice| choice.value)
-            .collect()
+        }
     }
 
     #[test]
     fn unknown_repeated_and_excess_choices_are_left_out() {
-        let kind = OptionKind::UpTo {
-            max: 2,
-            none: NO_TEXT,
-            together: Some(NO_TEXT),
-            one_at_a_time: NO_TEXT,
+        let chosen = |saved: &[&str]| {
+            let saved = saved.iter().map(ToString::to_string).collect();
+            let chosen = letters(2).chosen(&OptionValues::from([("letters".into(), saved)]));
+            chosen.iter().map(|one| one.value).collect::<Vec<_>>()
         };
-        assert_eq!(chosen(kind, &["b", "?", "b", "a", "c"]), ["b", "a"]);
-        assert_eq!(chosen(kind, &["?"]), [""; 0]);
-    }
-
-    #[test]
-    fn a_single_choice_falls_back_to_the_first() {
-        assert_eq!(chosen(OptionKind::One, &["b", "c"]), ["b"]);
-        assert_eq!(chosen(OptionKind::One, &["?"]), ["a"]);
-        assert_eq!(chosen(OptionKind::One, &[]), ["a"]);
+        assert_eq!(chosen(&["b", "?", "b", "a", "c"]), ["b", "a"]);
+        assert_eq!(chosen(&["?"]), [""; 0]);
     }
 }

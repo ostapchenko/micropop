@@ -1,5 +1,7 @@
 //! Deepgram's live transcription.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -10,12 +12,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::audio::{AudioEvent, AudioService, Input, Running};
-use crate::config::deepgram::{CONNECT_LIMIT, LISTEN_URL};
+use crate::config::deepgram::{CONNECT_LIMIT, LISTEN_MODEL, LISTEN_URL, MODELS_URL};
 use crate::debug::debug_name_only;
-use crate::deepgram::{Socket, connect, connection_lost, failure};
+use crate::deepgram::{Socket, connect, connection_lost, failure, get};
 use crate::secrets::ApiKey;
-use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
-use crate::settings::OptionValues;
+use crate::services::{Choice, Failure, FailureKind, ModeText, OptionSpec};
+use crate::settings::{OptionValues, chosen_model};
 
 /// 10 s of 50 ms chunks: the audio that can wait for the connection.
 const INPUT_CAPACITY: usize = 200;
@@ -26,33 +28,23 @@ const fn choice(value: &'static str, label: &'static str) -> Choice {
     Choice { value, label }
 }
 
-const MODEL: OptionSpec = OptionSpec {
-    id: "model",
-    label: "Model",
-    kind: OptionKind::One,
-    choices: &[choice("nova-3", "Nova-3")],
-    help: "",
-};
-
 const LANGUAGE: OptionSpec = OptionSpec {
     id: "languages",
     label: "Languages",
-    kind: OptionKind::UpTo {
-        max: MAX_LANGUAGES,
-        none: ModeText {
-            label: "Automatic",
-            help: "Recognizes any language Deepgram knows, also mixed.",
-        },
-        together: Some(ModeText {
-            label: "Mix up to 3",
-            help: "For mixing languages in one dictation. Deepgram prefers the chosen ones but \
+    max: MAX_LANGUAGES,
+    none: ModeText {
+        label: "Automatic",
+        help: "Recognizes any language Deepgram knows, also mixed.",
+    },
+    together: Some(ModeText {
+        label: "Mix up to 3",
+        help: "For mixing languages in one dictation. Deepgram prefers the chosen ones but \
                    may still recognize others. With only one chosen, it recognizes nothing else.",
-        }),
-        one_at_a_time: ModeText {
-            label: "One at a time, up to 3",
-            help: "Only the language shown in the dictation pop-up is recognized. Switch it \
+    }),
+    one_at_a_time: ModeText {
+        label: "One at a time, up to 3",
+        help: "Only the language shown in the dictation pop-up is recognized. Switch it \
                    there; your last choice is remembered.",
-        },
     },
     choices: LANGUAGES,
     help: "",
@@ -119,22 +111,28 @@ const LANGUAGES: &[Choice] = &[
 /// The Deepgram audio provider.
 pub struct Deepgram {
     url: String,
-    connect_limit: Duration,
+    models_url: String,
+    limit: Duration,
 }
 
 debug_name_only!(Deepgram);
 
 impl Deepgram {
-    /// The service at `url`, given up on if not connected within `connect_limit`.
+    /// The service that listens at `url` and lists its models at `models_url`, given up on if
+    /// it does not answer within `limit`.
     #[must_use]
-    pub fn new(url: String, connect_limit: Duration) -> Deepgram {
-        Deepgram { url, connect_limit }
+    pub fn new(url: String, models_url: String, limit: Duration) -> Deepgram {
+        Deepgram {
+            url,
+            models_url,
+            limit,
+        }
     }
 }
 
 impl Default for Deepgram {
     fn default() -> Self {
-        Self::new(LISTEN_URL.into(), CONNECT_LIMIT)
+        Self::new(LISTEN_URL.into(), MODELS_URL.into(), CONNECT_LIMIT)
     }
 }
 
@@ -147,8 +145,30 @@ impl AudioService for Deepgram {
         "Deepgram"
     }
 
+    fn default_model(&self) -> Option<&'static str> {
+        Some(LISTEN_MODEL)
+    }
+
+    fn models_help(&self) -> &'static str {
+        "Nova-3 knows every language below. Most of the others know only English, and none but \
+         Nova-3 Medical can mix: they use the first of your languages, or English."
+    }
+
+    fn models(&self, key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {
+        let (url, limit) = (self.models_url.clone(), self.limit);
+        async move {
+            let list = get(&url, &key, limit).await?;
+            let list = serde_json::from_slice(&list).map_err(|_| {
+                let message = "Deepgram sent a list that Micropop does not understand.";
+                failure(FailureKind::Service, message)
+            })?;
+            Ok(listed(list))
+        }
+        .boxed()
+    }
+
     fn options(&self) -> &'static [OptionSpec] {
-        &[MODEL, LANGUAGE]
+        &[LANGUAGE]
     }
 
     fn listening_for(&self, options: &OptionValues, languages: &[String]) -> OptionValues {
@@ -179,7 +199,7 @@ impl AudioService for Deepgram {
 
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>> {
         let url = format!("{}?{}", self.url, listen_query(&OptionValues::new()));
-        let limit = self.connect_limit;
+        let limit = self.limit;
         async move { connect(&url, &key, limit).await.map(drop) }.boxed()
     }
 
@@ -191,7 +211,8 @@ impl AudioService for Deepgram {
         on_event: Box<dyn Fn(AudioEvent) + Send>,
     ) -> Running {
         let url = format!("{}?{}", self.url, listen_query(options));
-        let limit = self.connect_limit;
+        let limit = self.limit;
+        let model = model(options).to_owned();
         let (input, queued) = mpsc::channel(INPUT_CAPACITY);
         let (cancel, cancelled) = oneshot::channel();
         rt.spawn(async move {
@@ -200,7 +221,7 @@ impl AudioService for Deepgram {
                 let mut on_event = on_event;
                 let end = match connect(&url, &key, limit).await {
                     Ok(socket) => transcribe(socket, queued, &mut *on_event).await,
-                    Err(failure) => Err(failure),
+                    Err(failure) => Err(blame_model(failure, &model)),
                 };
                 on_event(end.unwrap_or_else(AudioEvent::Failed));
             };
@@ -216,23 +237,95 @@ impl AudioService for Deepgram {
 }
 
 fn listen_query(options: &OptionValues) -> String {
+    let model = model(options);
     let languages: Vec<&str> = LANGUAGE
         .chosen(options)
         .iter()
         .map(|language| language.value)
         .collect();
-    let language = match languages.as_slice() {
-        [] => "language=multi&endpointing=100".to_owned(),
-        [only] => format!("language={only}&endpointing=300"),
-        several => format!(
+    let language = match (mixing(model), languages.as_slice()) {
+        (_, [only]) | (Mixing::Never, [only, ..]) => format!("language={only}&endpointing=300"),
+        (Mixing::Never, []) => "language=en&endpointing=300".to_owned(),
+        (Mixing::WithHints, several @ [_, ..]) => format!(
             "language=multi&language_hint={}&endpointing=100",
             several.join("&language_hint=")
         ),
+        (Mixing::WithHints | Mixing::Freely, _) => "language=multi&endpointing=100".to_owned(),
     };
     format!(
-        "model=nova-3&encoding=linear16&sample_rate=16000&channels=1\
+        "model={model}&encoding=linear16&sample_rate=16000&channels=1\
          &interim_results=true&smart_format=true&{language}"
     )
+}
+
+/// How a model takes the languages.
+enum Mixing {
+    /// Understands them mixed, and prefers the ones it is told.
+    WithHints,
+    /// Understands them mixed, whichever they are.
+    Freely,
+    /// Understands one in a session.
+    Never,
+}
+
+fn mixing(model: &str) -> Mixing {
+    match model {
+        LISTEN_MODEL => Mixing::WithHints,
+        "nova-3-medical" => Mixing::Freely,
+        _ => Mixing::Never,
+    }
+}
+
+/// The model to use. A typed name that could change the rest of the address is not used.
+fn model(options: &OptionValues) -> &str {
+    let is_safe = |model: &&str| {
+        let mut characters = model.chars();
+        characters.all(|one| one.is_ascii_alphanumeric() || "-_.".contains(one))
+    };
+    let chosen = chosen_model(options).map(short_name);
+    let named = chosen.filter(|model| !model.is_empty());
+    named.filter(is_safe).unwrap_or(LISTEN_MODEL)
+}
+
+/// Deepgram also knows `nova-3-general` as `nova-3`.
+fn short_name(model: &str) -> &str {
+    model.strip_suffix("-general").unwrap_or(model)
+}
+
+/// Adds what the owner can do if Deepgram refuses another model than the default one.
+fn blame_model(mut failure: Failure, model: &str) -> Failure {
+    if failure.kind == FailureKind::Service && model != LISTEN_MODEL {
+        failure.message += " The model in Settings may not know your language.";
+    }
+    failure
+}
+
+#[derive(Deserialize)]
+struct ModelsReply {
+    stt: Vec<ListedModel>,
+}
+
+#[derive(Deserialize)]
+struct ListedModel {
+    canonical_name: String,
+    architecture: String,
+    streaming: bool,
+}
+
+/// The names of the models that can be used live, the newest first. Deepgram lists each one once
+/// for every version and group of languages.
+fn listed(reply: ModelsReply) -> Vec<String> {
+    let usable = reply.stt.into_iter().filter(|model| {
+        // The list also has experiments, and older models that are worse at everything.
+        model.streaming && model.canonical_name.starts_with("nova-")
+    });
+    let names: BTreeSet<_> = usable
+        .map(|model| {
+            let name = short_name(&model.canonical_name).to_owned();
+            (Reverse(model.architecture), name)
+        })
+        .collect();
+    names.into_iter().map(|(_, name)| name).collect()
 }
 
 /// Sends the audio and reports the results until the session is over. Returns the last event.
@@ -338,8 +431,6 @@ fn transcript_event(is_final: bool, channel: Channel) -> Option<AudioEvent> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     const COMMON: &str = "model=nova-3&encoding=linear16&sample_rate=16000&channels=1\
@@ -393,6 +484,29 @@ mod tests {
             query(&["en", "uk"]),
             format!("{COMMON}&language=multi&language_hint=en&language_hint=uk&endpointing=100")
         );
+    }
+
+    #[test]
+    fn a_model_gets_only_the_languages_it_can_take() {
+        let query = |model: &str, languages: &[&str]| {
+            let chosen = languages.iter().map(ToString::to_string).collect();
+            let options = [
+                ("model".into(), vec![model.into()]),
+                ("languages".into(), chosen),
+            ];
+            listen_query(&OptionValues::from(options))
+        };
+        assert_eq!(
+            query("nova-3-general", &["en", "uk"]),
+            query("", &["en", "uk"])
+        );
+        let several = query("nova-3-medical", &["en", "de"]);
+        assert!(several.starts_with("model=nova-3-medical&"), "{several}");
+        assert!(several.contains("language=multi&endpointing"), "{several}");
+        let first = query("nova-2", &["uk", "en"]);
+        assert!(first.contains("language=uk&"), "{first}");
+        assert!(query("nova-2", &[]).contains("language=en&"));
+        assert_eq!(query("a&b=c", &[]), query("", &[]), "not a name");
     }
 
     #[test]

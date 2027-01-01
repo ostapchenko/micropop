@@ -1,6 +1,7 @@
 //! The provider and model a feature uses in place of the ones on the Text page.
 
-use super::text::{ModelList, Text, TextInfo, TextView};
+use super::models::{ModelList, ModelsView, Provider};
+use super::text::{Text, TextInfo};
 use super::{Effect, Pane, SettingsModel, Storage, TestFailure};
 use crate::secrets::SecretError;
 use crate::settings::{OwnModel, Settings, text_account};
@@ -34,8 +35,8 @@ pub enum OwnModelAction {
 pub struct OwnModelView {
     /// The ID of its provider; `None` while it uses the common one.
     pub provider: Option<&'static str>,
-    /// What is to pick from, if it has a provider of its own.
-    pub text: Option<TextView>,
+    /// The model's row, if it has a provider of its own.
+    pub models: Option<ModelsView>,
 }
 
 /// What is known about the models of each feature's own provider.
@@ -89,7 +90,7 @@ impl SettingsModel {
         let Some(service) = self.own_service(feature) else {
             return OwnModelView {
                 provider: None,
-                text: None,
+                models: None,
             };
         };
         let known = self.own_models.seen(feature);
@@ -99,15 +100,15 @@ impl SettingsModel {
             .map(|model| format!("{model} (as in Text)"))
             .or_else(|| service.default_label());
         let usable = self.storage != Storage::Loading;
-        let mut text = known.view(&service, own.unwrap_or_default(), fallback, usable);
-        // The key has its place on the Text page.
-        text.key = None;
-        if text.list == ModelList::NeedsKey && !known.key.is_looking() {
-            text.hint = format!("Save your {} key in Text first.", service.name);
+        let text = known.view(&service, own.unwrap_or_default(), fallback, usable);
+        let mut models = text.models;
+        if models.list == ModelList::NeedsKey && !known.key.is_looking() {
+            // The key has its place on the Text page.
+            models.hint = format!("Save your {} key in Text first.", service.name);
         }
         OwnModelView {
             provider: Some(service.id),
-            text: Some(text),
+            models: Some(models),
         }
     }
 
@@ -190,12 +191,12 @@ impl SettingsModel {
     /// Takes in a list of models, for every feature that waits for it.
     pub(super) fn own_models_loaded(
         &mut self,
-        service: &str,
+        provider: Provider,
         result: &Result<Vec<String>, TestFailure>,
     ) {
         for feature in FEATURES {
             let wanted = self.own_service(feature);
-            if wanted.is_some_and(|wanted| wanted.id == service) {
+            if wanted.is_some_and(|wanted| Provider::Text(wanted.id) == provider) {
                 self.own_models.of(feature).models_loaded(result.clone());
             }
         }
@@ -234,7 +235,8 @@ mod tests {
 
     fn load(model: &mut SettingsModel, service: &'static str, models: &[&str]) {
         let result = Ok(models.iter().map(ToString::to_string).collect());
-        model.answer(Answer::ModelsLoaded { service, result });
+        let provider = Provider::Text(service);
+        model.answer(Answer::ModelsLoaded { provider, result });
     }
 
     fn own(model: &SettingsModel) -> Option<OwnModel> {
@@ -248,7 +250,12 @@ mod tests {
         let effects = act(&mut model, OwnModelAction::Choose("local"));
         assert!(matches!(
             &*effects,
-            [Effect::Store(_), Effect::LoadModels { service: "local" }]
+            [
+                Effect::Store(_),
+                Effect::LoadModels {
+                    provider: Provider::Text("local")
+                }
+            ]
         ));
         load(&mut model, "local", &["small", "tiny"]);
         act(&mut model, OwnModelAction::SetModel("tiny".into()));
@@ -257,10 +264,10 @@ mod tests {
             model: Some("tiny".into()),
         };
         assert_eq!(own(&model), Some(expected));
-        let text = model.own_model(TRANSLATION).text.unwrap();
-        assert_eq!(text.model, "tiny");
+        let models = model.own_model(TRANSLATION).models.unwrap();
+        assert_eq!(models.model, "tiny");
         assert_eq!(
-            text.list,
+            models.list,
             ModelList::Ready(vec!["small".into(), "tiny".into()])
         );
         let other = model.own_model(Feature::Prompts);
@@ -278,9 +285,8 @@ mod tests {
             account: "text.claude".into(),
             found: Ok(false),
         });
-        let text = model.own_model(TRANSLATION).text.unwrap();
-        assert_eq!(text.hint, "Save your Claude key in Text first.");
-        assert_eq!(text.key, None);
+        let models = model.own_model(TRANSLATION).models.unwrap();
+        assert_eq!(models.hint, "Save your Claude key in Text first.");
     }
 
     #[test]
@@ -288,8 +294,8 @@ mod tests {
         let mut model = on_page();
         act(&mut model, OwnModelAction::Choose("claude"));
         let placeholder = |model: &SettingsModel| {
-            let text = model.own_model(TRANSLATION).text.unwrap();
-            text.placeholder
+            let models = model.own_model(TRANSLATION).models.unwrap();
+            models.placeholder
         };
         assert_eq!(placeholder(&model), "big (default)");
         model.settings.set_text_model("claude", "other");
@@ -303,7 +309,9 @@ mod tests {
         model.act(Action::ShowPane(Pane::General));
         assert_eq!(
             model.act(Action::ShowPane(Pane::Translation)),
-            [Effect::LoadModels { service: "local" }]
+            [Effect::LoadModels {
+                provider: Provider::Text("local")
+            }]
         );
     }
 }

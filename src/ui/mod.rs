@@ -3,6 +3,7 @@
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSWindow};
 
+mod back;
 mod components;
 pub mod dictation_popup;
 pub mod history_window;

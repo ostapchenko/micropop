@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Controller, Platform, Work};
+use super::{Controller, LookUp, Platform, Work};
+use crate::audio::AudioService;
 use crate::settings::{audio_account, text_account};
-use crate::settings_model::{Action, Answer, Effect, Pane, Permission, Test, TestedKey};
+use crate::settings_model::{Action, Answer, Effect, Pane, Permission, Provider, Test, TestedKey};
 use crate::text::TextService;
 use crate::typing::Readiness;
 use crate::{dictation, prompting, translation};
@@ -112,11 +113,7 @@ impl<P: Platform> Controller<P> {
                         platform.test_text_key(test, service, account, key);
                     });
                 }
-                Effect::LoadModels { service } => {
-                    self.with_text_service(service, |platform, service, account| {
-                        platform.load_models(service, account);
-                    });
-                }
+                Effect::LoadModels { provider } => self.load_models(provider),
                 Effect::Warn(warning) => self.warn(warning),
             }
         }
@@ -153,17 +150,40 @@ impl<P: Platform> Controller<P> {
         }
     }
 
+    fn load_models(&mut self, provider: Provider) {
+        // Always found: the model offers the services of these same lists.
+        let found: Option<(bool, LookUp)> = match provider {
+            Provider::Audio(id) => self.audio_service(id).map(|service| {
+                let needs_key = service.needs_key();
+                (
+                    needs_key,
+                    Box::new(move |key| service.models(key)) as LookUp,
+                )
+            }),
+            Provider::Text(id) => self.text.service(id).cloned().map(|service| {
+                let needs_key = service.needs_key();
+                (
+                    needs_key,
+                    Box::new(move |key| service.models(key)) as LookUp,
+                )
+            }),
+        };
+        if let Some((needs_key, look_up)) = found {
+            self.platform.load_models(provider, needs_key, look_up);
+        }
+    }
+
     fn start_key_test(&mut self, test: Test, service: &str, key: TestedKey) {
         // Always found: the model offers the services of this same list.
-        if let Some(service) = self
-            .audio_services
-            .iter()
-            .find(|known| known.id() == service)
-        {
+        if let Some(service) = self.audio_service(service) {
             let account = audio_account(service.id());
-            self.platform
-                .test_key(test, Arc::clone(service), account, key);
+            self.platform.test_key(test, service, account, key);
         }
+    }
+
+    fn audio_service(&self, id: &str) -> Option<Arc<dyn AudioService>> {
+        let mut services = self.audio_services.iter();
+        services.find(|known| known.id() == id).cloned()
     }
 }
 
@@ -248,6 +268,18 @@ mod tests {
         );
         rig.controller.open_settings(rig.now);
         assert_eq!(deeds(&mut rig), [Call::ShowSettings]);
+    }
+
+    #[test]
+    fn models_are_looked_up_with_the_key_of_their_provider() {
+        let mut rig = in_settings();
+        for provider in [Provider::Audio("deepgram"), Provider::Text("claude")] {
+            rig.controller.settings_answer(Answer::KeyFound {
+                account: provider.account(),
+                found: Ok(true),
+            });
+            assert_eq!(deeds(&mut rig), [Call::LoadModels(provider, true)]);
+        }
     }
 
     #[test]

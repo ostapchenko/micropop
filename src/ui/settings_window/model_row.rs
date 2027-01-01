@@ -4,14 +4,17 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{NSStackView, NSView};
+use objc2_app_kit::{NSStackView, NSStackViewDistribution, NSView};
 
 use super::controls::{ActionButton, Send, menu};
 use super::model_field::ModelField;
-use crate::settings_model::{Action, Feature, ModelList, OwnModelAction, SettingsModel, TextView};
+use crate::settings_model::{
+    Action, Feature, ModelList, ModelsView, OwnModelAction, SettingsModel,
+};
 use crate::ui::components::button::Face;
-use crate::ui::components::card::{Card, entry, hint, notice, row};
+use crate::ui::components::card::{Card, FIELD_WIDTH, entry, hint, notice, row};
 use crate::ui::components::label::Label;
+use crate::ui::components::layout::{line, set_width};
 use crate::ui::components::notice::NoticeView;
 use crate::ui::components::picker::Picker;
 use crate::ui::components::spinner::Spinner;
@@ -24,6 +27,7 @@ pub(super) struct ModelRow {
     retry: ActionButton,
     reload: Action,
     notice: NoticeView,
+    help: Label,
 }
 
 impl ModelRow {
@@ -37,22 +41,28 @@ impl ModelRow {
         let spinner = Spinner::new(mtm, "Loading the models");
         let retry = ActionButton::push(mtm, send);
         let notice = notice(mtm);
+        let help = hint(mtm, "");
         let model_hint = hint(mtm, "");
         model_hint.view().setHidden(false);
         let send = Rc::clone(send);
         let hint_view = model_hint.view().retain();
         let model = ModelField::new(mtm, model_hint, move |id| send(choose(id)));
         let [combo, plain] = model.views();
+        // The field takes what the button leaves.
+        let controls = line(mtm, &[combo, plain, retry.view()]);
+        controls.setDistribution(NSStackViewDistribution::Fill);
+        set_width(&controls, FIELD_WIDTH);
         let view = row(
             mtm,
             &[
                 &entry(
                     mtm,
                     Label::new(mtm, "Model").view(),
-                    &[spinner.view(), combo, plain, retry.view()],
+                    &[spinner.view(), &controls],
                 ),
                 notice.view(),
                 &hint_view,
+                help.view(),
             ],
         );
         Self {
@@ -62,6 +72,7 @@ impl ModelRow {
             retry,
             reload,
             notice,
+            help,
         }
     }
 
@@ -69,8 +80,8 @@ impl ModelRow {
         &self.view
     }
 
-    pub(super) fn render(&self, service: &str, text: &TextView, can_change: bool) {
-        self.spinner.set(text.list == ModelList::Loading);
+    pub(super) fn render(&self, models: &ModelsView, can_change: bool) {
+        self.spinner.set(models.list == ModelList::Loading);
         let again = || {
             (
                 Face::new("Try Again", "arrow.clockwise"),
@@ -78,9 +89,10 @@ impl ModelRow {
             )
         };
         self.retry
-            .set((text.list == ModelList::Unavailable).then(again));
-        self.notice.set(text.notice.as_ref());
-        self.model.render(service, text, can_change);
+            .set((models.list == ModelList::Unavailable).then(again));
+        self.notice.set(models.notice.as_ref());
+        self.help.set_or_hide(models.help);
+        self.model.render(models, can_change);
     }
 }
 
@@ -141,9 +153,9 @@ impl OwnModelCard {
             .map_or(0, |place| place + 1);
         self.provider.select(Some(place));
         self.provider.view().setEnabled(model.can_change());
-        self.model.view().setHidden(shown.text.is_none());
-        if let (Some(id), Some(text)) = (shown.provider, &shown.text) {
-            self.model.render(id, text, model.can_change());
+        self.model.view().setHidden(shown.models.is_none());
+        if let Some(models) = &shown.models {
+            self.model.render(models, model.can_change());
         }
     }
 }

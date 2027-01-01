@@ -16,7 +16,7 @@ use crate::settings::OptionValues;
 use crate::settings::Theme;
 use crate::settings_model::Test;
 use crate::settings_model::TestedKey;
-use crate::settings_model::{Action, GeneralAction, Permission};
+use crate::settings_model::{Action, GeneralAction, Permission, Provider};
 use crate::shortcuts::ShortcutError;
 use crate::speech::microphone::MicAccess;
 use crate::store::PromptingEntry;
@@ -76,7 +76,7 @@ pub(super) enum Call {
     SaveKey(String, ApiKey),
     TestKey(Test, String, TestedKey),
     TestTextKey(String, TestedKey),
-    LoadModels(String),
+    LoadModels(Provider, bool),
     RemoveShortcut(String),
     Send(ApiKey, Request),
     LoadPrompting(i64),
@@ -586,8 +586,8 @@ impl Preferences for FakePlatform {
         self.log(Call::TestTextKey(account, key));
     }
 
-    fn load_models(&mut self, _service: Arc<dyn TextService>, account: String) {
-        self.log(Call::LoadModels(account));
+    fn load_models(&mut self, provider: Provider, needs_key: bool, _look_up: LookUp) {
+        self.log(Call::LoadModels(provider, needs_key));
     }
 }
 

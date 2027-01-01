@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::audio::{AudioEvent, AudioService, Input, Running};
 use crate::languages::{base, code_of_macos};
 use crate::secrets::ApiKey;
-use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
+use crate::services::{Choice, Failure, FailureKind, ModeText, OptionSpec};
 use crate::settings::OptionValues;
 
 /// 20 s of 50 ms chunks. They only wait until the session's task takes them.
@@ -24,18 +24,16 @@ const fn choice(value: &'static str, label: &'static str) -> Choice {
 const LANGUAGE: OptionSpec = OptionSpec {
     id: "languages",
     label: "Languages",
-    kind: OptionKind::UpTo {
-        max: MAX_LANGUAGES,
-        none: ModeText {
-            label: "Same as macOS",
-            help: "Recognizes the language of your Mac.",
-        },
-        together: None,
-        one_at_a_time: ModeText {
-            label: "One at a time, up to 3",
-            help: "Only the language shown in the dictation pop-up is recognized. Switch it \
+    max: MAX_LANGUAGES,
+    none: ModeText {
+        label: "Same as macOS",
+        help: "Recognizes the language of your Mac.",
+    },
+    together: None,
+    one_at_a_time: ModeText {
+        label: "One at a time, up to 3",
+        help: "Only the language shown in the dictation pop-up is recognized. Switch it \
                    there; your last choice is remembered.",
-        },
     },
     choices: LANGUAGES,
     help: "",

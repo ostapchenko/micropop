@@ -39,8 +39,10 @@ async fn listen() -> (TcpListener, Deepgram) {
 
 async fn listen_within(limit: Duration) -> (TcpListener, Deepgram) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/v1/listen", listener.local_addr().unwrap());
-    (listener, Deepgram::new(url, limit))
+    let address = listener.local_addr().unwrap();
+    let url = format!("ws://{address}/v1/listen");
+    let models = format!("http://{address}/v1/models");
+    (listener, Deepgram::new(url, models, limit))
 }
 
 fn start(service: &Deepgram, key: &str) -> (Running, UnboundedReceiver<AudioEvent>) {
@@ -72,13 +74,20 @@ async fn accept(listener: &TcpListener) -> Server {
 
 /// Answers the handshake with a plain HTTP status instead of a WebSocket.
 async fn refuse(listener: &TcpListener, status: &str) {
+    reply(listener, status, "").await;
+}
+
+/// Answers a plain HTTP request with this, and returns what was asked.
+async fn reply(listener: &TcpListener, status: &str, body: &str) -> String {
     let (mut stream, _) = timeout(PATIENCE, listener.accept()).await.unwrap().unwrap();
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
         request.push(stream.read_u8().await.unwrap());
     }
-    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+    let length = body.len();
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}");
     stream.write_all(response.as_bytes()).await.unwrap();
+    String::from_utf8(request).unwrap()
 }
 
 async fn next(events: &mut UnboundedReceiver<AudioEvent>) -> Option<AudioEvent> {
@@ -492,4 +501,73 @@ async fn a_key_check_gives_up_at_the_connect_limit() {
         .unwrap_err();
 
     check(&failure, FailureKind::Connection);
+}
+
+#[tokio::test]
+async fn live_models_are_listed_once_with_the_newest_first() {
+    let (listener, service) = listen().await;
+    let model = |name: &str, family: &str, streaming: bool| {
+        format!(
+            r#"{{"name":"x","canonical_name":"{name}","architecture":"{family}","languages":["en"],"streaming":{streaming}}}"#
+        )
+    };
+    let models = [
+        model("nova-2-meeting", "nova-2", true),
+        model("nova-3-medical", "nova-3", true),
+        model("nova-3-general", "nova-3", true),
+        model("nova-3-general", "nova-3", true),
+        model("nova-3-recorded", "nova-3", false),
+        model("phoneme", "unknown", true),
+    ];
+    let body = format!(r#"{{"stt":[{}],"tts":[]}}"#, models.join(","));
+
+    let asked = service.models(ApiKey::new(KEY));
+    let (found, request) = tokio::join!(asked, reply(&listener, "200 OK", &body));
+
+    assert_eq!(
+        found.unwrap(),
+        ["nova-3", "nova-3-medical", "nova-2-meeting"]
+    );
+    assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n"));
+    let header = format!("Authorization: Token {KEY}\r\n");
+    assert!(request.contains(&header), "the key is sent");
+}
+
+#[tokio::test]
+async fn models_that_cannot_be_listed_are_explained() {
+    for (status, body, kind) in [
+        ("401 Unauthorized", "", FailureKind::KeyRejected),
+        ("503 Service Unavailable", "", FailureKind::Service),
+        ("200 OK", "<html>", FailureKind::Service),
+    ] {
+        let (listener, service) = listen().await;
+        let asked = service.models(ApiKey::new(KEY));
+        let (found, _) = tokio::join!(asked, reply(&listener, status, body));
+        check(&found.unwrap_err(), kind);
+    }
+
+    let (listener, service) = listen_within(CONNECT_LIMIT).await;
+    let asked = timeout(PATIENCE, service.models(ApiKey::new(KEY)));
+    let failure = asked.await.unwrap().unwrap_err();
+    check(&failure, FailureKind::Connection);
+    assert!(failure.message.contains("in time"), "{failure}");
+    drop(listener);
+
+    let (_, service) = listen().await;
+    let failure = service.models(ApiKey::new(KEY)).await.unwrap_err();
+    check(&failure, FailureKind::Connection);
+}
+
+#[tokio::test]
+async fn a_refusal_points_to_the_model_if_it_is_not_the_default_one() {
+    for (model, points) in [("nova-3", false), ("nova-2-medical", true)] {
+        let (listener, service) = listen().await;
+        let options = OptionValues::from([("model".into(), vec![model.into()])]);
+        let (_running, mut events) = start_with(&service, KEY, &options);
+
+        refuse(&listener, "400 Bad Request").await;
+
+        let failure = fails(&mut events, FailureKind::Service).await;
+        assert_eq!(failure.message.contains("model"), points, "{failure}");
+    }
 }

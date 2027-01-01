@@ -5,7 +5,7 @@ mod macos;
 
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, FutureExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::debug::debug_name_only;
@@ -61,7 +61,7 @@ impl Running {
     }
 }
 
-/// A audio provider.
+/// An audio provider.
 pub trait AudioService: Send + Sync {
     /// The name it is saved under.
     fn id(&self) -> &'static str;
@@ -79,7 +79,23 @@ pub trait AudioService: Send + Sync {
         true
     }
 
-    /// What can be chosen in Settings.
+    /// The model used until another is chosen; `None` if there are none to choose from.
+    fn default_model(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What to know before choosing a model; empty if nothing is needed.
+    fn models_help(&self) -> &'static str {
+        ""
+    }
+
+    /// Looks up the models to choose from, the best first. The chosen one is among the options,
+    /// for [`chosen_model`](crate::settings::chosen_model). Must be polled on a tokio runtime.
+    fn models(&self, _key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {
+        async { Ok(Vec::new()) }.boxed()
+    }
+
+    /// What else can be chosen in Settings.
     fn options(&self) -> &'static [OptionSpec];
 
     /// These options, but for listening to one of these languages, by the codes of

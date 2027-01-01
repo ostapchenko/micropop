@@ -104,8 +104,7 @@ impl Page for TextPage {
         let help = text.as_ref().map_or("", |text| text.help);
         self.help.set_or_hide(help);
         if let Some(text) = &text {
-            let service = chosen.unwrap_or_default();
-            self.model.render(service, text, model.can_change());
+            self.model.render(&text.models, model.can_change());
         }
     }
 }

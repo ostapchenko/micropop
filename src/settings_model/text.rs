@@ -1,8 +1,8 @@
 //! The text provider in Settings: its key and its models.
 
 use super::key::{Key, KeyView, Test, TestFailure};
-use super::{Effect, SettingsModel, Storage, problem, sentence};
-use crate::notice::Notice;
+use super::models::{Models, ModelsView, Provider, default_label};
+use super::{Effect, SettingsModel, Storage};
 use crate::secrets::{ApiKey, SecretError};
 use crate::settings::text_account;
 use crate::text::TextService;
@@ -23,9 +23,13 @@ pub struct TextInfo {
 }
 
 impl TextInfo {
-    /// The default model as it is shown where none is chosen.
+    fn provider(&self) -> Provider {
+        Provider::Text(self.id)
+    }
+
+    /// What is used where no model is chosen.
     pub(super) fn default_label(&self) -> Option<String> {
-        self.default_model.map(|model| format!("{model} (default)"))
+        self.default_model.map(default_label)
     }
 }
 
@@ -66,40 +70,10 @@ pub enum TextAction {
 pub struct TextView {
     /// The key's row; `None` if the service needs none.
     pub key: Option<KeyView>,
-    /// The chosen model; empty for the default one.
-    pub model: String,
-    /// Shown while none is chosen.
-    pub placeholder: String,
-    /// How far the list of models is.
-    pub list: ModelList,
-    /// What is expected of the owner, or going on.
-    pub hint: String,
-    /// What is wrong, or still missing.
-    pub notice: Option<Notice>,
+    /// The model's row.
+    pub models: ModelsView,
     /// An explanation; empty if none is needed.
     pub help: &'static str,
-}
-
-/// How far the list of models is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelList {
-    /// It cannot be loaded without a key.
-    NeedsKey,
-    /// It is on its way.
-    Loading,
-    /// There are models to pick from.
-    Ready(Vec<String>),
-    /// There are none to pick from, but a name can be typed.
-    Unavailable,
-}
-
-#[derive(Debug, Default)]
-enum Models {
-    #[default]
-    Unknown,
-    Loading,
-    Loaded(Vec<String>),
-    Failed(String),
 }
 
 /// Everything about the text provider but which one is chosen.
@@ -124,25 +98,16 @@ impl Text {
                 account: text_account(service.id),
             }]
         } else {
-            self.load_models(service)
+            self.models.load(service.provider())
         }
-    }
-
-    fn load_models(&mut self, service: &TextInfo) -> Vec<Effect> {
-        self.models = Models::Loading;
-        vec![Effect::LoadModels {
-            service: service.id,
-        }]
     }
 
     /// Loads the models once more, unless that is going on or needs a key first.
     pub(super) fn reload_models(&mut self, service: &TextInfo) -> Vec<Effect> {
-        let possible = !service.needs_key || self.key.is_present();
-        if possible && !matches!(self.models, Models::Loading) {
-            self.load_models(service)
-        } else {
-            Vec::new()
+        if service.needs_key && !self.key.is_present() {
+            return Vec::new();
         }
+        self.models.reload(service.provider())
     }
 
     pub(super) fn key_found(
@@ -153,7 +118,7 @@ impl Text {
         let has_key = found == Ok(true);
         self.key.found(found);
         if has_key {
-            self.load_models(service)
+            self.models.load(service.provider())
         } else {
             Vec::new()
         }
@@ -168,7 +133,7 @@ impl Text {
     ) -> (Vec<Effect>, Option<String>) {
         let trouble = self.key.saved(result);
         let effects = if trouble.is_none() && open && self.key.is_present() {
-            self.load_models(service)
+            self.models.load(service.provider())
         } else {
             self.models = Models::Unknown;
             Vec::new()
@@ -177,12 +142,7 @@ impl Text {
     }
 
     pub(super) fn models_loaded(&mut self, result: Result<Vec<String>, TestFailure>) {
-        self.models = match result {
-            Ok(models) => Models::Loaded(models),
-            Err(TestFailure::NoKey) => Models::Unknown,
-            Err(TestFailure::Keychain(error)) => Models::Failed(sentence(&error)),
-            Err(TestFailure::Service(failure)) => Models::Failed(failure.message),
-        };
+        self.models.loaded(result);
     }
 
     pub(super) fn tested(&mut self, test: Test, result: Result<(), TestFailure>, name: &str) {
@@ -197,56 +157,10 @@ impl Text {
         fallback: Option<String>,
         usable: bool,
     ) -> TextView {
-        let name = service.name;
-        let (list, hint, notice) = match &self.models {
-            Models::Unknown if self.key.is_looking() => (
-                ModelList::NeedsKey,
-                "Waiting for the Keychain…".into(),
-                None,
-            ),
-            Models::Unknown => (
-                ModelList::NeedsKey,
-                format!("Save your {name} key above, and the models you can use appear here."),
-                None,
-            ),
-            Models::Loading => (
-                ModelList::Loading,
-                format!("Loading the list of models from {name}…"),
-                None,
-            ),
-            Models::Loaded(models) if models.is_empty() => (
-                ModelList::Unavailable,
-                "Install a model, then try again.".into(),
-                Some(Notice::Warning(format!("{name} has no models yet."))),
-            ),
-            Models::Loaded(models) => {
-                let count = match models.len() {
-                    1 => "1 model".to_owned(),
-                    count => format!("{count} models"),
-                };
-                let missing = model.is_empty() && fallback.is_none();
-                (
-                    ModelList::Ready(models.clone()),
-                    format!("{count} to pick from. Type to search."),
-                    missing
-                        .then(|| Notice::Warning(format!("Choose a model to start using {name}."))),
-                )
-            }
-            Models::Failed(reason) => (
-                ModelList::Unavailable,
-                "Try again, or type the name of a model.".into(),
-                Some(problem(format!(
-                    "The list of models could not be loaded. {reason}"
-                ))),
-            ),
-        };
+        let (provider, name) = (service.provider(), service.name);
         TextView {
             key: service.needs_key.then(|| self.key.view(usable)),
-            model: model.into(),
-            placeholder: fallback.unwrap_or_else(|| "Choose a model".into()),
-            list,
-            hint,
-            notice,
+            models: self.models.view(provider, name, &self.key, model, fallback),
             help: service.help,
         }
     }
@@ -339,93 +253,9 @@ impl SettingsModel {
     }
 }
 
-/// The models that contain every word typed, in any order and case.
-#[must_use]
-pub fn matching<'a>(models: &'a [String], typed: &str) -> Vec<&'a String> {
-    let typed = typed.to_lowercase();
-    let words: Vec<&str> = typed.split_whitespace().collect();
-    let fits = |model: &&String| {
-        let model = model.to_lowercase();
-        words.iter().all(|word| model.contains(word))
-    };
-    models.iter().filter(fits).collect()
-}
-
-/// The place among the matches of the one to offer first: the one with exactly this name, or else
-/// the first. None while nothing is typed.
-#[must_use]
-pub fn best(matches: &[&String], typed: &str) -> Option<usize> {
-    let typed = typed.trim();
-    if typed.is_empty() || matches.is_empty() {
-        return None;
-    }
-    let whole = |model: &&String| model.eq_ignore_ascii_case(typed);
-    Some(matches.iter().position(whole).unwrap_or(0))
-}
-
-/// What is said while the owner searches the models and this many of them match.
-#[must_use]
-pub fn search_hint(matches: usize, models: usize) -> String {
-    match matches {
-        0 => "No model matches. Press Return to use this name anyway.".into(),
-        1 => format!("1 of {models} models matches."),
-        some => format!("{some} of {models} models match."),
-    }
-}
-
-/// The model a search ends with if none was picked: the one with exactly this name, or the name
-/// as it is if no model matches. Part of a name leaves it at `current`.
-#[must_use]
-pub fn found(models: &[String], typed: &str, current: &str) -> String {
-    let typed = typed.trim();
-    let whole = models
-        .iter()
-        .find(|model| model.eq_ignore_ascii_case(typed));
-    if let Some(model) = whole {
-        model.clone()
-    } else if typed.is_empty() || matching(models, typed).is_empty() {
-        typed.into()
-    } else {
-        current.into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_search_finds_every_word_in_any_order_and_case() {
-        let models = ["claude-opus-5-6", "claude-sonnet-5-6", "gpt-5.6"].map(String::from);
-        let search = |typed| matching(&models, typed);
-        assert_eq!(search("SON"), ["claude-sonnet-5-6"]);
-        assert_eq!(
-            search("5-6 claude"),
-            ["claude-opus-5-6", "claude-sonnet-5-6"]
-        );
-        assert_eq!(search(" "), models.iter().collect::<Vec<_>>());
-        assert_eq!(search("llama"), Vec::<&String>::new());
-    }
-
-    #[test]
-    fn half_a_name_is_never_taken_for_a_model() {
-        let models = ["claude-opus-5-6", "claude-sonnet-5-6"].map(String::from);
-        let end = |typed| found(&models, typed, "before");
-        assert_eq!(end("son"), "before");
-        assert_eq!(end("Claude-Opus-5-6 "), "claude-opus-5-6");
-        assert_eq!(end("brand-new"), "brand-new");
-        assert_eq!(end(" "), "", "the default one");
-        assert_eq!(found(&[], "typed", "before"), "typed");
-    }
-
-    #[test]
-    fn the_exact_name_is_offered_before_longer_ones() {
-        let models = ["gpt-5-mini", "gpt-5"].map(String::from);
-        let place = |typed| best(&matching(&models, typed), typed);
-        assert_eq!(place("gpt"), Some(0));
-        assert_eq!(place("GPT-5"), Some(1));
-        assert_eq!(place(""), None);
-        assert_eq!(place("x"), None);
-    }
-
+    use super::super::models::ModelList;
     use super::super::tests::{find, said, unopened};
     use super::super::{Action, Answer};
     use super::*;
@@ -453,7 +283,8 @@ mod tests {
     }
 
     fn load(service: &'static str) -> Effect {
-        Effect::LoadModels { service }
+        let provider = Provider::Text(service);
+        Effect::LoadModels { provider }
     }
 
     #[test]
@@ -470,14 +301,21 @@ mod tests {
 
         assert_eq!(effects, [load("claude")]);
         model.answer(Answer::ModelsLoaded {
-            service: "claude",
+            provider: Provider::Text("claude"),
             result: Ok(vec!["a".into(), "b".into()]),
         });
         let text = model.text().unwrap();
-        assert_eq!(text.list, ModelList::Ready(vec!["a".into(), "b".into()]));
-        assert!(text.hint.contains("2 models"), "{}", text.hint);
-        assert_eq!(text.placeholder, "best (default)");
-        assert_eq!(text.notice, None);
+        assert_eq!(
+            text.models.list,
+            ModelList::Ready(vec!["a".into(), "b".into()])
+        );
+        assert!(
+            text.models.hint.contains("2 models"),
+            "{}",
+            text.models.hint
+        );
+        assert_eq!(text.models.placeholder, "best (default)");
+        assert_eq!(text.models.notice, None);
     }
 
     #[test]
@@ -519,7 +357,7 @@ mod tests {
             if settings.text == "ollama" && *last == load("ollama")));
         let text = model.text().unwrap();
         assert_eq!(text.key, None);
-        assert_eq!(text.placeholder, "Choose a model");
+        assert_eq!(text.models.placeholder, "Choose a model");
     }
 
     #[test]
@@ -527,10 +365,10 @@ mod tests {
         let (mut model, _) = opened();
         act(&mut model, TextAction::Choose("ollama"));
         model.answer(Answer::ModelsLoaded {
-            service: "claude",
+            provider: Provider::Text("claude"),
             result: Ok(vec!["a".into()]),
         });
-        assert_eq!(model.text().unwrap().list, ModelList::Loading);
+        assert_eq!(model.text().unwrap().models.list, ModelList::Loading);
     }
 
     #[test]
@@ -541,14 +379,14 @@ mod tests {
             message: "No connection.".into(),
         };
         model.answer(Answer::ModelsLoaded {
-            service: "claude",
+            provider: Provider::Text("claude"),
             result: Err(TestFailure::Service(failure)),
         });
         let text = model.text().unwrap();
-        assert!(said(text.notice).contains("No connection."));
-        assert_eq!(text.list, ModelList::Unavailable);
+        assert!(said(text.models.notice).contains("No connection."));
+        assert_eq!(text.models.list, ModelList::Unavailable);
         act(&mut model, TextAction::SetModel(" typed ".into()));
-        assert_eq!(model.text().unwrap().model, "typed");
+        assert_eq!(model.text().unwrap().models.model, "typed");
     }
 
     #[test]
@@ -570,7 +408,7 @@ mod tests {
         let (mut model, _) = opened();
         let row = |model: &SettingsModel| {
             let text = model.text().unwrap();
-            (text.list, text.hint)
+            (text.models.list, text.models.hint)
         };
         assert!(row(&model).1.contains("Keychain"));
         find(&mut model, "text.claude", Ok(false));
@@ -595,12 +433,12 @@ mod tests {
         let (mut model, _) = opened();
         find(&mut model, "text.claude", Ok(true));
         model.answer(Answer::ModelsLoaded {
-            service: "claude",
+            provider: Provider::Text("claude"),
             result: Err(TestFailure::Keychain(SecretError::Unreadable)),
         });
         assert_eq!(act(&mut model, TextAction::ReloadModels), [load("claude")]);
-        assert_eq!(model.text().unwrap().list, ModelList::Loading);
-        assert_eq!(model.text().unwrap().notice, None);
+        assert_eq!(model.text().unwrap().models.list, ModelList::Loading);
+        assert_eq!(model.text().unwrap().models.notice, None);
     }
 
     #[test]
@@ -608,14 +446,14 @@ mod tests {
         let (mut model, _) = opened();
         act(&mut model, TextAction::Choose("ollama"));
         let loaded = |models: &[&str]| Answer::ModelsLoaded {
-            service: "ollama",
+            provider: Provider::Text("ollama"),
             result: Ok(models.iter().map(ToString::to_string).collect()),
         };
         model.answer(loaded(&[]));
-        assert!(said(model.text().unwrap().notice).contains("no models yet"));
+        assert!(said(model.text().unwrap().models.notice).contains("no models yet"));
         model.answer(loaded(&["gemma4"]));
-        assert!(said(model.text().unwrap().notice).contains("Choose a model"));
+        assert!(said(model.text().unwrap().models.notice).contains("Choose a model"));
         act(&mut model, TextAction::SetModel("gemma4".into()));
-        assert_eq!(model.text().unwrap().notice, None);
+        assert_eq!(model.text().unwrap().models.notice, None);
     }
 }

@@ -20,8 +20,8 @@ use crate::audio::AudioService;
 use crate::clipboard::{self, CopyError};
 use crate::config;
 use crate::controller::{
-    Archive, Asking, GlobalShortcuts, Keys, Listening, Platform, Popup, Popups, Preferences,
-    Selection, Session, Sound, Speaking, Speech, Timer, Typing,
+    Archive, Asking, GlobalShortcuts, Keys, Listening, LookUp, Platform, Popup, Popups,
+    Preferences, Selection, Session, Sound, Speaking, Speech, Timer, Typing,
 };
 use crate::dictation::Status;
 use crate::history_model::{Deletion, Load, View};
@@ -36,7 +36,9 @@ use crate::secrets::{ApiKey, KeychainSecrets, Secrets};
 use crate::selection;
 use crate::services::{Failure, Switcher};
 use crate::settings::{OptionValues, Settings, Theme};
-use crate::settings_model::{Answer, Permission, SettingsModel, Test, TestFailure, TestedKey};
+use crate::settings_model::{
+    Answer, Permission, Provider, SettingsModel, Test, TestFailure, TestedKey,
+};
 use crate::shortcuts::{DICTATION, ShortcutError, Shortcuts, TRANSLATION};
 use crate::speech::SpeechInput;
 use crate::speech::microphone::{self, MicAccess};
@@ -612,21 +614,12 @@ impl Preferences for MacPlatform {
         self.with_key(account, key, move |key| service.check_key(key), done);
     }
 
-    fn load_models(&mut self, service: Arc<dyn TextService>, account: String) {
-        let id = service.id();
-        let done = move |result| {
-            answer_settings(Answer::ModelsLoaded {
-                service: id,
-                result,
-            });
-        };
-        if service.needs_key() {
-            let ask = move |key| service.models(key);
-            self.with_key(account, TestedKey::Saved, ask, done);
+    fn load_models(&mut self, provider: Provider, needs_key: bool, look_up: LookUp) {
+        let done = move |result| answer_settings(Answer::ModelsLoaded { provider, result });
+        if needs_key {
+            self.with_key(provider.account(), TestedKey::Saved, look_up, done);
         } else {
-            let models = service.models(ApiKey::new(""));
-            self.runtime
-                .spawn(async move { done(models.await.map_err(TestFailure::Service)) });
+            ask_with_key(self.runtime.handle(), Ok(ApiKey::new("")), look_up, done);
         }
     }
 }
@@ -810,7 +803,11 @@ mod tests {
     fn a_key_is_checked_from_a_thread_outside_the_runtime() {
         let runtime = Runtime::new().unwrap();
         // Nothing listens on this port.
-        let service = Deepgram::new("ws://127.0.0.1:1".into(), Duration::from_secs(1));
+        let service = Deepgram::new(
+            "ws://127.0.0.1:1".into(),
+            String::new(),
+            Duration::from_secs(1),
+        );
         let (send, receive) = mpsc::channel();
 
         ask_with_key(

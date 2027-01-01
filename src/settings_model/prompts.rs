@@ -255,6 +255,15 @@ mod tests {
     }
 
     #[test]
+    fn going_back_closes_the_editor_and_changes_nothing_else() {
+        let mut model = editing("refine");
+        assert_eq!(model.act(Action::Back), []);
+        assert!(model.editor().is_none());
+        assert_eq!(model.act(Action::Back), [], "there is nowhere to go");
+        assert_eq!(titles(&model).len(), 2);
+    }
+
+    #[test]
     fn prompts_move_within_the_list() {
         let mut model = opened(true);
         act(&mut model, PromptAction::Add);

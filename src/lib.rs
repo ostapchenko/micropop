@@ -10,6 +10,7 @@ mod deepgram;
 pub mod dictation;
 pub mod draft;
 pub mod history_model;
+mod http;
 pub mod keyboard;
 pub mod languages;
 pub mod level;

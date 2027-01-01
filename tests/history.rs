@@ -286,6 +286,16 @@ fn buttons_are_about_what_is_on_screen(mtm: MainThreadMarker) {
     assert!(history.sent(&[Action::ShowPage(2), Action::ShowPage(2)]));
     history.click("Newer");
     assert!(history.sent(&[Action::ShowPage(0)]));
+    let back = key_event(
+        &history.window,
+        NSEventType::KeyDown,
+        33,
+        "[",
+        COMMAND,
+        false,
+    );
+    assert!(history.window.performKeyEquivalent(&back));
+    assert!(history.sent(&[Action::ShowPage(0)]), "going back");
 
     history.model.select(EntryId::Dictation(8));
     history.render();

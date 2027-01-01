@@ -4,6 +4,7 @@ mod audio;
 mod general;
 mod key;
 mod login;
+mod models;
 mod own_model;
 mod permissions;
 mod prompts;
@@ -34,10 +35,11 @@ pub use audio::{AudioAction, AudioInfo, OptionView};
 pub use general::{GeneralAction, GeneralView, KEEP_CHOICES, THEMES};
 pub use key::{KeyView, Test, TestFailure, TestedKey};
 pub use login::{LoginAction, LoginView};
+pub use models::{ModelList, ModelsView, Provider, best, found, matching, search_hint};
 pub use own_model::{Feature, OwnModelAction, OwnModelView};
 pub use permissions::{Permission, PermissionView};
 pub use prompts::{Editor, PromptAction, PromptRow};
-pub use text::{ModelList, TextAction, TextInfo, TextView, best, found, matching, search_hint};
+pub use text::{TextAction, TextInfo, TextView};
 pub use translation::{TONES, TranslationAction, TranslationView};
 pub use voice::{VoiceAction, VoiceInfo, VoiceKey, VoicesView};
 
@@ -110,6 +112,8 @@ pub enum Action {
     ConfirmStartOver,
     /// Leave them alone after all.
     CancelStartOver,
+    /// Go back to the page that what is shown was opened from, if there is one.
+    Back,
     /// The window was closed.
     Close,
 }
@@ -175,10 +179,10 @@ pub enum Effect {
         /// The key to try.
         key: TestedKey,
     },
-    /// Look up which models a text provider offers.
+    /// Look up which models a provider offers.
     LoadModels {
-        /// The service's ID.
-        service: &'static str,
+        /// Whose they are.
+        provider: Provider,
     },
     /// Tell the owner outside the window, which is closed.
     Warn(String),
@@ -229,8 +233,8 @@ pub enum Answer {
     },
     /// After [`Effect::LoadModels`].
     ModelsLoaded {
-        /// The service's ID.
-        service: &'static str,
+        /// Whose they are.
+        provider: Provider,
         /// The models' IDs.
         result: Result<Vec<String>, TestFailure>,
     },
@@ -435,7 +439,7 @@ impl SettingsModel {
         }
         // A key still being saved answers by itself.
         if !self.audio.key.is_saving() {
-            self.audio.key.start_afresh();
+            self.audio.start_afresh();
         }
         if !self.voice.key.is_saving() {
             self.voice.key.start_afresh();
@@ -503,6 +507,7 @@ impl SettingsModel {
                 self.storage = Storage::Ready;
                 vec![Effect::Store(self.settings.clone())]
             }
+            Action::Back => self.act_on_prompts(PromptAction::Done),
             Action::Close => self.close(),
         }
     }
@@ -549,7 +554,7 @@ impl SettingsModel {
             Answer::KeyFound { account, found } => {
                 let mut effects = self.own_key_found(&account, &found);
                 if self.account().as_ref() == Some(&account) {
-                    self.audio.key.found(found);
+                    effects.extend(self.audio_key_found(found));
                 } else if self.own_account().as_ref() == Some(&account) {
                     self.voice.key.found(found);
                 } else if let Some(service) = self.text_service().copied()
@@ -567,14 +572,8 @@ impl SettingsModel {
                 self.text.tested(test, result, name);
                 Vec::new()
             }
-            Answer::ModelsLoaded { service, result } => {
-                if self.open {
-                    self.own_models_loaded(service, &result);
-                }
-                let wanted = self.text_service().map(|service| service.id);
-                if self.open && wanted == Some(service) {
-                    self.text.models_loaded(result);
-                }
+            Answer::ModelsLoaded { provider, result } => {
+                self.models_loaded(provider, result);
                 Vec::new()
             }
             Answer::AudioKeyTested { test, result } => {
@@ -698,9 +697,26 @@ impl SettingsModel {
         }))
     }
 
+    fn models_loaded(&mut self, provider: Provider, result: Result<Vec<String>, TestFailure>) {
+        if !self.open {
+            return;
+        }
+        self.own_models_loaded(provider, &result);
+        match provider {
+            Provider::Audio(id) if self.audio_service().is_some_and(|one| one.id == id) => {
+                self.audio.models.loaded(result);
+            }
+            Provider::Text(id) if self.text_service().is_some_and(|one| one.id == id) => {
+                self.text.models_loaded(result);
+            }
+            // Of a provider that is no longer chosen.
+            Provider::Audio(_) | Provider::Text(_) => {}
+        }
+    }
+
     fn key_saved(&mut self, account: &str, result: Result<(), SecretError>) -> Vec<Effect> {
         let (mut effects, trouble) = if self.account().as_deref() == Some(account) {
-            (Vec::new(), self.audio.key.saved(result))
+            self.audio_key_saved(result)
         } else if self.own_account().as_deref() == Some(account) {
             (Vec::new(), self.voice.key.saved(result))
         } else if let Some(service) = self.text_service().copied() {
@@ -894,7 +910,7 @@ mod tests {
     use super::audio::tests::{pick, with_languages};
     use super::*;
     use crate::services::ModeText;
-    use crate::services::{Choice, OptionKind, OptionSpec};
+    use crate::services::{Choice, OptionSpec};
 
     const CHOICES: &[Choice] = &[
         choice("en", "English"),
@@ -905,24 +921,15 @@ mod tests {
     const LANGUAGES: OptionSpec = OptionSpec {
         id: "languages",
         label: "Languages",
-        kind: OptionKind::UpTo {
-            max: 3,
-            none: NO_TEXT,
-            together: Some(NO_TEXT),
-            one_at_a_time: NO_TEXT,
-        },
+        max: 3,
+        none: NO_TEXT,
+        together: Some(NO_TEXT),
+        one_at_a_time: NO_TEXT,
         choices: CHOICES,
         help: "Help",
     };
     const NO_TEXT: ModeText = ModeText {
         label: "",
-        help: "",
-    };
-    const MODEL: OptionSpec = OptionSpec {
-        id: "model",
-        label: "Model",
-        kind: OptionKind::One,
-        choices: &[choice("big", "Big"), choice("small", "Small")],
         help: "",
     };
     const M: u16 = 46;
@@ -936,8 +943,10 @@ mod tests {
         let service = |id, name| AudioInfo {
             id,
             name,
-            options: &[MODEL, LANGUAGES],
+            options: &[LANGUAGES],
             needs_key: id != "free",
+            default_model: (id == "echo").then_some("big"),
+            models_help: "",
             help: "",
         };
         SettingsModel::new(vec![service("macos", "Main"), service("echo", "Echo")])

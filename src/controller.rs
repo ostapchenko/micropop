@@ -43,8 +43,8 @@ use translation::Desk;
 use voice::VoiceFlow;
 
 pub(crate) use platform::{
-    Archive, Asking, GlobalShortcuts, Keys, Listening, Platform, Popups, Preferences, Selection,
-    Speaking, Speech, Typing,
+    Archive, Asking, GlobalShortcuts, Keys, Listening, LookUp, Platform, Popups, Preferences,
+    Selection, Speaking, Speech, Typing,
 };
 
 /// How often time limits are checked and live text is saved.

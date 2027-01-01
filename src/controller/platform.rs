@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use global_hotkey::hotkey::HotKey;
 
 use crate::audio::AudioService;
@@ -14,9 +15,9 @@ use crate::notice::Notice;
 use crate::prompting::Cursor;
 use crate::prompts::Prompt;
 use crate::secrets::ApiKey;
-use crate::services::Switcher;
+use crate::services::{Failure, Switcher};
 use crate::settings::{OptionValues, Settings, Theme};
-use crate::settings_model::{Permission, SettingsModel, Test, TestedKey};
+use crate::settings_model::{Permission, Provider, SettingsModel, Test, TestedKey};
 use crate::shortcuts::ShortcutError;
 use crate::speech::microphone::MicAccess;
 use crate::store::{
@@ -30,6 +31,10 @@ use crate::ui::translation_popup::Scene as TranslationScene;
 use crate::voice::{Passage, Reading, Script, VoiceService};
 
 use super::{Popup, Session, Sound, Timer};
+
+/// Asks a provider for its models.
+pub(crate) type LookUp =
+    Box<dyn FnOnce(ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> + Send>;
 
 /// A speech session in progress. Dropping it stops the microphone and discards the rest.
 pub(crate) trait Speech {
@@ -230,9 +235,9 @@ pub(crate) trait Preferences {
         account: String,
         key: TestedKey,
     );
-    /// Looks up a text provider's models. Answers with
+    /// Looks up a provider's models, with its key if it needs one. Answers with
     /// [`Answer::ModelsLoaded`](crate::settings_model::Answer).
-    fn load_models(&mut self, service: Arc<dyn TextService>, account: String);
+    fn load_models(&mut self, provider: Provider, needs_key: bool, look_up: LookUp);
 }
 
 /// History and its window.

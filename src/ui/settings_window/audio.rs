@@ -10,6 +10,7 @@ use objc2_app_kit::{NSStackView, NSView};
 use super::Page;
 use super::controls::{Send, menu};
 use super::key_row::{KeyActions, KeyRow};
+use super::model_row::ModelRow;
 use super::option_row::OptionRow;
 use crate::settings_model::{Action, AudioAction, SettingsModel, VoiceAction, VoiceKey};
 use crate::ui::components::card::{Card, entry, hint, page, row, section};
@@ -29,12 +30,13 @@ const VOICE_KEY_ACTIONS: KeyActions = KeyActions {
     save: |key| Action::Voice(VoiceAction::SaveKey(key)),
 };
 
-/// The controls for the audio provider, its key and its options, and for the voice provider.
+/// The controls for the audio provider, its key, its model and its options, and for the voice provider.
 pub(super) struct AudioPage {
     view: Retained<NSStackView>,
     provider: Picker<Action>,
     help: Label,
     key: KeyRow,
+    model: ModelRow,
     /// Holds a row for each option of the chosen provider.
     options_view: Retained<NSStackView>,
     options: RefCell<Vec<OptionRow>>,
@@ -55,6 +57,12 @@ impl AudioPage {
         let provider = menu(mtm, send, "Audio provider");
         let help = hint(mtm, "");
         let key = KeyRow::new(mtm, send, KEY_ACTIONS);
+        let model = ModelRow::new(
+            mtm,
+            send,
+            |id| Action::Audio(AudioAction::SetModel(id)),
+            Action::Audio(AudioAction::ReloadModels),
+        );
         let options_view = column(mtm, &[]);
         options_view.setSpacing(0.0);
         let provider_row = row(
@@ -64,7 +72,10 @@ impl AudioPage {
                 help.view(),
             ],
         );
-        let card = Card::new(mtm, &[&provider_row, key.view(), &options_view]);
+        let card = Card::new(
+            mtm,
+            &[&provider_row, key.view(), model.view(), &options_view],
+        );
         let voice = menu(mtm, send, "Voice provider");
         let voice_help = hint(mtm, "");
         let voice_key = KeyRow::new(mtm, send, VOICE_KEY_ACTIONS);
@@ -115,6 +126,7 @@ impl AudioPage {
             provider,
             help,
             key,
+            model,
             options_view,
             options: RefCell::new(Vec::new()),
             voice,
@@ -234,6 +246,11 @@ impl Page for AudioPage {
         self.provider.select(place);
         self.provider.view().setEnabled(model.can_choose_audio());
         self.key.render(&model.audio_key());
+        let models = model.audio_models();
+        self.model.view().setHidden(models.is_none());
+        if let Some(models) = &models {
+            self.model.render(models, model.can_change());
+        }
         self.render_options(model);
         self.render_voice(model);
     }

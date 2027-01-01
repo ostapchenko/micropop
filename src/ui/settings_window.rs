@@ -34,6 +34,7 @@ use objc2_foundation::{
     ns_string,
 };
 
+use super::back::is_back;
 use super::components::button::Face;
 use super::components::card::{PAGE_WIDTH, actions, notice_of_width};
 use super::components::layout::{TopDown, around, column, scrolling, set_width};
@@ -51,7 +52,7 @@ use sidebar::Sidebar;
 use text::TextPage;
 use translation::TranslationPage;
 
-const SIZE: NSSize = NSSize::new(SIDEBAR_WIDTH + PAGE_WIDTH + 2.0 * MARGIN, 672.0);
+const SIZE: NSSize = NSSize::new(SIDEBAR_WIDTH + PAGE_WIDTH + 2.0 * MARGIN, 700.0);
 const SIDEBAR_WIDTH: f64 = 190.0;
 const MARGIN: f64 = 24.0;
 
@@ -70,10 +71,11 @@ define_class!(
     struct RecorderWindow;
 
     impl RecorderWindow {
-        // Keys are taken here while recording, before any view or menu sees them.
+        // Keys are taken here while recording, and what goes back always, before any view or menu
+        // sees them.
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &NSEvent) {
-            if !self.records(event) {
+            if !self.takes(event) {
                 // SAFETY: the superclass implements this method with this signature.
                 let () = unsafe { msg_send![super(self), sendEvent: event] };
             }
@@ -83,7 +85,7 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             // SAFETY: the superclass implements this method with this signature.
-            self.records(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            self.takes(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
     }
 );
@@ -109,6 +111,20 @@ impl RecorderWindow {
                 defer: true,
             ]
         }
+    }
+
+    fn takes(&self, event: &NSEvent) -> bool {
+        // While recording, the keys that go back are as good as any.
+        self.records(event) || self.go_back(event)
+    }
+
+    /// Goes back to the page before, if this asks for it, and says whether it did.
+    fn go_back(&self, event: &NSEvent) -> bool {
+        let back = is_back(event);
+        if back {
+            (self.ivars().send)(Action::Back);
+        }
+        back
     }
 
     fn records(&self, event: &NSEvent) -> bool {
