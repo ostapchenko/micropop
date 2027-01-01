@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::config::behavior::PAUSE;
+use crate::debug::debug_name_only;
 use crate::draft::{Cursor, Draft, Step, Voice};
 use crate::languages::recognize;
 use crate::speech::core::SpeechEvent;
@@ -151,6 +152,8 @@ pub struct Translation {
     insert_when_done: bool,
     closed: bool,
 }
+
+debug_name_only!(Translation);
 
 impl Translation {
     /// One between these languages, with this text to begin with.

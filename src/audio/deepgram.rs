@@ -11,6 +11,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::audio::{AudioEvent, AudioService, Input, Running};
 use crate::config::deepgram::{CONNECT_LIMIT, LISTEN_URL};
+use crate::debug::debug_name_only;
 use crate::deepgram::{Socket, connect, connection_lost, failure};
 use crate::secrets::ApiKey;
 use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
@@ -120,6 +121,8 @@ pub struct Deepgram {
     url: String,
     connect_limit: Duration,
 }
+
+debug_name_only!(Deepgram);
 
 impl Deepgram {
     /// The service at `url`, given up on if not connected within `connect_limit`.
@@ -256,12 +259,12 @@ async fn transcribe(
                         on_event(event);
                     }
                 }
-                Some(Reply::Metadata {}) if close_sent => return Ok(AudioEvent::Finished),
-                Some(Reply::Error {}) => {
+                Some(Reply::Metadata) if close_sent => return Ok(AudioEvent::Finished),
+                Some(Reply::Error) => {
                     return Err(failure(FailureKind::Service, "Deepgram reported an error."));
                 }
                 // Before `CloseStream`, metadata is no answer to it.
-                Some(Reply::Metadata {} | Reply::Unknown) => {}
+                Some(Reply::Metadata | Reply::Unknown) => {}
                 None if close_sent => return Ok(AudioEvent::CutOff),
                 None => return Err(connection_lost()),
             }
@@ -307,8 +310,8 @@ enum Reply {
         is_final: bool,
         channel: Channel,
     },
-    Metadata {},
-    Error {},
+    Metadata,
+    Error,
     #[serde(other)]
     Unknown,
 }

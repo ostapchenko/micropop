@@ -115,7 +115,7 @@ pub enum Action {
 
 /// What the app must do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
+#[expect(
     clippy::large_enum_variant,
     reason = "a few are made for each click, and never kept"
 )]

@@ -1,6 +1,7 @@
 //! The states of one dictation, from listening to closing.
 
 use crate::config::behavior::SAVE_INTERVAL;
+use crate::debug::debug_name_only;
 use std::time::Instant;
 
 use crate::services::Failure;
@@ -122,6 +123,8 @@ pub struct Dictation {
     /// Whether History has been given an entry for this dictation.
     stored: bool,
 }
+
+debug_name_only!(Dictation);
 
 impl Dictation {
     /// A dictation that starts listening.

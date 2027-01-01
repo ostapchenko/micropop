@@ -23,6 +23,7 @@ use super::keys::{KeyAction, KeyPress, edit_command, key_action};
 use super::language_menu::LanguageMenu;
 use super::menu_bar::Command;
 use super::microphone_menu::MicrophoneMenu;
+use crate::debug::debug_name_only;
 use crate::dictation::{Event, Next, State};
 use crate::level::Level;
 use crate::microphones::{Device, Devices, MenuEvent};
@@ -83,6 +84,8 @@ pub enum Menu {
 pub struct DictationPopup {
     parts: Rc<Parts>,
 }
+
+debug_name_only!(DictationPopup);
 
 impl DictationPopup {
     /// A hidden pop-up, which shows this level while listening.
@@ -226,7 +229,7 @@ impl Parts {
         add_trailing(&status_row, &[languages.view(), microphones.view()]);
 
         let text_box = TextBox::new(mtm, MAX_LINES, "Dictated text", {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || {
                 if let Some(parts) = this.upgrade() {
                     parts.edited();
@@ -236,7 +239,7 @@ impl Parts {
         let notice = NoticeView::new(mtm, on_action);
 
         let on_click = |act: fn(&Self)| {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || {
                 if let Some(parts) = this.upgrade() {
                     act(&parts);
@@ -263,7 +266,7 @@ impl Parts {
         let content = full_rows(mtm, &rows, WIDTH, MARGIN);
         let field = field_behind(mtm, text_box.view(), &content);
         let panel = Panel::new(mtm, &content, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move |press| this.upgrade().is_some_and(|parts| parts.key(press))
         });
 

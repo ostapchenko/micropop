@@ -233,7 +233,7 @@ mod tests {
     fn edits_are_used_and_stored_at_once() {
         let mut model = editing("refine");
         let stored = act(&mut model, PromptAction::Rename("Polish".into()));
-        assert!(matches!(&stored[..], [Effect::Store(settings)]
+        assert!(matches!(&*stored, [Effect::Store(settings)]
             if settings.prompts[0].name == "Polish"));
         act(&mut model, PromptAction::Instruct("Shorter.".into()));
         let prompt = &model.current().unwrap().prompts[0];
@@ -261,7 +261,7 @@ mod tests {
         act(&mut model, PromptAction::Done);
         let go = |id: &str, to| PromptAction::Move { id: id.into(), to };
         let stored = act(&mut model, go("refine", 2));
-        assert!(matches!(&stored[..], [Effect::Store(_)]));
+        assert!(matches!(&*stored, [Effect::Store(_)]));
         let moved = ["Quick question", "New prompt", "Refine message"];
         assert_eq!(titles(&model), moved);
         act(&mut model, go("refine", 0));
@@ -320,7 +320,7 @@ mod tests {
             code: D,
             modifiers: Modifiers::CONTROL,
         });
-        let [Effect::ResumeShortcuts, Effect::SetShortcut(name, key)] = &effects[..] else {
+        let [Effect::ResumeShortcuts, Effect::SetShortcut(name, key)] = &*effects else {
             panic!("unexpected: {effects:?}");
         };
         assert_eq!(name, "prompt.question");

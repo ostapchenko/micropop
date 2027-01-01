@@ -406,7 +406,6 @@ mod tests {
     use crate::clipboard::CopyError;
 
     use crate::config::behavior::PURGE_INTERVAL;
-    use crate::controller::Timer;
 
     use crate::controller::inserting::SWITCH_LIMIT;
 
@@ -415,24 +414,15 @@ mod tests {
     use crate::prompting::Cursor;
     use crate::prompting::{Event, Selected};
 
-    use crate::notice::Notice;
-    use crate::secrets::ApiKey;
-
-    use crate::services::FailureKind;
-
     use crate::settings_model::GeneralAction;
 
     use crate::settings_model::{Action as SettingsAction, TextAction};
-
-    use crate::speech::core::SpeechEvent;
 
     use crate::store::{EntryId, Kind};
     use crate::text::Request;
     use crate::text::Role;
 
     use crate::ui::prompting_popup::Listening;
-
-    use std::time::Duration;
 
     const ENTER: Event = Event::Enter {
         repeat: false,
@@ -644,7 +634,7 @@ mod tests {
         rig.chat_key();
 
         let sent = requests(&rig.calls());
-        let [(key, request)] = &sent[..] else {
+        let [(key, request)] = &*sent else {
             panic!("expected one request");
         };
         assert_eq!(key.as_str(), ANSWER_KEY);

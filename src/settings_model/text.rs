@@ -427,7 +427,7 @@ mod tests {
     }
 
     use super::super::tests::{find, said, unopened};
-    use super::super::{Action, Answer, SettingsModel};
+    use super::super::{Action, Answer};
     use super::*;
     use crate::services::{Failure, FailureKind};
     use crate::settings::Settings;
@@ -515,7 +515,7 @@ mod tests {
     fn a_service_without_keys_has_no_key_row_and_lists_its_models_at_once() {
         let (mut model, _) = opened();
         let effects = act(&mut model, TextAction::Choose("ollama"));
-        assert!(matches!(&effects[..], [Effect::Store(settings), last]
+        assert!(matches!(&*effects, [Effect::Store(settings), last]
             if settings.text == "ollama" && *last == load("ollama")));
         let text = model.text().unwrap();
         assert_eq!(text.key, None);
@@ -562,7 +562,7 @@ mod tests {
             account: "text.claude".into(),
             result: Err(SecretError::NoAccess("locked".into())),
         });
-        assert!(matches!(&effects[..], [Effect::Warn(_)]));
+        assert!(matches!(&*effects, [Effect::Warn(_)]));
     }
 
     #[test]

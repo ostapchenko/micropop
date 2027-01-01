@@ -7,6 +7,7 @@ mod schema;
 mod settings;
 mod worker;
 
+use crate::debug::debug_name_only;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
@@ -101,6 +102,8 @@ impl From<Box<dyn Error + Send + Sync>> for StoreError {
 pub struct Store {
     conn: SqliteConnection,
 }
+
+debug_name_only!(Store);
 
 impl Store {
     /// Opens or creates the database, readable only by this account, and brings it up to date.

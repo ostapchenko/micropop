@@ -62,10 +62,9 @@ impl Target {
     ) -> Retained<Self> {
         let this = Self::new(mtm, on_use);
         // SAFETY: the target implements `use:` with a sender. Controls hold it weakly.
-        unsafe {
-            control.setTarget(Some(&this));
-            control.setAction(Some(sel!(use:)));
-        }
+        unsafe { control.setTarget(Some(&this)) };
+        // SAFETY: as above.
+        unsafe { control.setAction(Some(sel!(use:))) };
         this
     }
 }

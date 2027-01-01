@@ -204,8 +204,8 @@ mod tests {
     fn a_missing_keychain_item_is_not_an_error() {
         assert_eq!(found(Err(keyring::Error::NoEntry)).unwrap(), None);
         assert_eq!(found(Ok("abc".into())).unwrap(), Some(ApiKey::new("abc")));
-        assert!(deleted(Err(keyring::Error::NoEntry)).is_ok());
-        assert!(deleted(Ok(())).is_ok());
+        deleted(Err(keyring::Error::NoEntry)).unwrap();
+        deleted(Ok(())).unwrap();
     }
 
     #[test]

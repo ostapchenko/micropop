@@ -27,6 +27,7 @@ use super::components::voice_bar::VoiceBar;
 use super::components::waiting::Waiting;
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
 use super::menu_bar::Command;
+use crate::debug::debug_name_only;
 use crate::level::Level;
 use crate::notice::{Notice, NoticeAction};
 use crate::prompting::{Cursor, Event, Prompting, Selected};
@@ -72,10 +73,14 @@ pub struct Scene<'a> {
     pub listening: Listening,
 }
 
+debug_name_only!(Scene<'_>);
+
 /// The pop-up of a prompt. It shows what it is given and reports what the owner does.
 pub struct PromptingPopup {
     parts: Rc<Parts>,
 }
+
+debug_name_only!(PromptingPopup);
 
 impl PromptingPopup {
     /// A hidden pop-up, which shows this level while listening.
@@ -265,11 +270,11 @@ impl Parts {
         messages.addArrangedSubview(waiting.view());
 
         let draft = TextBox::new(mtm, MAX_LINES, "Message", {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || with(&this, Self::draft_edited)
         });
         let icon = |act: fn(&Self)| {
-            let this = this.clone();
+            let this = Weak::clone(this);
             IconButton::new(mtm, Side::Above, move || with(&this, act))
         };
         let send = icon(Self::send_or_stop).sized(BUTTON, LINE, SEND_SYMBOL);
@@ -277,7 +282,7 @@ impl Parts {
 
         let notice = NoticeView::new(mtm, on_action);
         let voice = VoiceBar::new(mtm, level, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || {
                 with(&this, |parts| {
                     parts.report(Event::Microphone(parts.draft.cursor()));
@@ -285,7 +290,7 @@ impl Parts {
             }
         });
         let retry = Button::new(mtm, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || with(&this, |parts| parts.report(Event::Retry))
         })
         .with(Face::new("Try Again", "arrow.clockwise"));
@@ -306,13 +311,13 @@ impl Parts {
             MARGIN,
         );
         let panel = Panel::for_reading(mtm, &content, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move |press| this.upgrade().is_some_and(|parts| parts.key(press))
         });
 
         Self {
             mtm,
-            this: this.clone(),
+            this: Weak::clone(this),
             panel,
             content,
             title,
@@ -424,7 +429,7 @@ impl Parts {
             }
         }
         if rows.iter().any(|row| row.typing.get()) && !self.typist.is_running() {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             self.typist
                 .start(self.mtm, move || with(&this, Self::type_on));
         }
@@ -467,7 +472,7 @@ impl Parts {
             Role::Assistant => "Answer",
         };
         let text = TextBox::unlimited(mtm, description, {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             move || with(&this, |parts| parts.answer_edited(place))
         });
         text.set_editable(false);
@@ -478,11 +483,11 @@ impl Parts {
         width.setActive(true);
 
         let copy = Rc::new(IconButton::new(mtm, Side::AfterLine, {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             move || with(&this, |parts| parts.copy_message(place))
         }));
         let insert = IconButton::new(mtm, Side::AfterLine, {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             move || {
                 with(&this, |parts| {
                     parts.report(Event::Enter {
@@ -493,14 +498,14 @@ impl Parts {
             }
         });
         let listen = IconButton::new(mtm, Side::AfterLine, {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             move || with(&this, |parts| parts.report(Event::Listen(place)))
         });
         listen_button(&listen, false);
         copy.set(COPY.0, COPY.1, "", Ink::Plain);
         insert.set("text.insert", "Insert into the app", "↩", Ink::Plain);
         let edit = IconButton::new(mtm, Side::AfterLine, {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             move || with(&this, |parts| parts.toggle_editing(place))
         });
         edit_button(&edit, false);

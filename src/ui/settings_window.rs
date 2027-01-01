@@ -39,6 +39,7 @@ use super::components::card::{PAGE_WIDTH, actions, notice_of_width};
 use super::components::layout::{TopDown, around, column, scrolling, set_width};
 use super::components::notice::NoticeView;
 use super::present;
+use crate::debug::debug_name_only;
 use crate::settings_model::{Action, Pane, SettingsModel};
 use about::AboutPage;
 use audio::AudioPage;
@@ -216,6 +217,8 @@ pub struct SettingsWindow {
     // The window holds it weakly.
     _delegate: Retained<Delegate>,
 }
+
+debug_name_only!(SettingsWindow);
 
 impl SettingsWindow {
     /// A hidden window.

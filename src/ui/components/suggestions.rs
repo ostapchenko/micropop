@@ -227,12 +227,11 @@ impl Suggestions {
         });
         // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
-        // SAFETY: the table holds both weakly, and this object keeps the table, which is not
+        // SAFETY: the table holds it weakly, and this object keeps the table, which is not
         // shown once it is gone.
-        unsafe {
-            table.setDataSource(Some(ProtocolObject::from_ref(&*this)));
-            table.setDelegate(Some(ProtocolObject::from_ref(&*this)));
-        }
+        unsafe { table.setDataSource(Some(ProtocolObject::from_ref(&*this))) };
+        // SAFETY: as above.
+        unsafe { table.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this
     }
 

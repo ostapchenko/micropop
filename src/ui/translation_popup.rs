@@ -25,6 +25,7 @@ use super::components::voice_bar::{Listening, VoiceBar};
 use super::components::waiting::Waiting;
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
 use super::menu_bar::Command;
+use crate::debug::debug_name_only;
 use crate::draft::Cursor;
 use crate::languages;
 use crate::level::Level;
@@ -61,10 +62,14 @@ pub struct Scene<'a> {
     pub listening: Listening,
 }
 
+debug_name_only!(Scene<'_>);
+
 /// The translation pop-up. It shows what it is given and reports what the owner does.
 pub struct TranslationPopup {
     parts: Rc<Parts>,
 }
+
+debug_name_only!(TranslationPopup);
 
 impl TranslationPopup {
     /// A hidden pop-up, which shows this level while listening.
@@ -216,24 +221,24 @@ impl Parts {
         on_command: Box<dyn Fn(Command)>,
     ) -> Self {
         let icon = |event: fn(&Self) -> Event| {
-            let this = this.clone();
+            let this = Weak::clone(this);
             IconButton::new(mtm, TipSide::Above, move || {
                 with(&this, |parts| parts.report(event(parts)));
             })
         };
         let from = Picker::new(mtm, "Translate from", {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move |code| with(&this, |parts| parts.report(Event::From(code)))
         })
         .plain();
         let to = Picker::new(mtm, "Translate to", {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move |code| with(&this, |parts| parts.report(Event::To(code)))
         })
         .plain();
 
         let text = TextBox::new(mtm, MOST_LINES, "Text to translate", {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || with(&this, Self::edited)
         });
         text.set_placeholder("Enter text…");
@@ -265,7 +270,7 @@ impl Parts {
         let sides = side_by_side(mtm, &source.view, &result.view, swap.view());
         let notice = NoticeView::new(mtm, on_action);
         let voice = VoiceBar::new(mtm, level, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move || {
                 with(&this, |parts| {
                     parts.report(Event::Microphone(parts.source.text.cursor()));
@@ -280,13 +285,13 @@ impl Parts {
         }
         let content = above_each_other(mtm, &sides, &[notice.view(), &bottom]);
         let panel = Panel::for_reading(mtm, &content, {
-            let this = this.clone();
+            let this = Weak::clone(this);
             move |press| this.upgrade().is_some_and(|parts| parts.key(press))
         });
 
         Self {
             mtm,
-            this: this.clone(),
+            this: Weak::clone(this),
             panel,
             source,
             result,
@@ -385,7 +390,7 @@ impl Parts {
             self.typist.stop();
             text.follow(translation.result());
         } else if !self.typist.is_running() && shown != translation.result() {
-            let this = self.this.clone();
+            let this = Weak::clone(&self.this);
             self.typist
                 .start(self.mtm, move || with(&this, Self::type_on));
         }

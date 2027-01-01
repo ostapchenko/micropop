@@ -184,11 +184,10 @@ impl Sidebar {
         table.setRowHeight(ROW_HEIGHT);
         table.setAllowsEmptySelection(false);
         name(&table, "Settings pages");
-        // SAFETY: the table holds both weakly, and `Sidebar` keeps them alive.
-        unsafe {
-            table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
-            table.setDelegate(Some(ProtocolObject::from_ref(&*list)));
-        }
+        // SAFETY: the table holds it weakly, and `Sidebar` keeps it alive.
+        unsafe { table.setDataSource(Some(ProtocolObject::from_ref(&*list))) };
+        // SAFETY: as above.
+        unsafe { table.setDelegate(Some(ProtocolObject::from_ref(&*list))) };
         let view = scrolling(mtm, &table);
         Self { view, table, list }
     }

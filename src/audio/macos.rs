@@ -188,7 +188,6 @@ async fn transcribe(
 }
 
 /// What the Swift side reports, by the numbers it has for that, and the text that comes with it.
-#[derive(Debug, PartialEq, Eq)]
 struct Report(i32, String);
 
 fn event(Report(kind, text): Report) -> AudioEvent {
@@ -226,7 +225,7 @@ fn broken() -> Failure {
 
 type Reports = mpsc::UnboundedSender<Report>;
 
-// SAFETY: `macos/speech.swift` defines these functions with the same types.
+// `macos/speech.swift` defines these functions with the same types.
 unsafe extern "C" {
     fn micropop_speech_start(
         language: *const c_char,
@@ -280,9 +279,10 @@ impl Drop for Session {
 }
 
 extern "C" fn report(context: *mut c_void, kind: i32, text: *const c_char) {
-    // SAFETY: the context is the `Reports` that `start` boxed, not released yet. The text is a
-    // string that ends with zero and lives during the call.
-    let (reports, text) = unsafe { (&*context.cast::<Reports>(), CStr::from_ptr(text)) };
+    // SAFETY: the context is the `Reports` that `start` boxed, not released yet.
+    let reports = unsafe { &*context.cast::<Reports>() };
+    // SAFETY: the text is a string that ends with zero and lives during the call.
+    let text = unsafe { CStr::from_ptr(text) };
     // Fails only once nobody listens any more.
     let _ = reports.send(Report(kind, text.to_string_lossy().into_owned()));
 }

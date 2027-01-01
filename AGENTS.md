@@ -41,7 +41,14 @@ Run `make lint` and `make test` before calling a change done.
 - What the owner can choose goes into `Settings` with a default. `src/store/settings.rs` saves it as one key and a plain text, never JSON.
 - History tables start with `history_`. A new kind of entry gets a table of its own beside `history_entries`. Query with Diesel, and write SQL only in migrations and for `PRAGMA`.
 - Keep decisions in plain code that tests can reach without AppKit. The controller runs on the main thread and never waits, except to save when quitting.
-- Write short functions with clear names. No `unwrap`, `expect` or `panic` outside tests. Every `unsafe` block has a `// SAFETY:` comment, and public items a short doc comment. Other comments only say *why*.
+- Name actions with verbs, and yes/no questions with `is_`, `has_`, `can_` or `should_`. Avoid vague names like `process` or `handle_data`.
+- Put the main functions first in a file, then the private ones they call, so it reads from top to bottom.
+- Extract a function when its name makes the caller clearer, not to reach a length. Keep steps together when their order matters.
+- Split a file when it has two jobs, not when it gets long. Make no `helpers`, `common` or `utils` files.
+- Return a `Result` for what can go wrong in use: network, macOS, files, what the owner typed. What only a bug in Micropop can cause is a panic, with `expect("why this always holds")`, never `unwrap`. Rule it out with a type where that is simple, and never catch a panic to go on.
+- Use types that cannot hold a wrong value. A type that stands for a checked value checks it when it is made.
+- Every `unsafe` block does one unsafe thing and has a `// SAFETY:` comment. Public items have a short doc comment, which says what is true now and not how it came to be. Other comments only say *why*.
+- Prefer a type or a lint over a written rule. Make an exception to a lint with `#[expect(..., reason = "...")]`, not `#[allow]`.
 
 ## Product
 
@@ -59,6 +66,7 @@ Run `make lint` and `make test` before calling a change done.
 
 - Name a test after the behavior it checks. Test features and units as they are now, never that a change was made.
 - When a feature changes, update its tests instead of adding one. Never repeat a list or constant from the code, or test macOS or a package.
+- Check a change with a real test, not a throwaway script.
 - Never contact a real service, and never use the owner's Keychain, History or clipboard.
 - Test the controller on the fake platform in `src/controller/tests.rs`.
 - List window tests in `run_checks!` at the end of their file, or they never run. They must not show anything or take the keyboard.
@@ -66,6 +74,6 @@ Run `make lint` and `make test` before calling a change done.
 ## Do Not Break
 
 - **Saved data:** never edit a released migration. Add one, and change `schema.rs` and `models/` with it. Before the first release, edit the first migration instead, without code or tests for old data, and tell the owner: it does not run again on a database that exists. Only the owner runs `make reset`, which deletes their data and keys.
-- **Privacy:** never log keys or what was said, asked, answered or translated, or put them in an error. Keys belong only in the Keychain.
+- **Privacy:** never log keys or what was said, asked, answered or translated, or put them in an error or a panic. A type that holds them gets `debug_name_only!` or a `Debug` that leaves them out. Keys belong only in the Keychain.
 - **Deleting:** delete what the owner made only after they agree.
 - **Packages:** ask the owner before adding one. It must be well established, and every locked version at least 14 days old.

@@ -1,5 +1,6 @@
 //! Named global shortcuts.
 
+use crate::debug::debug_name_only;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -395,6 +396,8 @@ pub struct Shortcuts {
     table: Rc<RefCell<Table<GlobalHotKeyManager>>>,
 }
 
+debug_name_only!(Shortcuts);
+
 impl Shortcuts {
     /// Starts listening; `on_press` is told the name of each shortcut pressed.
     ///
@@ -462,7 +465,6 @@ impl Shortcuts {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
 
     use super::*;
 

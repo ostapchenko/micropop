@@ -113,7 +113,7 @@ impl<T: Clone + PartialEq + 'static> Chips<T> {
             .iter()
             .map(|chip| chip.view().fittingSize().width)
             .collect();
-        let mut left = &chips[..];
+        let mut left = &*chips;
         for count in in_lines(&widths, ROOM) {
             let (now, later) = left.split_at(count);
             let views: Vec<&NSView> = now.iter().map(|chip| &***chip.view()).collect();

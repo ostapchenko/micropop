@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::debug::debug_name_only;
 use crate::secrets::ApiKey;
 use crate::services::{Failure, OptionSpec};
 use crate::settings::OptionValues;
@@ -46,6 +47,8 @@ pub struct Running {
     /// Never sent to: the session stops when this is dropped.
     _cancel: oneshot::Sender<()>,
 }
+
+debug_name_only!(Running);
 
 impl Running {
     /// The handle to a session that stops when `cancel` is dropped.

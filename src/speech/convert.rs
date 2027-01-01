@@ -1,5 +1,6 @@
 //! Turns captured audio into what speech-to-text takes: 16 kHz mono 16-bit.
 
+use crate::debug::debug_name_only;
 use std::f64::consts::{PI, TAU};
 
 const OUTPUT_RATE: u32 = 16_000;
@@ -29,10 +30,12 @@ pub struct Converter {
     reach: u64,
 }
 
+debug_name_only!(Converter);
+
 impl Converter {
     /// Converts audio captured at `input_rate` with `channels` interleaved channels.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a few hundred samples at most, and positive"
@@ -81,7 +84,7 @@ impl Converter {
     }
 
     /// Averages the channels of each complete frame.
-    #[allow(clippy::cast_precision_loss, reason = "a handful of channels")]
+    #[expect(clippy::cast_precision_loss, reason = "a handful of channels")]
     fn mix(&mut self, samples: &[f32]) {
         for &sample in samples {
             self.frame.push(sample);
@@ -113,7 +116,7 @@ impl Converter {
 
     /// The low-passed signal at input position `whole + fraction / OUTPUT_RATE`,
     /// by a Blackman-windowed sinc. Input before the start or after the end is silence.
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
         reason = "offsets are small, and the result is clamped to the i16 range"
@@ -152,11 +155,10 @@ impl Converter {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::TAU;
 
     use super::*;
 
-    #[allow(clippy::cast_possible_truncation, reason = "test audio")]
+    #[expect(clippy::cast_possible_truncation, reason = "test audio")]
     fn tone(rate: u32, frequency: f64, frames: u32) -> Vec<f32> {
         (0..frames)
             .map(|n| (0.5 * (TAU * frequency * f64::from(n) / f64::from(rate)).sin()) as f32)

@@ -11,6 +11,7 @@ use objc2_foundation::{
     NSTimeZone,
 };
 
+use crate::debug::debug_name_only;
 use crate::dictation::Status;
 use crate::languages;
 use crate::notice::Notice;
@@ -76,6 +77,8 @@ pub enum Action {
     Close,
 }
 
+debug_name_only!(Action);
+
 /// What to delete from History.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deletion {
@@ -136,6 +139,8 @@ pub enum Contents {
     },
 }
 
+debug_name_only!(Contents);
+
 /// What an open window shows.
 pub struct View {
     /// The main part.
@@ -147,6 +152,8 @@ pub struct View {
     /// The last page asked for, which may still be on its way.
     wanted: Load,
 }
+
+debug_name_only!(View);
 
 impl View {
     /// The part of History that is shown.
@@ -163,6 +170,8 @@ pub struct HistoryModel {
     view: Option<View>,
     loads: u64,
 }
+
+debug_name_only!(HistoryModel);
 
 impl HistoryModel {
     /// Opens the window on the newest entries, or refreshes an open one.
@@ -463,7 +472,6 @@ pub fn preview(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use objc2_foundation::NSString;
 
     use super::*;
 

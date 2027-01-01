@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 use super::{Request, Role, Sending, TextEvent, TextService};
 use crate::config::ai;
+use crate::debug::debug_name_only;
 use crate::secrets::ApiKey;
 use crate::services::{Failure, FailureKind};
 
@@ -33,6 +34,8 @@ const OLLAMA: &str = "Ollama";
 pub struct Claude {
     address: String,
 }
+
+debug_name_only!(Claude);
 
 impl Claude {
     /// The service at this address, for tests.
@@ -108,6 +111,8 @@ impl TextService for Claude {
 pub struct OpenAi {
     address: String,
 }
+
+debug_name_only!(OpenAi);
 
 impl OpenAi {
     /// The service at this address, for tests.
@@ -185,6 +190,8 @@ impl TextService for OpenAi {
 pub struct Ollama {
     address: String,
 }
+
+debug_name_only!(Ollama);
 
 impl Ollama {
     /// The service at this address, for tests.

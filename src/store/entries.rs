@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Record, SaveKind, Store, StoreError, Translated};
+use crate::debug::debug_name_only;
 use crate::dictation::Status;
 
 /// The History entry of one dictation, created by its first save.
@@ -16,6 +17,8 @@ pub struct DictationEntry {
     /// `None` until the entry exists, and again once the next save must create another.
     id: Arc<Mutex<Option<i64>>>,
 }
+
+debug_name_only!(DictationEntry);
 
 impl DictationEntry {
     /// The entry of a dictation started at this time; nothing is written yet.
@@ -80,6 +83,8 @@ pub struct PromptingEntry {
     id: Arc<Mutex<Option<i64>>>,
 }
 
+debug_name_only!(PromptingEntry);
+
 impl PromptingEntry {
     /// The entry of a prompt that is in History under this ID.
     #[must_use]
@@ -116,6 +121,8 @@ impl PromptingEntry {
 pub struct TranslationEntry {
     id: Arc<Mutex<Option<i64>>>,
 }
+
+debug_name_only!(TranslationEntry);
 
 impl TranslationEntry {
     /// Writes the translation, creating the entry if there is none. An entry deleted from
@@ -227,7 +234,7 @@ mod tests {
         // As after a crash: the answer is still marked incomplete.
         let mut store = Store::open(&path).unwrap();
         let page = store.page(Some(Kind::Prompt), 0).unwrap();
-        let [shown] = &page.entries[..] else {
+        let [shown] = &*page.entries else {
             panic!("expected one entry");
         };
         assert_eq!(shown.created_ms, 9);
@@ -240,7 +247,7 @@ mod tests {
         );
         assert_eq!(shown.text, "You: question\n\nAI (incomplete): half an ans");
         assert_eq!(shown.id, EntryId::Prompting(1));
-        assert!(store.prompting(1).unwrap() == Some(talk));
+        assert_eq!(store.prompting(1).unwrap(), Some(talk));
     }
 
     #[test]

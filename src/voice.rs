@@ -10,6 +10,7 @@ use std::sync::Arc;
 use objc2::MainThreadMarker;
 use tokio::runtime::Handle;
 
+use crate::debug::debug_name_only;
 use crate::secrets::ApiKey;
 use crate::services::{Choice, Failure};
 use crate::settings::OptionValues;
@@ -30,6 +31,8 @@ pub enum Passage {
 pub struct Reading {
     _voice: Box<dyn Any>,
 }
+
+debug_name_only!(Reading, Script);
 
 impl Reading {
     /// The handle to a voice that stops when `voice` is dropped.
@@ -67,7 +70,7 @@ impl Voices {
 }
 
 /// What is to be read aloud.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Script {
     /// The text.
     pub text: String,

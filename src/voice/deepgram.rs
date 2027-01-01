@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use super::player::{Piece, play};
 use super::{OnEnd, Reading, Script, VoiceService, Voices};
 use crate::config::deepgram::{CONNECT_LIMIT, SPEAK_URL};
+use crate::debug::debug_name_only;
 use crate::deepgram::{connect, connection_lost, failure};
 use crate::languages::base;
 use crate::secrets::ApiKey;
@@ -44,6 +45,8 @@ pub struct DeepgramVoice {
     url: String,
     connect_limit: Duration,
 }
+
+debug_name_only!(DeepgramVoice);
 
 impl DeepgramVoice {
     /// The service at `url`, given up on if not connected within `connect_limit`.
@@ -80,8 +83,8 @@ impl DeepgramVoice {
                 Message::Binary(bytes) => on_audio(samples(&bytes)),
                 // What can't be understood is ignored, so that new kinds of message do no harm.
                 Message::Text(text) => match serde_json::from_str(&text) {
-                    Ok(Reply::SpeechMetadata {} | Reply::SessionMetadata {}) => return Ok(()),
-                    Ok(Reply::Error {}) => {
+                    Ok(Reply::SpeechMetadata | Reply::SessionMetadata) => return Ok(()),
+                    Ok(Reply::Error) => {
                         return Err(failure(
                             FailureKind::Service,
                             "Deepgram could not read this text.",
@@ -198,9 +201,9 @@ impl Drop for Playing {
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 enum Reply {
-    SpeechMetadata {},
-    SessionMetadata {},
-    Error {},
+    SpeechMetadata,
+    SessionMetadata,
+    Error,
     #[serde(other)]
     Unknown,
 }

@@ -1,6 +1,6 @@
 //! The languages to translate between, and what language a text is in.
 
-#[allow(
+#[expect(
     deprecated,
     reason = "its successor is in a framework that would need another package"
 )]
@@ -125,7 +125,7 @@ pub fn code_of_macos(language: &str) -> &str {
 /// with numbers.
 #[must_use]
 pub fn detect(text: &str) -> Option<String> {
-    #[allow(deprecated, reason = "as above")]
+    #[expect(deprecated, reason = "as above")]
     let found = NSLinguisticTagger::dominantLanguageForString(&NSString::from_str(text))?;
     let found = found.to_string();
     (found != "und").then_some(found)

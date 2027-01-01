@@ -48,17 +48,17 @@ impl VoiceService for MacVoice {
         on_end: OnEnd,
     ) -> Reading {
         let delegate = Delegate::new(on_end);
-        // SAFETY: the synthesizer holds its delegate weakly, and `Voice` keeps both. The text
-        // and the voice are valid objects.
-        let synthesizer = unsafe {
-            let synthesizer = AVSpeechSynthesizer::new();
-            synthesizer.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            let utterance =
-                AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(&script.text));
-            utterance.setVoice(voice(&script.language).as_deref());
-            synthesizer.speakUtterance(&utterance);
-            synthesizer
-        };
+        // SAFETY: it takes nothing and returns a new object.
+        let synthesizer = unsafe { AVSpeechSynthesizer::new() };
+        // SAFETY: the synthesizer holds its delegate weakly, and `Voice` keeps both.
+        unsafe { synthesizer.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        let text = NSString::from_str(&script.text);
+        // SAFETY: the text is a valid string.
+        let utterance = unsafe { AVSpeechUtterance::speechUtteranceWithString(&text) };
+        // SAFETY: the voice is a valid object, or none for the usual one.
+        unsafe { utterance.setVoice(voice(&script.language).as_deref()) };
+        // SAFETY: the utterance is new, and so was never read before.
+        unsafe { synthesizer.speakUtterance(&utterance) };
         Reading::new(Voice {
             synthesizer,
             _delegate: delegate,
@@ -69,25 +69,36 @@ impl VoiceService for MacVoice {
 /// The best voice for a language. Among equals, the one macOS would use.
 fn voice(language: &str) -> Option<Retained<AVSpeechSynthesisVoice>> {
     let wanted = code_of_macos(language);
-    // SAFETY: these methods only look up installed voices and read what they are.
-    unsafe {
-        let own = AVSpeechSynthesisVoice::currentLanguageCode().to_string();
-        let region = if base(&own) == base(wanted) {
-            own
-        } else {
-            wanted.to_owned()
-        };
-        let usual = AVSpeechSynthesisVoice::voiceWithLanguage(Some(&NSString::from_str(&region)));
-        let best = AVSpeechSynthesisVoice::speechVoices()
-            .iter()
-            .filter(|voice| base(&voice.language().to_string()) == base(wanted))
-            .max_by_key(|voice| voice.quality().0);
-        match (usual, best) {
-            (Some(usual), Some(best)) if best.quality().0 > usual.quality().0 => Some(best),
-            (Some(usual), _) => Some(usual),
-            (None, best) => best,
-        }
+    // SAFETY: it only reads which language macOS uses.
+    let own = unsafe { AVSpeechSynthesisVoice::currentLanguageCode() }.to_string();
+    let region = if base(&own) == base(wanted) {
+        own
+    } else {
+        wanted.to_owned()
+    };
+    let region = NSString::from_str(&region);
+    // SAFETY: it only looks up an installed voice.
+    let usual = unsafe { AVSpeechSynthesisVoice::voiceWithLanguage(Some(&region)) };
+    // SAFETY: as above, for all of them.
+    let best = unsafe { AVSpeechSynthesisVoice::speechVoices() }
+        .iter()
+        .filter(|voice| base(&language_of(voice)) == base(wanted))
+        .max_by_key(|voice| quality(voice));
+    match (usual, best) {
+        (Some(usual), Some(best)) if quality(&best) > quality(&usual) => Some(best),
+        (Some(usual), _) => Some(usual),
+        (None, best) => best,
     }
+}
+
+fn language_of(voice: &AVSpeechSynthesisVoice) -> String {
+    // SAFETY: it only reads what the voice is.
+    unsafe { voice.language() }.to_string()
+}
+
+fn quality(voice: &AVSpeechSynthesisVoice) -> isize {
+    // SAFETY: as above.
+    unsafe { voice.quality() }.0
 }
 
 struct Voice {

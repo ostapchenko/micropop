@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use crate::audio::AudioEvent;
 use crate::config::behavior::{IDLE_LIMIT, LAST_WORDS_LIMIT};
+use crate::debug::debug_name_only;
 use crate::services::{Failure, FailureKind};
 use crate::speech::transcript::Transcript;
 
@@ -41,6 +42,8 @@ pub struct SpeechCore {
     transcript: Transcript,
     phase: Phase,
 }
+
+debug_name_only!(SpeechCore);
 
 impl SpeechCore {
     /// A session that is still connecting to the service of this name.

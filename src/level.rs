@@ -28,7 +28,7 @@ impl Level {
 }
 
 /// How loud these samples sound. The ear, like decibels, hears ratios.
-#[allow(clippy::cast_precision_loss, reason = "a few thousand samples at most")]
+#[expect(clippy::cast_precision_loss, reason = "a few thousand samples at most")]
 fn loudness(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;

@@ -304,7 +304,6 @@ fn stopped_working() -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::FailureKind;
 
     fn kind_of(error: ErrorKind) -> Option<FailureKind> {
         capture_failure(error).map(|failure| failure.kind)

@@ -16,6 +16,7 @@ use super::schema::{
 };
 use super::{Store, StoreError};
 use crate::config::behavior::PAGE_SIZE;
+use crate::debug::debug_name_only;
 use crate::dictation::Status;
 use crate::languages;
 use crate::text::{Message, Role, transcript};
@@ -127,6 +128,8 @@ pub struct Record {
     pub messages: Vec<Message>,
 }
 
+debug_name_only!(Record);
+
 /// A translation as it is saved.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Translated {
@@ -137,6 +140,8 @@ pub struct Translated {
     /// The translation.
     pub result: String,
 }
+
+debug_name_only!(Translated);
 
 /// Why a prompt is saved, which decides whether one deleted meanwhile comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

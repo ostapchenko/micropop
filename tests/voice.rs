@@ -38,11 +38,6 @@ async fn speak(replies: Vec<Message>) -> (Vec<String>, Vec<i16>, Result<(), Fail
     let (ended, asked) = timeout(PATIENCE, both).await.unwrap();
     (asked, heard.into_inner().unwrap(), ended)
 }
-
-#[allow(
-    clippy::result_large_err,
-    reason = "the handshake's callback has to return this type"
-)]
 async fn serve(listener: TcpListener, replies: Vec<Message>) -> Vec<String> {
     let (stream, _) = listener.accept().await.unwrap();
     let mut asked = Vec::new();

@@ -13,6 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSObject, NSString, ns_string};
 
 use super::components::logo;
+use crate::debug::debug_name_only;
 use crate::prompts::Prompt;
 use crate::shortcuts::{self, DICTATION, TRANSLATION, key_name};
 
@@ -176,6 +177,8 @@ pub struct StatusMenu {
     // Menu items hold their target weakly.
     target: Retained<MenuTarget>,
 }
+
+debug_name_only!(StatusMenu);
 
 impl StatusMenu {
     /// A menu whose chosen commands go to `on_command`.

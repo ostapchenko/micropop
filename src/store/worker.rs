@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
 use super::{Store, StoreError};
+use crate::debug::debug_name_only;
 
 type Job = Box<dyn FnOnce(Result<&mut Store, StoreError>) + Send>;
 
@@ -14,6 +15,8 @@ pub struct StoreWorker {
     jobs: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
 }
+
+debug_name_only!(StoreWorker);
 
 impl StoreWorker {
     /// Starts the thread; the database is opened for the first job.

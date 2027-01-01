@@ -167,11 +167,10 @@ impl ModelField {
         // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         known.replace(Weak::from_retained(&this));
-        // SAFETY: the fields hold their delegate weakly, and it keeps them.
-        unsafe {
-            NSComboBox::setDelegate(&combo, Some(ProtocolObject::from_ref(&*this)));
-            plain.setDelegate(Some(ProtocolObject::from_ref(&*this)));
-        }
+        // SAFETY: the field holds its delegate weakly, and the delegate keeps the field.
+        unsafe { NSComboBox::setDelegate(&combo, Some(ProtocolObject::from_ref(&*this))) };
+        // SAFETY: as above.
+        unsafe { plain.setDelegate(Some(ProtocolObject::from_ref(&*this))) };
         this
     }
 

@@ -1,6 +1,6 @@
 //! The menu of the status item, with real `AppKit` objects.
 
-#[allow(
+#[expect(
     dead_code,
     unused_imports,
     reason = "a menu has no window, which most of this is for"

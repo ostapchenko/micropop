@@ -19,25 +19,22 @@ pub(crate) fn beeps() -> usize {
 
 /// Replaces the methods that beep, for the rest of this process.
 pub(crate) fn install(_mtm: MainThreadMarker) {
-    // SAFETY: each function has the arguments and result of the method it replaces, plus the
+    // SAFETY: the function has the arguments and result of the method it replaces, plus the
     // receiver and selector that every method gets.
-    let replacements: [(Sel, Imp); 3] = unsafe {
-        [
-            (
-                sel!(noResponderFor:),
-                transmute::<extern "C-unwind" fn(&AnyObject, Sel, Sel), Imp>(no_responder),
-            ),
-            (
-                sel!(insertText:),
-                transmute::<extern "C-unwind" fn(&NSResponder, Sel, &AnyObject), Imp>(insert_text),
-            ),
-            (
-                sel!(doCommandBySelector:),
-                transmute::<extern "C-unwind" fn(&NSResponder, Sel, Sel), Imp>(do_command),
-            ),
-        ]
+    let no_responder =
+        unsafe { transmute::<extern "C-unwind" fn(&AnyObject, Sel, Sel), Imp>(no_responder) };
+    // SAFETY: as above.
+    let insert_text = unsafe {
+        transmute::<extern "C-unwind" fn(&NSResponder, Sel, &AnyObject), Imp>(insert_text)
     };
-    for (method, replacement) in replacements {
+    // SAFETY: as above.
+    let do_command =
+        unsafe { transmute::<extern "C-unwind" fn(&NSResponder, Sel, Sel), Imp>(do_command) };
+    for (method, replacement) in [
+        (sel!(noResponderFor:), no_responder),
+        (sel!(insertText:), insert_text),
+        (sel!(doCommandBySelector:), do_command),
+    ] {
         let method = NSResponder::class().instance_method(method).unwrap();
         // SAFETY: the types match, as said above, and the replacements last as long as the
         // process. They do what the originals do, apart from the beep.

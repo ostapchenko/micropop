@@ -9,6 +9,7 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use crate::debug::debug_name_only;
 use crate::markdown::plain;
 use crate::secrets::ApiKey;
 use crate::services::Failure;
@@ -93,6 +94,8 @@ pub struct Sending {
     /// Never sent to: the request stops when this is dropped.
     _cancel: oneshot::Sender<()>,
 }
+
+debug_name_only!(Sending);
 
 impl Sending {
     /// The handle to a request that stops when `cancel` is dropped.

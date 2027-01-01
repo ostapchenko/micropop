@@ -119,6 +119,10 @@ pub(crate) fn key_event(
 }
 
 /// Lets notifications that wait for the end of the event arrive.
+#[expect(
+    clippy::allow_attributes,
+    reason = "`expect` would fail in the tests that use it"
+)]
 #[allow(dead_code, reason = "not every window test needs it")]
 pub(crate) fn settle_notifications() {
     let soon = NSDate::dateWithTimeIntervalSinceNow(0.05);

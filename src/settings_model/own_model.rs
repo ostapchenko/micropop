@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(model.own_model(TRANSLATION).provider, None);
         let effects = act(&mut model, OwnModelAction::Choose("local"));
         assert!(matches!(
-            &effects[..],
+            &*effects,
             [Effect::Store(_), Effect::LoadModels { service: "local" }]
         ));
         load(&mut model, "local", &["small", "tiny"]);

@@ -894,7 +894,7 @@ fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
     type_into(&settings, &instructions, " Thanks.");
     let sent = settings.settle();
     assert!(
-        matches!(&sent[..], [Action::Prompt(PromptAction::Instruct(text))]
+        matches!(&*sent, [Action::Prompt(PromptAction::Instruct(text))]
         if text.ends_with("latest version. Thanks."))
     );
 
@@ -1187,7 +1187,7 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
     });
     settings.render();
     assert!(settings.shows("could not be loaded. The connection to Thinker failed."));
-    let [field] = &fields(&settings)[..] else {
+    let [field] = &*fields(&settings) else {
         panic!("expected one field");
     };
     assert!(field.isEnabled());
@@ -1216,7 +1216,7 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
 fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, TEXT);
     let fields = views::<NSSecureTextField>(&settings.window);
-    let [dictation, text] = &fields[..] else {
+    let [dictation, text] = &*fields else {
         panic!("expected two key fields");
     };
     assert!(dictation.isHiddenOrHasHiddenAncestor());

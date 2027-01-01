@@ -1,60 +1,29 @@
 //! The controller on a fake platform.
 
-use crate::audio::AudioService;
 use crate::clipboard::CopyError;
 use crate::config::behavior::TYPE_DELAY;
-use crate::controller::Controller;
-use crate::controller::Popup;
-use crate::controller::Session;
-use crate::controller::Sound;
-use crate::controller::TICK;
-use crate::controller::Timer;
 use crate::controller::inserting::ENTER_CHECK;
 use crate::controller::inserting::FOCUS_DELAY;
-use crate::controller::platform::Archive;
-use crate::controller::platform::Asking;
-use crate::controller::platform::GlobalShortcuts;
-use crate::controller::platform::Keys;
-use crate::controller::platform::Platform;
-use crate::controller::platform::Popups;
-use crate::controller::platform::Preferences;
-use crate::controller::platform::Speech;
-use crate::controller::platform::Typing;
-use crate::dictation::Event;
-use crate::dictation::State;
 use crate::dictation::Status;
 use crate::history_model::Deletion;
 use crate::history_model::Load;
 use crate::history_model::View;
 use crate::microphones::Device;
-use crate::microphones::Devices;
-use crate::notice::Notice;
-use crate::notice::NoticeAction;
 use crate::prompting::Cursor;
 use crate::prompts::Prompt;
-use crate::secrets::ApiKey;
-use crate::secrets::SecretError;
-use crate::services::Failure;
-use crate::services::FailureKind;
 use crate::services::Switcher;
 use crate::settings::OptionValues;
-use crate::settings::{Settings, Theme};
-use crate::settings_model::SettingsModel;
+use crate::settings::Theme;
 use crate::settings_model::Test;
 use crate::settings_model::TestedKey;
 use crate::settings_model::{Action, GeneralAction, Permission};
-use crate::shortcuts;
 use crate::shortcuts::ShortcutError;
-use crate::speech::core::SpeechEvent;
 use crate::speech::microphone::MicAccess;
-use crate::store::DictationEntry;
 use crate::store::PromptingEntry;
 use crate::store::Record;
 use crate::store::SaveKind;
-use crate::store::StoreError;
 use crate::text::Request;
 use crate::text::Sending;
-use crate::text::TextService;
 use crate::typing::Readiness;
 use crate::typing::RunningApp;
 use crate::typing::TypingError;
@@ -65,9 +34,6 @@ use global_hotkey::hotkey::HotKey;
 use std::cell::RefCell;
 use std::mem;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 use std::vec;
 
 use tempfile::TempDir;
@@ -86,7 +52,7 @@ const KEY: &str = "secret-key";
 
 /// What the controller had done, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant, reason = "a test keeps a handful")]
+#[expect(clippy::large_enum_variant, reason = "a test keeps a handful")]
 pub(super) enum Call {
     Show,
     BringBack,
@@ -201,7 +167,7 @@ impl Drop for FakeSpeech {
 }
 
 /// Records every call. History is a real database in a temporary folder.
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each is a separate fact about the Mac that a test sets"
 )]

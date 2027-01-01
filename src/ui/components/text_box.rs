@@ -369,9 +369,10 @@ impl TextBox {
 
     /// How many lines the text takes, up to the limit.
     pub(in crate::ui) fn lines(&self) -> Option<usize> {
-        // SAFETY: the view keeps both for as long as it lives.
-        let (layout, container) = unsafe { (self.view.layoutManager(), self.view.textContainer()) };
-        let (layout, container) = (layout?, container?);
+        // SAFETY: the view keeps it for as long as it lives.
+        let layout = unsafe { self.view.layoutManager() }?;
+        // SAFETY: as above.
+        let container = unsafe { self.view.textContainer() }?;
         layout.ensureLayoutForTextContainer(&container);
         let used = layout.usedRectForTextContainer(&container).size.height;
         Some(line_count(used, self.line_height, self.max_lines))
@@ -379,9 +380,10 @@ impl TextBox {
 
     /// The height of what is in the box, whose parts can have different ones.
     fn exact_height(&self) -> Option<f64> {
-        // SAFETY: the view keeps both for as long as it lives.
-        let (layout, container) = unsafe { (self.view.layoutManager(), self.view.textContainer()) };
-        let (layout, container) = (layout?, container?);
+        // SAFETY: the view keeps it for as long as it lives.
+        let layout = unsafe { self.view.layoutManager() }?;
+        // SAFETY: as above.
+        let container = unsafe { self.view.textContainer() }?;
         layout.ensureLayoutForTextContainer(&container);
         Some(
             layout

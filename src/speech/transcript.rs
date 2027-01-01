@@ -1,11 +1,15 @@
 //! Assembles the phrases from a speech-to-text session into one text.
 
+use crate::debug::debug_name_only;
+
 /// The text of one speech session.
 #[derive(Default)]
 pub struct Transcript {
     committed: String,
     interim: String,
 }
+
+debug_name_only!(Transcript);
 
 impl Transcript {
     /// Replaces the phrase that is still changing.

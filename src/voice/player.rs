@@ -117,7 +117,7 @@ struct Stretch {
 
 impl Stretch {
     fn new(from: u32, to: u32) -> Self {
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             reason = "sample rates are far below where f32 loses whole numbers"
         )]

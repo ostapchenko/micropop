@@ -5,6 +5,7 @@ pub mod audio;
 pub mod clipboard;
 mod config;
 mod controller;
+mod debug;
 mod deepgram;
 pub mod dictation;
 pub mod draft;

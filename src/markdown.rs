@@ -49,7 +49,7 @@ pub(crate) struct Cell {
 
 /// Text in one style.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each is a style that goes with any other"
 )]

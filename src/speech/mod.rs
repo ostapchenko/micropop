@@ -13,6 +13,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::audio::{AudioService, Input, Running};
+use crate::debug::debug_name_only;
 use crate::level::Level;
 use crate::microphones::Device;
 use crate::secrets::ApiKey;
@@ -30,6 +31,8 @@ use crate::speech::microphone::{Captured, Feed, MacMicrophone, Microphone, Sourc
 pub struct SpeechInput {
     shared: Arc<Shared>,
 }
+
+debug_name_only!(SpeechInput);
 
 /// Behind one lock, so that events are reported one at a time and in order.
 struct Shared {
@@ -178,6 +181,8 @@ impl Drop for SpeechInput {
 
 /// Changes the microphone of a [`SpeechInput`], without keeping it alive.
 pub struct MicrophoneSwitch(Weak<Shared>);
+
+debug_name_only!(MicrophoneSwitch);
 
 impl MicrophoneSwitch {
     /// Goes on recording with this microphone, or the system default. Does nothing once the
@@ -360,9 +365,9 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::audio::{AudioEvent, Input, Running};
-    use crate::services::{FailureKind, OptionSpec};
-    use crate::speech::microphone::{Captured, Feed, Recording, Samples};
+    use crate::audio::AudioEvent;
+    use crate::services::OptionSpec;
+    use crate::speech::microphone::{Recording, Samples};
 
     const WAIT: Duration = Duration::from_secs(1);
 
@@ -933,7 +938,9 @@ mod tests {
         rig.record(4_800);
         rig.speech().finish();
         // Time for the audio thread to find the session gone; it must report nothing.
-        assert!(rig.events.recv_timeout(Duration::from_millis(100)).is_err());
+        rig.events
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_err();
 
         rig.audio(AudioEvent::Failed(failure(FailureKind::KeyRejected)));
 

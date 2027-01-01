@@ -26,6 +26,7 @@ use tokio::runtime::Runtime;
 use crate::audio::{self};
 use crate::config;
 use crate::controller::Controller;
+use crate::debug::debug_name_only;
 use crate::login;
 use crate::notice::NoticeAction;
 use crate::settings_model::{Pane, Permission};
@@ -45,6 +46,8 @@ thread_local! {
 pub struct App {
     controller: Controller<MacPlatform>,
 }
+
+debug_name_only!(App);
 
 impl App {
     fn new(mtm: MainThreadMarker, data_folder: &Path, runtime: Runtime) -> Self {
@@ -315,7 +318,7 @@ mod tests {
         assert!(matches!(claim(&folder), Err(TryLockError::WouldBlock)));
 
         drop(first);
-        assert!(claim(&folder).is_ok());
+        claim(&folder).unwrap();
     }
 
     #[test]

@@ -181,7 +181,7 @@ mod tests {
     fn the_last_languages_are_kept_even_while_nothing_can_be_stored() {
         let mut model = opened(true);
         let effects = model.remember_languages(Some("es".into()), "en".into());
-        assert!(matches!(&effects[..], [Effect::Store(_)]));
+        assert!(matches!(&*effects, [Effect::Store(_)]));
         let mut model = unreadable();
         assert_eq!(model.remember_languages(None, "es".into()), []);
         let (_, to) = model.current().unwrap().translation.last_languages();

@@ -27,6 +27,7 @@ use super::components::tabs::Tabs;
 use super::components::text_box::selected_text;
 use super::components::{logo, name};
 use super::present;
+use crate::debug::debug_name_only;
 use crate::history_model::{Action, Contents, Tab, View, format_time, label, neighbors, preview};
 use crate::keyboard::is_command_key;
 use crate::notice::Notice;
@@ -357,6 +358,8 @@ pub struct HistoryWindow {
     delegate: Retained<Delegate>,
 }
 
+debug_name_only!(HistoryWindow);
+
 impl HistoryWindow {
     /// A hidden window.
     ///
@@ -643,11 +646,10 @@ fn table(mtm: MainThreadMarker, delegate: &Delegate) -> Retained<NSTableView> {
     table.setAllowsColumnReordering(false);
     table.setAllowsEmptySelection(false);
     name(&table, "Entries");
-    // SAFETY: the table holds both weakly, and `HistoryWindow` keeps them alive.
-    unsafe {
-        table.setDataSource(Some(ProtocolObject::from_ref(delegate)));
-        table.setDelegate(Some(ProtocolObject::from_ref(delegate)));
-    }
+    // SAFETY: the table holds it weakly, and `HistoryWindow` keeps it alive.
+    unsafe { table.setDataSource(Some(ProtocolObject::from_ref(delegate))) };
+    // SAFETY: as above.
+    unsafe { table.setDelegate(Some(ProtocolObject::from_ref(delegate))) };
     table
 }
 

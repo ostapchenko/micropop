@@ -17,8 +17,15 @@ const LAST_COLOR: [f64; 3] = [0.93, 0.38, 0.80];
 
 /// The color at `place`, from 0 at the left to 1 at the right.
 pub(in crate::ui) fn gradient(place: f64, opacity: f64) -> Retained<NSColor> {
-    let mix = |part: usize| FIRST_COLOR[part] + (LAST_COLOR[part] - FIRST_COLOR[part]) * place;
-    NSColor::colorWithSRGBRed_green_blue_alpha(mix(0), mix(1), mix(2), opacity)
+    let mix = |first: f64, last: f64| first + (last - first) * place;
+    let [red, green, blue] = FIRST_COLOR;
+    let [last_red, last_green, last_blue] = LAST_COLOR;
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        mix(red, last_red),
+        mix(green, last_green),
+        mix(blue, last_blue),
+        opacity,
+    )
 }
 
 /// Whether the owner has asked macOS for less motion.

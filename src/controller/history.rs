@@ -143,10 +143,6 @@ impl<P: Platform> Controller<P> {
 #[cfg(test)]
 mod tests {
 
-    use crate::dictation::Event;
-
-    use crate::notice::Notice;
-
     use std::mem;
 
     use super::super::tests::{Call, Rig};

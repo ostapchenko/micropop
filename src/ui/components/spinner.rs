@@ -23,13 +23,12 @@ impl Spinner {
     }
 
     pub(in crate::ui) fn set(&self, turning: bool) {
-        // SAFETY: a missing sender is allowed.
-        unsafe {
-            if turning {
-                self.view.startAnimation(None);
-            } else {
-                self.view.stopAnimation(None);
-            }
+        if turning {
+            // SAFETY: a missing sender is allowed.
+            unsafe { self.view.startAnimation(None) };
+        } else {
+            // SAFETY: as above.
+            unsafe { self.view.stopAnimation(None) };
         }
     }
 

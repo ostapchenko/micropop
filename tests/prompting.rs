@@ -206,13 +206,12 @@ impl Fixture {
             if owner.downcast_ref::<NSView>().is_some() {
                 continue;
             }
-            // SAFETY: the owner implements both, which take an event that it does not look at.
-            unsafe {
-                if enters {
-                    let () = msg_send![&*owner, mouseEntered: &*event];
-                } else {
-                    let () = msg_send![&*owner, mouseExited: &*event];
-                }
+            if enters {
+                // SAFETY: the owner implements it, and does not look at the event it takes.
+                let () = unsafe { msg_send![&*owner, mouseEntered: &*event] };
+            } else {
+                // SAFETY: as above.
+                let () = unsafe { msg_send![&*owner, mouseExited: &*event] };
             }
         }
     }

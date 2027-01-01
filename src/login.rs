@@ -65,13 +65,12 @@ pub fn read() -> OpenAtLogin {
 /// If macOS refuses.
 pub fn change(on: bool) -> Result<OpenAtLogin, LoginError> {
     let service = service();
-    // SAFETY: both methods take only the place for an error and return whether they worked.
-    let changed: Result<(), Retained<NSError>> = unsafe {
-        if on {
-            msg_send![&*service, registerAndReturnError: _]
-        } else {
-            msg_send![&*service, unregisterAndReturnError: _]
-        }
+    let changed: Result<(), Retained<NSError>> = if on {
+        // SAFETY: it takes only the place for an error and returns whether it worked.
+        unsafe { msg_send![&*service, registerAndReturnError: _] }
+    } else {
+        // SAFETY: as above.
+        unsafe { msg_send![&*service, unregisterAndReturnError: _] }
     };
     let now = read();
     match changed {

@@ -87,13 +87,13 @@ impl Label {
         let centered = NSMutableParagraphStyle::new();
         centered.setAlignment(NSTextAlignment::Center);
         let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
-        // SAFETY: each attribute gets the type it takes, and the range is the whole text. A click
-        // would take away looks that only the label has.
-        unsafe {
-            words.addAttribute_value_range(NSLinkAttributeName, &url, range);
-            words.addAttribute_value_range(NSFontAttributeName, &font, range);
-            words.addAttribute_value_range(NSParagraphStyleAttributeName, &centered, range);
-        }
+        // A click would take away looks that only the label has.
+        // SAFETY: a link takes a URL, and the range is the whole text.
+        unsafe { words.addAttribute_value_range(NSLinkAttributeName, &url, range) };
+        // SAFETY: as above, with a font.
+        unsafe { words.addAttribute_value_range(NSFontAttributeName, &font, range) };
+        // SAFETY: as above, with a paragraph style.
+        unsafe { words.addAttribute_value_range(NSParagraphStyleAttributeName, &centered, range) };
         // Otherwise a click would not open it.
         label.view.setAllowsEditingTextAttributes(true);
         label.view.setAttributedStringValue(&words);

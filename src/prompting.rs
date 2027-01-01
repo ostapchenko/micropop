@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use crate::config::behavior::SAVE_INTERVAL;
+use crate::debug::debug_name_only;
 use crate::draft::{Draft, Step};
 use crate::markdown::plain;
 use crate::speech::core::SpeechEvent;
@@ -96,6 +97,8 @@ pub struct Prompting {
     save_from: Option<Instant>,
     closed: bool,
 }
+
+debug_name_only!(Prompting);
 
 impl Prompting {
     /// One with these messages so far and this unsent text.
