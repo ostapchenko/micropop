@@ -3,18 +3,41 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Controller, Platform};
-use crate::settings::stt_account;
-use crate::settings_model::{Action, Answer, Effect, Test, TestedKey};
-use crate::shortcuts::DICTATION;
+use super::{Controller, Platform, Work};
+use crate::settings::{audio_account, text_account};
+use crate::settings_model::{Action, Answer, Effect, Pane, Test, TestedKey};
+use crate::text::TextService;
+use crate::{conversation, dictation};
 
 impl<P: Platform> Controller<P> {
-    /// Opens the Settings window, or brings it to the front.
+    /// Opens the Settings window, or brings it to the front. Micropop stops listening then, as
+    /// nobody dictates into Settings.
     pub(crate) fn open_settings(&mut self, now: Instant) {
         let effects = self.settings.open();
         self.carry_out_settings(effects);
+        self.drop_listening(now);
         self.close_wordless_popup(now);
         self.platform.show_settings(&self.settings);
+    }
+
+    /// Cancels a dictation that listens. A conversation only turns its microphone off, and keeps
+    /// what was said.
+    fn drop_listening(&mut self, now: Instant) {
+        let Some(open) = self.open.as_ref().filter(|open| open.work.is_listening()) else {
+            return;
+        };
+        match &open.work {
+            Work::Dictation { .. } => self.popup_event(dictation::Event::Escape, now),
+            Work::Conversation(talk) if talk.has_no_words() => self.dismiss(now),
+            Work::Conversation(_) => self.converse(conversation::Event::Away, now),
+        }
+    }
+
+    /// Opens the Settings window on this page.
+    pub(crate) fn open_settings_at(&mut self, pane: Pane, now: Instant) {
+        let effects = self.settings.show_pane(pane);
+        self.carry_out_settings(effects);
+        self.open_settings(now);
     }
 
     /// Takes in what the owner did in the window.
@@ -46,14 +69,39 @@ impl<P: Platform> Controller<P> {
                     let resumed = self.platform.resume_shortcuts();
                     self.settings_answer(Answer::ShortcutsResumed(resumed));
                 }
-                Effect::SetShortcut(key) => {
-                    let set = self.platform.set_shortcut(DICTATION, key);
-                    self.settings_answer(Answer::ShortcutSet(key, set));
+                Effect::SetShortcut(name, key) => {
+                    let set = self.platform.set_shortcut(&name, key);
+                    self.settings_answer(Answer::ShortcutSet(name, key, set));
                 }
-                Effect::Store(settings) => self.platform.store_settings(settings),
+                Effect::RemoveShortcut(name) => {
+                    if let Err(error) = self.platform.remove_shortcut(&name) {
+                        self.warn(format!("{error}."));
+                    }
+                }
+                Effect::DeleteOld => self.delete_old(),
+                Effect::FindLogin => self.platform.find_login(),
+                Effect::ChangeLogin(on) => self.platform.change_login(on),
+                Effect::OpenLoginItems => self.platform.open_login_items(),
+                Effect::Store(settings) => {
+                    self.platform.show_prompts(&settings.prompts);
+                    self.platform.store_settings(settings);
+                    self.show_languages();
+                }
                 Effect::FindKey { account } => self.platform.find_key(account),
                 Effect::SaveKey { account, key } => self.platform.save_key(account, key),
-                Effect::TestKey { test, service, key } => self.start_key_test(test, service, key),
+                Effect::TestAudioKey { test, service, key } => {
+                    self.start_key_test(test, service, key);
+                }
+                Effect::TestTextKey { test, service, key } => {
+                    self.with_text_service(service, |platform, service, account| {
+                        platform.test_text_key(test, service, account, key);
+                    });
+                }
+                Effect::LoadModels { service } => {
+                    self.with_text_service(service, |platform, service, account| {
+                        platform.load_models(service, account);
+                    });
+                }
                 Effect::Warn(warning) => self.warn(warning),
             }
         }
@@ -62,10 +110,25 @@ impl<P: Platform> Controller<P> {
         }
     }
 
+    fn with_text_service(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut P, Arc<dyn TextService>, String),
+    ) {
+        // Always found: the model offers the services of this same list.
+        if let Some(service) = self.text.service(id) {
+            f(&mut self.platform, Arc::clone(service), text_account(id));
+        }
+    }
+
     fn start_key_test(&mut self, test: Test, service: &str, key: TestedKey) {
         // Always found: the model offers the services of this same list.
-        if let Some(service) = self.services.iter().find(|known| known.id() == service) {
-            let account = stt_account(service.id());
+        if let Some(service) = self
+            .audio_services
+            .iter()
+            .find(|known| known.id() == service)
+        {
+            let account = audio_account(service.id());
             self.platform
                 .test_key(test, Arc::clone(service), account, key);
         }
@@ -75,10 +138,33 @@ impl<P: Platform> Controller<P> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Call, Rig, typed};
-    use super::super::*;
+
     use super::*;
+
+    use crate::dictation::Event;
+
+    use crate::dictation::Status;
+
+    use crate::login::OpenAtLogin;
+
+    use crate::notice::Notice;
+
     use crate::secrets::ApiKey;
-    use crate::settings_model::TestFailure;
+
+    use crate::settings::OptionValues;
+    use crate::settings::Settings;
+    use crate::settings_model::AudioAction;
+
+    use crate::settings_model::{LoginAction, TestFailure};
+    use crate::shortcuts;
+    use crate::shortcuts::DICTATION;
+    use crate::shortcuts::ShortcutError;
+
+    use crate::store::StoreError;
+
+    use global_hotkey::hotkey::HotKey;
+
+    use std::vec;
 
     const RECORD_D: [Action; 2] = [
         Action::Record,
@@ -97,10 +183,10 @@ mod tests {
     }
 
     fn pick(value: &'static str) -> Action {
-        Action::Pick {
+        Action::Audio(AudioAction::Pick {
             option: "languages",
             value,
-        }
+        })
     }
 
     fn control_d() -> HotKey {
@@ -120,7 +206,11 @@ mod tests {
         rig.controller.open_settings(rig.now);
         assert_eq!(
             deeds(&mut rig),
-            [Call::FindKey("stt.deepgram".into()), Call::ShowSettings]
+            [
+                Call::FindKey("stt.deepgram".into()),
+                Call::FindKey("chat.claude".into()),
+                Call::ShowSettings
+            ]
         );
         rig.controller.open_settings(rig.now);
         assert_eq!(deeds(&mut rig), [Call::ShowSettings]);
@@ -224,23 +314,45 @@ mod tests {
     }
 
     #[test]
+    fn opening_at_login_is_asked_of_macos_and_not_stored() {
+        let mut rig = in_settings();
+        rig.controller.settings_action(Action::GotKeyboard);
+        rig.controller
+            .settings_answer(Answer::LoginFound(OpenAtLogin::Blocked));
+        rig.controller
+            .settings_action(Action::Login(LoginAction::OpenSystemSettings));
+        rig.controller
+            .settings_action(Action::Login(LoginAction::Turn(false)));
+        assert_eq!(
+            deeds(&mut rig),
+            [
+                Call::FindLogin,
+                Call::OpenLoginItems,
+                Call::ChangeLogin(false)
+            ]
+        );
+    }
+
+    #[test]
     fn a_key_goes_only_where_it_was_sent() {
         let mut rig = in_settings();
         let key = ApiKey::new("typed-key");
         rig.controller
-            .settings_action(Action::EditKey { empty: false });
-        rig.controller.settings_action(Action::TestKey(key.clone()));
+            .settings_action(Action::Audio(AudioAction::EditKey { empty: false }));
+        rig.controller
+            .settings_action(Action::Audio(AudioAction::TestKey(key.clone())));
         let calls = deeds(&mut rig);
         let [Call::TestKey(test, account, TestedKey::Typed(tested))] = calls.as_slice() else {
             panic!("{calls:?}");
         };
         assert_eq!((account.as_str(), tested), ("stt.deepgram", &key));
 
-        rig.controller.settings_answer(Answer::KeyTested {
+        rig.controller.settings_answer(Answer::AudioKeyTested {
             test: *test,
             result: Err(TestFailure::NoKey),
         });
-        rig.controller.settings_action(Action::SaveKey(key.clone()));
+        rig.controller
+            .settings_action(Action::Audio(AudioAction::SaveKey(key.clone())));
         assert_eq!(deeds(&mut rig), [Call::SaveKey("stt.deepgram".into(), key)]);
     }
 
@@ -331,12 +443,38 @@ mod tests {
         rig.controller.open_settings(rig.now);
         assert!(!rig.is_open());
 
-        let mut rig = Rig::listening();
-        rig.controller.open_settings(rig.now);
-        assert!(rig.is_open());
-
         let mut rig = Rig::finished("hello");
         rig.controller.open_settings(rig.now);
         assert!(rig.is_open());
+    }
+
+    #[test]
+    fn opening_settings_cancels_a_dictation_that_listens() {
+        for words in ["", "hello"] {
+            let mut rig = Rig::listening();
+            if !words.is_empty() {
+                rig.say(words);
+            }
+            rig.calls();
+            rig.controller.open_settings(rig.now);
+            assert!(!rig.is_open());
+            let calls = rig.calls();
+            assert!(calls.contains(&Call::StopSpeech), "{calls:?}");
+            assert!(calls.contains(&Call::ShowSettings), "{calls:?}");
+            let canceled = Call::Save(words.into(), Status::Canceled);
+            assert_eq!(calls.contains(&canceled), !words.is_empty());
+        }
+    }
+
+    #[test]
+    fn opening_settings_while_the_microphone_starts_cancels_too() {
+        let mut rig = Rig::idle();
+        rig.open();
+        rig.key();
+        rig.controller.open_settings(rig.now);
+        assert!(!rig.is_open());
+        rig.calls();
+        rig.started();
+        assert_eq!(rig.calls(), [Call::StopSpeech]);
     }
 }

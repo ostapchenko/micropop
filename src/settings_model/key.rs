@@ -196,6 +196,7 @@ impl Key {
                 FailureKind::KeyRejected => format!("{name} rejected this key"),
                 FailureKind::Connection => format!("Could not reach {name}"),
                 FailureKind::NoKey
+                | FailureKind::NoModel
                 | FailureKind::MicBlocked
                 | FailureKind::NoMicrophone
                 | FailureKind::Service => failure.message,
@@ -239,6 +240,16 @@ impl Key {
 
     pub(super) fn is_saving(&self) -> bool {
         matches!(self.work, KeyWork::Saving { .. })
+    }
+
+    /// Whether a key is saved.
+    pub(super) fn is_present(&self) -> bool {
+        self.saved == SavedKey::Present
+    }
+
+    /// Whether the Keychain has not answered yet.
+    pub(super) fn is_looking(&self) -> bool {
+        self.saved == SavedKey::Looking
     }
 
     fn can_test(&self) -> bool {
@@ -286,31 +297,35 @@ impl Key {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{find, opened, text, unopened, unreadable};
+    use super::super::tests::{find, opened, said, unopened, unreadable};
     use super::super::{Action, Answer, Effect, SettingsModel};
     use super::*;
     use crate::settings::Settings;
+    use crate::settings_model::AudioAction;
 
     const KEY: &str = "sk-secret";
 
     fn key_notice(model: &SettingsModel) -> String {
-        text(model.key().notice)
+        said(model.audio_key().notice)
     }
 
     fn typed(model: &mut SettingsModel) {
-        model.act(Action::EditKey { empty: false });
+        model.act(Action::Audio(AudioAction::EditKey { empty: false }));
     }
 
     /// Starts a test of the typed key.
     fn start_test(model: &mut SettingsModel) -> Test {
-        match model.act(Action::TestKey(ApiKey::new(KEY))).as_slice() {
-            [Effect::TestKey { test, .. }] => *test,
+        match model
+            .act(Action::Audio(AudioAction::TestKey(ApiKey::new(KEY))))
+            .as_slice()
+        {
+            [Effect::TestAudioKey { test, .. }] => *test,
             other => panic!("expected a test, got {other:?}"),
         }
     }
 
     fn finish_test(model: &mut SettingsModel, test: Test, result: Result<(), TestFailure>) {
-        model.answer(Answer::KeyTested { test, result });
+        model.answer(Answer::AudioKeyTested { test, result });
     }
 
     fn service_failure(kind: FailureKind) -> TestFailure {
@@ -320,104 +335,112 @@ mod tests {
         })
     }
 
+    fn key_saved(result: Result<(), SecretError>) -> Answer {
+        Answer::KeySaved {
+            account: "stt.deepgram".into(),
+            result,
+        }
+    }
+
     #[test]
     fn a_saved_key_shows_only_that_it_is_there() {
         let mut model = unopened();
         model.loaded(Ok(Settings::default()));
         let account = String::from("stt.deepgram");
         assert_eq!(model.open(), [Effect::FindKey { account }]);
-        assert_eq!(model.key().placeholder, "");
-        assert!(!model.key().can_test);
+        assert_eq!(model.audio_key().placeholder, "");
+        assert!(!model.audio_key().can_test);
 
         find(&mut model, "stt.deepgram", Ok(true));
 
-        assert_eq!(model.key().placeholder, "Saved");
-        assert!(model.key().can_test && !model.key().can_save);
+        assert_eq!(model.audio_key().placeholder, "Saved");
+        assert!(model.audio_key().can_test && !model.audio_key().can_save);
     }
 
     #[test]
     fn saving_an_untouched_field_changes_nothing() {
         let mut model = opened(true);
-        assert_eq!(model.act(Action::SaveKey(ApiKey::new(""))), []);
-        assert_eq!(model.key().placeholder, "Saved");
+        assert_eq!(
+            model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new("")))),
+            []
+        );
+        assert_eq!(model.audio_key().placeholder, "Saved");
     }
 
     #[test]
     fn saving_a_cleared_field_removes_the_key() {
         let mut model = opened(true);
-        model.act(Action::EditKey { empty: true });
-        assert!(model.key().hint.contains("Not removed yet"));
-        assert!(!model.key().can_test);
+        model.act(Action::Audio(AudioAction::EditKey { empty: true }));
+        assert!(model.audio_key().hint.contains("Not removed yet"));
+        assert!(!model.audio_key().can_test);
 
         assert_eq!(
-            model.act(Action::SaveKey(ApiKey::new(""))),
+            model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new("")))),
             [Effect::SaveKey {
                 account: "stt.deepgram".into(),
                 key: ApiKey::new("")
             }]
         );
-        model.answer(Answer::KeySaved(Ok(())));
+        model.answer(key_saved(Ok(())));
 
         assert_eq!(key_notice(&model), "Key removed");
-        assert_eq!(model.key().hint, "No key is saved.");
+        assert_eq!(model.audio_key().hint, "No key is saved.");
     }
 
     #[test]
     fn without_a_saved_key_an_emptied_field_has_nothing_to_save() {
         let mut model = opened(false);
         typed(&mut model);
-        model.act(Action::EditKey { empty: true });
-        assert!(!model.key().can_save);
+        model.act(Action::Audio(AudioAction::EditKey { empty: true }));
+        assert!(!model.audio_key().can_save);
     }
 
     #[test]
     fn a_saved_key_is_cleared_from_the_field() {
         let mut model = opened(false);
         typed(&mut model);
-        assert!(model.key().hint.contains("Not saved yet"));
-        let before = model.key().field;
+        assert!(model.audio_key().hint.contains("Not saved yet"));
+        let before = model.audio_key().field;
         let key = ApiKey::new(KEY);
-        let effects = model.act(Action::SaveKey(key.clone()));
+        let effects = model.act(Action::Audio(AudioAction::SaveKey(key.clone())));
         let account = String::from("stt.deepgram");
         assert_eq!(effects, [Effect::SaveKey { account, key }]);
-        assert!(!model.key().can_edit && !model.can_choose_service());
-        assert_eq!(model.key().field, before);
+        assert!(!model.audio_key().can_edit && !model.can_choose_audio());
+        assert_eq!(model.audio_key().field, before);
 
-        model.answer(Answer::KeySaved(Ok(())));
+        model.answer(key_saved(Ok(())));
 
-        assert_ne!(model.key().field, before);
-        assert_eq!(model.key().placeholder, "Saved");
+        assert_ne!(model.audio_key().field, before);
+        assert_eq!(model.audio_key().placeholder, "Saved");
         assert_eq!(key_notice(&model), "Key saved");
-        assert!(model.key().can_edit && !model.key().can_save);
+        assert!(model.audio_key().can_edit && !model.audio_key().can_save);
     }
 
     #[test]
     fn a_key_that_could_not_be_saved_stays_in_the_field_with_the_reason() {
         let mut model = opened(false);
         typed(&mut model);
-        let before = model.key().field;
-        model.act(Action::SaveKey(ApiKey::new(KEY)));
+        let before = model.audio_key().field;
+        model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY))));
 
-        model.answer(Answer::KeySaved(Err(SecretError::NoAccess(
-            "locked".into(),
-        ))));
+        model.answer(key_saved(Err(SecretError::NoAccess("locked".into()))));
 
-        assert_eq!(model.key().field, before);
+        assert_eq!(model.audio_key().field, before);
         assert!(key_notice(&model).contains("not saved"));
         assert!(key_notice(&model).contains("locked"));
-        assert!(model.key().can_save);
+        assert!(model.audio_key().can_save);
     }
 
     #[test]
     fn closing_while_a_key_is_saved_does_not_lose_the_failure_or_the_saved_key() {
-        let failure = || Answer::KeySaved(Err(SecretError::NoAccess("locked".into())));
+        let failure = || key_saved(Err(SecretError::NoAccess("locked".into())));
         let mut model = opened(true);
         typed(&mut model);
-        model.act(Action::SaveKey(ApiKey::new(KEY)));
+        model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY))));
         model.act(Action::Close);
         let mut reopened = opened(true);
         typed(&mut reopened);
-        reopened.act(Action::SaveKey(ApiKey::new(KEY)));
+        reopened.act(Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY))));
         reopened.act(Action::Close);
         reopened.open();
 
@@ -429,15 +452,20 @@ mod tests {
         reopened.answer(failure());
         assert!(key_notice(&reopened).contains("not saved"));
         // The field of the new window is empty, but the owner has not cleared it.
-        assert_eq!(reopened.act(Action::SaveKey(ApiKey::new(""))), []);
+        assert_eq!(
+            reopened.act(Action::Audio(AudioAction::SaveKey(ApiKey::new("")))),
+            []
+        );
     }
 
     #[test]
     fn a_test_uses_the_typed_key_or_else_the_saved_one_and_saves_neither() {
         let mut model = opened(true);
         assert!(matches!(
-            model.act(Action::TestKey(ApiKey::new(""))).as_slice(),
-            [Effect::TestKey {
+            model
+                .act(Action::Audio(AudioAction::TestKey(ApiKey::new(""))))
+                .as_slice(),
+            [Effect::TestAudioKey {
                 service: "deepgram",
                 key: TestedKey::Saved,
                 ..
@@ -446,11 +474,11 @@ mod tests {
 
         typed(&mut model);
         let key = ApiKey::new(KEY);
-        let effects = model.act(Action::TestKey(key.clone()));
+        let effects = model.act(Action::Audio(AudioAction::TestKey(key.clone())));
         assert!(
-            matches!(effects.as_slice(), [Effect::TestKey { key: TestedKey::Typed(k), .. }] if *k == key)
+            matches!(effects.as_slice(), [Effect::TestAudioKey { key: TestedKey::Typed(k), .. }] if *k == key)
         );
-        assert!(model.key().hint.contains("Not saved yet"));
+        assert!(model.audio_key().hint.contains("Not saved yet"));
     }
 
     #[test]
@@ -470,7 +498,7 @@ mod tests {
         ] {
             let mut model = opened(true);
             let test = start_test(&mut model);
-            assert!(!model.key().can_test);
+            assert!(!model.audio_key().can_test);
             finish_test(&mut model, test, result);
             assert_eq!(key_notice(&model), shown);
         }
@@ -479,10 +507,10 @@ mod tests {
     #[test]
     fn a_test_result_is_not_shown_for_another_key_service_or_window() {
         let changes: [&[Action]; 4] = [
-            &[Action::EditKey { empty: false }],
-            &[Action::ChooseService("echo")],
+            &[Action::Audio(AudioAction::EditKey { empty: false })],
+            &[Action::Audio(AudioAction::Choose("echo"))],
             &[Action::Close],
-            &[Action::SaveKey(ApiKey::new(KEY))],
+            &[Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY)))],
         ];
         for change in changes {
             let mut model = opened(true);
@@ -509,14 +537,14 @@ mod tests {
     fn a_key_belongs_to_its_service() {
         let mut model = opened(true);
         typed(&mut model);
-        let before = model.key().field;
-        let effects = model.act(Action::ChooseService("echo"));
+        let before = model.audio_key().field;
+        let effects = model.act(Action::Audio(AudioAction::Choose("echo")));
         let account = String::from("stt.echo");
         assert_eq!(effects.last(), Some(&Effect::FindKey { account }));
-        assert_ne!(model.key().field, before, "the typed key is cleared");
+        assert_ne!(model.audio_key().field, before, "the typed key is cleared");
 
         find(&mut model, "stt.deepgram", Ok(true));
-        assert_eq!(model.key().placeholder, "");
+        assert_eq!(model.audio_key().placeholder, "");
     }
 
     #[test]
@@ -528,16 +556,16 @@ mod tests {
             Err(SecretError::NoAccess("locked".into())),
         );
         assert!(key_notice(&model).contains("locked"));
-        assert_eq!(model.key().placeholder, "");
+        assert_eq!(model.audio_key().placeholder, "");
     }
 
     #[test]
     fn the_model_never_holds_or_prints_a_key() {
         let mut model = opened(false);
         typed(&mut model);
-        let tested = model.act(Action::TestKey(ApiKey::new(KEY)));
-        let saved = model.act(Action::SaveKey(ApiKey::new(KEY)));
-        let action = Action::SaveKey(ApiKey::new(KEY));
+        let tested = model.act(Action::Audio(AudioAction::TestKey(ApiKey::new(KEY))));
+        let saved = model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY))));
+        let action = Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY)));
         let printed = format!("{tested:?} {saved:?} {action:?} {model:?}");
         assert!(!printed.contains(KEY), "{printed}");
     }
@@ -547,7 +575,9 @@ mod tests {
         let mut model = unreadable();
         typed(&mut model);
         assert!(matches!(
-            model.act(Action::SaveKey(ApiKey::new(KEY))).as_slice(),
+            model
+                .act(Action::Audio(AudioAction::SaveKey(ApiKey::new(KEY))))
+                .as_slice(),
             [Effect::SaveKey { .. }]
         ));
     }
@@ -557,6 +587,6 @@ mod tests {
         let mut model = opened(true);
         typed(&mut model);
         assert_eq!(model.open(), []);
-        assert!(model.key().can_save);
+        assert!(model.audio_key().can_save);
     }
 }

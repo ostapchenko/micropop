@@ -19,6 +19,12 @@ impl Transcript {
         self.interim.clear();
     }
 
+    /// Takes the changing phrase as it is, because no more will come of it.
+    pub fn settle(&mut self) {
+        let interim = std::mem::take(&mut self.interim);
+        join(&mut self.committed, &interim);
+    }
+
     /// The finished phrases followed by the changing one.
     #[must_use]
     pub fn text(&self) -> String {
@@ -29,7 +35,7 @@ impl Transcript {
 }
 
 /// Appends `phrase`, with a space where the writing system wants one.
-fn join(text: &mut String, phrase: &str) {
+pub(crate) fn join(text: &mut String, phrase: &str) {
     if let (Some(last), Some(first)) = (text.chars().next_back(), phrase.chars().next())
         && !(takes_no_space(last) || takes_no_space(first) || closes(first))
     {

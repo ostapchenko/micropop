@@ -2,10 +2,17 @@
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSButton, NSControl};
+use objc2_app_kit::{
+    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSImageSymbolConfiguration, NSImageView, NSTitlePosition, NSView,
+};
+
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNotificationName, NSObject, NSString,
 };
+
+use super::tip::{Side, Tip};
+use super::{name, symbol};
 
 define_class!(
     // SAFETY: NSObject puts no requirements on subclasses, and Target does not implement Drop.
@@ -95,4 +102,83 @@ impl ComputedButton {
     pub(super) fn view(&self) -> &NSButton {
         &self.view
     }
+}
+
+/// Seconds until a symbol says what it is for.
+const TIP_DELAY: f64 = 0.35;
+
+/// A button that is only a symbol, and says what it is for under the mouse.
+pub(super) struct IconButton {
+    button: ComputedButton,
+    tip: Tip,
+}
+
+impl IconButton {
+    /// A button that looks as [`set`](Self::set) says, with its label on this side.
+    pub(super) fn new(mtm: MainThreadMarker, side: Side, on_click: impl Fn() + 'static) -> Self {
+        let button = ComputedButton::new(mtm, "", on_click);
+        button.view.setImagePosition(NSCellImagePosition::ImageOnly);
+        // With a border it would not take on a color.
+        button.view.setBordered(false);
+        let view: Retained<NSView> =
+            Retained::into_super(Retained::into_super(button.view.clone()));
+        let tip = Tip::new(mtm, &view, side, TIP_DELAY);
+        Self { button, tip }
+    }
+
+    /// Changes the symbol, its color, what it is called, and the key that does the same.
+    pub(super) fn set(&self, image: &str, label: &str, key: &'static str, color: &NSColor) {
+        self.button.view.setImage(symbol(image, label).as_deref());
+        name(&self.button.view, label);
+        self.tip.set(label, key);
+        self.tip.set_tint(color);
+    }
+
+    /// Takes the label away, as the button moves or goes.
+    pub(super) fn end_tip(&self) {
+        self.tip.end();
+    }
+
+    /// The view to put in a layout.
+    pub(super) fn view(&self) -> &NSButton {
+        &self.button.view
+    }
+}
+
+/// A white symbol on a small rounded tile of this color.
+pub(super) fn tile(
+    mtm: MainThreadMarker,
+    image: &str,
+    color: &NSColor,
+    side: f64,
+) -> Retained<NSView> {
+    let back = NSBox::new(mtm);
+    back.setBoxType(NSBoxType::Custom);
+    back.setTitlePosition(NSTitlePosition::NoTitle);
+    back.setBorderWidth(0.0);
+    back.setCornerRadius(side / 4.0);
+    back.setFillColor(color);
+    let icon = NSImageView::new(mtm);
+    icon.setImage(symbol(image, "").as_deref());
+    icon.setContentTintColor(Some(&NSColor::whiteColor()));
+    icon.setSymbolConfiguration(Some(
+        &NSImageSymbolConfiguration::configurationWithPointSize_weight(side * 0.55, 0.0),
+    ));
+    let tile = NSView::new(mtm);
+    for view in [&*back as &NSView, &icon] {
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        tile.addSubview(view);
+        view.centerXAnchor()
+            .constraintEqualToAnchor(&tile.centerXAnchor())
+            .setActive(true);
+        view.centerYAnchor()
+            .constraintEqualToAnchor(&tile.centerYAnchor())
+            .setActive(true);
+    }
+    for view in [&*back as &NSView, &tile] {
+        for length in [view.widthAnchor(), view.heightAnchor()] {
+            length.constraintEqualToConstant(side).setActive(true);
+        }
+    }
+    tile
 }

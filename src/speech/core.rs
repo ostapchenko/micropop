@@ -2,9 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::audio::AudioEvent;
 use crate::services::{Failure, FailureKind};
 use crate::speech::transcript::Transcript;
-use crate::stt::SttEvent;
 
 /// How long the last words may take.
 const LAST_WORDS_LIMIT: Duration = Duration::from_secs(2);
@@ -59,26 +59,26 @@ impl SpeechCore {
         }
     }
 
-    /// Takes in what the speech-to-text service reported.
-    pub fn stt(&mut self, event: SttEvent, now: Instant) -> Option<SpeechEvent> {
+    /// Takes in what the audio provider reported.
+    pub fn audio(&mut self, event: AudioEvent, now: Instant) -> Option<SpeechEvent> {
         if matches!(self.phase, Phase::Ended) {
             return None;
         }
         match event {
-            SttEvent::Ready => {
+            AudioEvent::Ready => {
                 self.ready(now);
                 None
             }
-            SttEvent::Interim(text) => {
+            AudioEvent::Interim(text) => {
                 self.change_text(now, |transcript| transcript.interim(&text))
             }
-            SttEvent::Final(text) => self.change_text(now, |transcript| transcript.commit(&text)),
-            SttEvent::Finished => {
+            AudioEvent::Final(text) => self.change_text(now, |transcript| transcript.commit(&text)),
+            AudioEvent::Finished => {
                 self.phase = Phase::Ended;
                 Some(SpeechEvent::Finished)
             }
-            SttEvent::CutOff => Some(self.end_unanswered()),
-            SttEvent::Failed(failure) => {
+            AudioEvent::CutOff => Some(self.end_unanswered()),
+            AudioEvent::Failed(failure) => {
                 self.phase = Phase::Ended;
                 Some(SpeechEvent::Failed(failure))
             }
@@ -92,6 +92,14 @@ impl SpeechCore {
             Phase::Listening { .. } => self.phase = Phase::Finishing { since: now },
             Phase::Finishing { .. } | Phase::Ended => {}
         }
+    }
+
+    /// Goes on with another connection to the service. The text so far stays.
+    pub fn restart(&mut self) {
+        self.transcript.settle();
+        self.phase = Phase::Connecting {
+            finish_requested: false,
+        };
     }
 
     /// Applies the time limits.
@@ -167,16 +175,16 @@ mod tests {
 
     fn ready(start: Instant) -> SpeechCore {
         let mut core = SpeechCore::new("Service");
-        assert_eq!(core.stt(SttEvent::Ready, start), None);
+        assert_eq!(core.audio(AudioEvent::Ready, start), None);
         core
     }
 
-    fn interim(text: &str) -> SttEvent {
-        SttEvent::Interim(text.into())
+    fn interim(text: &str) -> AudioEvent {
+        AudioEvent::Interim(text.into())
     }
 
-    fn final_phrase(text: &str) -> SttEvent {
-        SttEvent::Final(text.into())
+    fn final_phrase(text: &str) -> AudioEvent {
+        AudioEvent::Final(text.into())
     }
 
     fn live(text: &str) -> SpeechEvent {
@@ -195,9 +203,15 @@ mod tests {
         let start = Instant::now();
         let mut core = ready(start);
 
-        assert_eq!(core.stt(interim("hel"), start), Some(live("hel")));
-        assert_eq!(core.stt(final_phrase("Hello"), start), Some(live("Hello")));
-        assert_eq!(core.stt(interim("there"), start), Some(live("Hello there")));
+        assert_eq!(core.audio(interim("hel"), start), Some(live("hel")));
+        assert_eq!(
+            core.audio(final_phrase("Hello"), start),
+            Some(live("Hello"))
+        );
+        assert_eq!(
+            core.audio(interim("there"), start),
+            Some(live("Hello there"))
+        );
     }
 
     #[test]
@@ -206,7 +220,7 @@ mod tests {
         let mut core = ready(start);
 
         assert_eq!(
-            core.stt(SttEvent::Finished, start),
+            core.audio(AudioEvent::Finished, start),
             Some(SpeechEvent::Finished)
         );
     }
@@ -217,7 +231,7 @@ mod tests {
         let mut core = ready(start);
 
         assert_eq!(
-            core.stt(SttEvent::Failed(failure()), start),
+            core.audio(AudioEvent::Failed(failure()), start),
             Some(SpeechEvent::Failed(failure()))
         );
     }
@@ -233,7 +247,7 @@ mod tests {
     fn deadline() {
         let start = Instant::now();
         let mut core = ready(start);
-        core.stt(interim("hello"), start);
+        core.audio(interim("hello"), start);
         core.finish(ms(start, 1_000));
 
         assert_eq!(core.tick(ms(start, 2_900)), None);
@@ -255,8 +269,8 @@ mod tests {
         let start = Instant::now();
         let silent = ready(start);
         let mut retracted = ready(start);
-        retracted.stt(interim("um"), start);
-        retracted.stt(final_phrase(""), start);
+        retracted.audio(interim("um"), start);
+        retracted.audio(final_phrase(""), start);
 
         for mut core in [silent, retracted] {
             core.finish(start);
@@ -265,18 +279,18 @@ mod tests {
 
         let mut core = ready(start);
         core.finish(start);
-        assert_eq!(core.stt(SttEvent::CutOff, start), Some(unanswered()));
+        assert_eq!(core.audio(AudioEvent::CutOff, start), Some(unanswered()));
     }
 
     #[test]
     fn with_text_a_missing_answer_completes_the_session() {
         let start = Instant::now();
         let mut core = ready(start);
-        core.stt(interim("hello"), start);
+        core.audio(interim("hello"), start);
         core.finish(start);
 
         assert_eq!(
-            core.stt(SttEvent::CutOff, start),
+            core.audio(AudioEvent::CutOff, start),
             Some(SpeechEvent::Finished)
         );
     }
@@ -288,7 +302,7 @@ mod tests {
         core.finish(start);
 
         assert_eq!(
-            core.stt(interim("bye"), ms(start, 1_900)),
+            core.audio(interim("bye"), ms(start, 1_900)),
             Some(live("bye"))
         );
         assert_eq!(core.tick(ms(start, 2_000)), Some(SpeechEvent::Finished));
@@ -301,7 +315,7 @@ mod tests {
         core.finish(start);
 
         assert_eq!(core.tick(ms(start, 5_000)), None);
-        assert_eq!(core.stt(SttEvent::Ready, ms(start, 5_000)), None);
+        assert_eq!(core.audio(AudioEvent::Ready, ms(start, 5_000)), None);
         assert_eq!(core.tick(ms(start, 6_900)), None);
         assert_eq!(core.tick(ms(start, 7_000)), Some(unanswered()));
     }
@@ -310,12 +324,12 @@ mod tests {
     fn idle() {
         let start = Instant::now();
         let mut core = ready(start);
-        core.stt(interim("hello"), ms(start, 10_000));
+        core.audio(interim("hello"), ms(start, 10_000));
 
         assert_eq!(core.tick(ms(start, 129_900)), None);
         assert_eq!(core.tick(ms(start, 130_000)), Some(SpeechEvent::Idle));
         assert_eq!(core.tick(ms(start, 300_000)), None);
-        core.stt(interim("hello again"), ms(start, 300_000));
+        core.audio(interim("hello again"), ms(start, 300_000));
         assert_eq!(core.tick(ms(start, 600_000)), None);
     }
 
@@ -325,7 +339,7 @@ mod tests {
         let mut core = SpeechCore::new("Service");
 
         assert_eq!(core.tick(ms(start, 500_000)), None);
-        core.stt(SttEvent::Ready, ms(start, 500_000));
+        core.audio(AudioEvent::Ready, ms(start, 500_000));
         assert_eq!(core.tick(ms(start, 619_900)), None);
         assert_eq!(core.tick(ms(start, 620_000)), Some(SpeechEvent::Idle));
     }
@@ -334,9 +348,9 @@ mod tests {
     fn a_repeated_interim_changes_nothing() {
         let start = Instant::now();
         let mut core = ready(start);
-        core.stt(interim("hello"), start);
+        core.audio(interim("hello"), start);
 
-        assert_eq!(core.stt(interim("hello"), ms(start, 60_000)), None);
+        assert_eq!(core.audio(interim("hello"), ms(start, 60_000)), None);
         assert_eq!(core.tick(ms(start, 120_000)), Some(SpeechEvent::Idle));
     }
 
@@ -345,12 +359,12 @@ mod tests {
         let start = Instant::now();
         let by_service = {
             let mut core = ready(start);
-            core.stt(SttEvent::Finished, start);
+            core.audio(AudioEvent::Finished, start);
             core
         };
         let by_failure = {
             let mut core = ready(start);
-            core.stt(SttEvent::Failed(failure()), start);
+            core.audio(AudioEvent::Failed(failure()), start);
             core
         };
         let by_deadline = {
@@ -363,14 +377,14 @@ mod tests {
         for mut core in [by_service, by_failure, by_deadline] {
             let later = ms(start, 3_000);
             for event in [
-                SttEvent::Ready,
+                AudioEvent::Ready,
                 interim("late"),
                 final_phrase("late"),
-                SttEvent::Finished,
-                SttEvent::CutOff,
-                SttEvent::Failed(failure()),
+                AudioEvent::Finished,
+                AudioEvent::CutOff,
+                AudioEvent::Failed(failure()),
             ] {
-                assert_eq!(core.stt(event, later), None);
+                assert_eq!(core.audio(event, later), None);
             }
             core.finish(later);
             assert_eq!(core.tick(ms(start, 500_000)), None);

@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 
+use crate::audio::{AudioService, Input, Running};
 use crate::level::Level;
 use crate::microphones::Device;
 use crate::secrets::ApiKey;
@@ -20,7 +21,6 @@ use crate::settings::OptionValues;
 use crate::speech::convert::Converter;
 use crate::speech::core::{SpeechCore, SpeechEvent};
 use crate::speech::microphone::{Captured, Feed, MacMicrophone, Microphone, Source};
-use crate::stt::{Input, Running, SttService};
 
 /// The microphone, a speech-to-text session and the live text, run as one.
 ///
@@ -42,8 +42,10 @@ struct Shared {
 
 struct Active {
     core: SpeechCore,
-    /// `None` only while the session is being started.
+    /// `None` only while the first session is being started.
     session: Option<Running>,
+    /// Counts the sessions, so that a replaced one is no longer heard.
+    sessions: u64,
     /// `None` once finishing has stopped the microphone.
     microphone: Option<Recorder>,
 }
@@ -69,7 +71,7 @@ impl SpeechInput {
     ///
     /// If the microphone can't record.
     pub fn start(
-        service: &dyn SttService,
+        service: &dyn AudioService,
         rt: &Handle,
         key: ApiKey,
         options: &OptionValues,
@@ -83,7 +85,7 @@ impl SpeechInput {
 
     fn with_microphone(
         microphone: &dyn Microphone,
-        service: &dyn SttService,
+        service: &dyn AudioService,
         rt: &Handle,
         key: ApiKey,
         options: &OptionValues,
@@ -98,6 +100,7 @@ impl SpeechInput {
                 active: Mutex::new(Some(Active {
                     core: SpeechCore::new(service.name()),
                     session: None,
+                    sessions: 0,
                     microphone: Some(recorder),
                 })),
                 on_event: Box::new(on_event),
@@ -105,28 +108,37 @@ impl SpeechInput {
             }),
         };
 
-        let shared = Arc::clone(&speech.shared);
-        let session = service.start(
-            rt,
-            key,
-            options,
-            Box::new(move |event| shared.report(|active| active.core.stt(event, Instant::now()))),
-        );
-        let input = session.input.clone();
-        // Dropped here, and so cancelled, if the session has already ended.
         if let Some(active) = speech.shared.lock().as_mut() {
-            active.session = Some(session);
+            speech.shared.connect(active, service, rt, key, options);
         }
 
         let shared = Arc::clone(&speech.shared);
         std::thread::Builder::new()
             .name("micropop-audio".into())
-            .spawn(move || forward(source, &input, &shared))
+            .spawn(move || forward(source, &shared))
             .map_err(|_| Failure {
                 kind: FailureKind::NoMicrophone,
                 message: "Micropop could not start listening.".into(),
             })?;
         Ok(speech)
+    }
+
+    /// Goes on with a new session of `service`, such as in another language, while the
+    /// microphone stays on. The text so far stays; the previous session adds nothing more. Does
+    /// nothing once the microphone is off.
+    pub fn restart(
+        &self,
+        service: &dyn AudioService,
+        rt: &Handle,
+        key: ApiKey,
+        options: &OptionValues,
+    ) {
+        if let Some(active) = self.shared.lock().as_mut()
+            && active.microphone.is_some()
+        {
+            active.core.restart();
+            self.shared.connect(active, service, rt, key, options);
+        }
     }
 
     /// What changes the microphone, from another thread as that can take seconds.
@@ -229,6 +241,32 @@ impl Shared {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Starts a session in place of any before, which is cancelled.
+    ///
+    /// The lock is held, so nothing is reported and no audio is sent in between: a service
+    /// reports only from a task of its own.
+    fn connect(
+        self: &Arc<Self>,
+        active: &mut Active,
+        service: &dyn AudioService,
+        rt: &Handle,
+        key: ApiKey,
+        options: &OptionValues,
+    ) {
+        active.sessions += 1;
+        let (shared, session) = (Arc::clone(self), active.sessions);
+        let on_event = move |event| {
+            shared.report(|active| {
+                if active.sessions == session {
+                    active.core.audio(event, Instant::now())
+                } else {
+                    None
+                }
+            });
+        };
+        active.session = Some(service.start(rt, key, options, Box::new(on_event)));
+    }
+
     /// Reports what `next` makes of the session, first stopping everything if that ends it.
     fn report(&self, next: impl FnOnce(&mut Active) -> Option<SpeechEvent>) {
         let mut active = self.lock();
@@ -253,7 +291,7 @@ impl Shared {
 }
 
 /// The audio thread: converts what is captured and sends it to the session.
-fn forward(mut source: Source, input: &mpsc::Sender<Input>, shared: &Shared) {
+fn forward(mut source: Source, shared: &Shared) {
     // Ends when the recording is over or dropped.
     while let Ok(captured) = source.captured.recv() {
         // A refused piece leaves a full queue behind, so this is always reached.
@@ -266,7 +304,7 @@ fn forward(mut source: Source, input: &mpsc::Sender<Input>, shared: &Shared) {
                 let samples = samples.into_f32();
                 shared.level.hear(&samples);
                 for chunk in source.converter.push(&samples) {
-                    if !send(input, Input::Audio(chunk), shared) {
+                    if !send(Input::Audio(chunk), shared) {
                         return;
                     }
                 }
@@ -277,14 +315,14 @@ fn forward(mut source: Source, input: &mpsc::Sender<Input>, shared: &Shared) {
             }
             Captured::Next(next) => {
                 let rest = std::mem::replace(&mut source, next).converter.finish();
-                if !rest.is_none_or(|rest| send(input, Input::Audio(rest), shared)) {
+                if !rest.is_none_or(|rest| send(Input::Audio(rest), shared)) {
                     return;
                 }
             }
             Captured::End => {
                 let rest = source.converter.finish();
-                if rest.is_none_or(|rest| send(input, Input::Audio(rest), shared)) {
-                    send(input, Input::Finish, shared);
+                if rest.is_none_or(|rest| send(Input::Audio(rest), shared)) {
+                    send(Input::Finish, shared);
                 }
                 return;
             }
@@ -292,9 +330,16 @@ fn forward(mut source: Source, input: &mpsc::Sender<Input>, shared: &Shared) {
     }
 }
 
-/// Queues `message` for the session; `false` if it takes no more.
-fn send(input: &mpsc::Sender<Input>, message: Input, shared: &Shared) -> bool {
-    match input.try_send(message) {
+/// Queues `message` for the current session; `false` if it takes no more.
+fn send(message: Input, shared: &Shared) -> bool {
+    let sent = {
+        let active = shared.lock();
+        let session = active.as_ref().and_then(|active| active.session.as_ref());
+        // Without one everything is over, and the reason has been reported.
+        let Some(session) = session else { return false };
+        session.input.try_send(message)
+    };
+    match sent {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
             shared.fail("The connection could not keep up with the audio.");
@@ -315,9 +360,9 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
+    use crate::audio::{AudioEvent, Input, Running};
     use crate::services::{FailureKind, OptionSpec};
     use crate::speech::microphone::{Captured, Feed, Recording, Samples};
-    use crate::stt::{Input, Running, SttEvent};
 
     const WAIT: Duration = Duration::from_secs(1);
 
@@ -365,7 +410,7 @@ mod tests {
         }
     }
 
-    type OnStt = Arc<Mutex<Box<dyn Fn(SttEvent) + Send>>>;
+    type OnStt = Arc<Mutex<Box<dyn Fn(AudioEvent) + Send>>>;
 
     /// What the fake service was given when it started.
     struct Session {
@@ -379,7 +424,7 @@ mod tests {
         session: Mutex<Option<Session>>,
     }
 
-    impl SttService for FakeService {
+    impl AudioService for FakeService {
         fn id(&self) -> &'static str {
             "fake"
         }
@@ -401,7 +446,7 @@ mod tests {
             _rt: &Handle,
             _key: ApiKey,
             _options: &OptionValues,
-            on_event: Box<dyn Fn(SttEvent) + Send>,
+            on_event: Box<dyn Fn(AudioEvent) + Send>,
         ) -> Running {
             let (input, queued) = mpsc::channel(self.capacity);
             let (cancel, cancelled) = oneshot::channel();
@@ -503,7 +548,7 @@ mod tests {
             }
         }
 
-        fn stt(&self, event: SttEvent) {
+        fn audio(&self, event: AudioEvent) {
             (self.session.on_event.lock().unwrap())(event);
         }
 
@@ -683,6 +728,43 @@ mod tests {
     }
 
     #[test]
+    fn another_session_goes_on_with_the_same_recording_and_text() {
+        let mut rig = rig();
+        rig.audio(AudioEvent::Ready);
+        rig.audio(AudioEvent::Final("one".into()));
+        rig.audio(AudioEvent::Interim("two".into()));
+        assert_eq!(rig.event(), SpeechEvent::Text("one".into()));
+        assert_eq!(rig.event(), SpeechEvent::Text("one two".into()));
+
+        let service = FakeService {
+            capacity: 200,
+            session: Mutex::new(None),
+        };
+        let runtime = rig.rt.handle().clone();
+        let options = OptionValues::new();
+        rig.speech()
+            .restart(&service, &runtime, ApiKey::new("key"), &options);
+        assert!(rig.cancelled() && !rig.mic_stopped());
+        rig.audio(AudioEvent::Final("late".into()));
+        rig.audio(AudioEvent::Failed(failure(FailureKind::Connection)));
+        assert!(rig.silent(), "the previous one is not heard any more");
+
+        rig.session = service.session.lock().unwrap().take().unwrap();
+        rig.record(3_000);
+        assert_eq!(rig.sent_samples(), 800);
+        rig.audio(AudioEvent::Ready);
+        rig.audio(AudioEvent::Final("three".into()));
+        assert_eq!(rig.event(), SpeechEvent::Text("one two three".into()));
+
+        rig.speech().finish();
+        assert_eq!(rig.sent_samples(), 200);
+        assert_eq!(rig.sent(), Input::Finish);
+        rig.speech()
+            .restart(&service, &runtime, ApiKey::new("key"), &options);
+        assert!(service.session.lock().unwrap().is_none(), "it is over");
+    }
+
+    #[test]
     fn finishing_twice_sends_one_finish() {
         let mut rig = rig();
 
@@ -699,8 +781,8 @@ mod tests {
     fn the_live_text_is_passed_on() {
         let rig = rig();
 
-        rig.stt(SttEvent::Ready);
-        rig.stt(SttEvent::Interim("hello".into()));
+        rig.audio(AudioEvent::Ready);
+        rig.audio(AudioEvent::Interim("hello".into()));
 
         assert_eq!(rig.event(), SpeechEvent::Text("hello".into()));
     }
@@ -720,8 +802,8 @@ mod tests {
         let mut rig = rig();
 
         rig.speech = None;
-        rig.stt(SttEvent::Interim("late".into()));
-        rig.stt(SttEvent::Failed(failure(FailureKind::Service)));
+        rig.audio(AudioEvent::Interim("late".into()));
+        rig.audio(AudioEvent::Failed(failure(FailureKind::Service)));
 
         assert!(rig.silent());
     }
@@ -729,9 +811,9 @@ mod tests {
     #[test]
     fn the_service_ending_on_its_own_stops_everything() {
         let mut rig = rig();
-        rig.stt(SttEvent::Ready);
+        rig.audio(AudioEvent::Ready);
 
-        rig.stt(SttEvent::Finished);
+        rig.audio(AudioEvent::Finished);
 
         assert_eq!(rig.ended(), SpeechEvent::Finished);
     }
@@ -740,9 +822,9 @@ mod tests {
     fn a_service_failure_stops_everything_and_is_the_last_event() {
         let mut rig = rig();
 
-        rig.stt(SttEvent::Failed(failure(FailureKind::KeyRejected)));
-        rig.stt(SttEvent::Interim("late".into()));
-        rig.stt(SttEvent::Finished);
+        rig.audio(AudioEvent::Failed(failure(FailureKind::KeyRejected)));
+        rig.audio(AudioEvent::Interim("late".into()));
+        rig.audio(AudioEvent::Finished);
 
         assert_eq!(rig.failed_with(), FailureKind::KeyRejected);
         assert!(rig.silent());
@@ -755,14 +837,14 @@ mod tests {
         rig.capture(Captured::Failed(failure(FailureKind::NoMicrophone)));
 
         assert_eq!(rig.failed_with(), FailureKind::NoMicrophone);
-        rig.stt(SttEvent::Finished);
+        rig.audio(AudioEvent::Finished);
         assert!(rig.silent());
     }
 
     #[test]
     fn the_last_words_limit_stops_everything() {
         let mut rig = rig();
-        rig.stt(SttEvent::Ready);
+        rig.audio(AudioEvent::Ready);
         rig.speech().finish();
         assert_eq!(rig.sent(), Input::Finish);
 
@@ -778,7 +860,7 @@ mod tests {
     #[test]
     fn being_idle_stops_nothing() {
         let mut rig = rig();
-        rig.stt(SttEvent::Ready);
+        rig.audio(AudioEvent::Ready);
 
         rig.speech()
             .tick_at(Instant::now() + Duration::from_secs(120));
@@ -791,7 +873,7 @@ mod tests {
     #[test]
     fn a_tick_before_any_limit_reports_nothing() {
         let mut rig = rig();
-        rig.stt(SttEvent::Ready);
+        rig.audio(AudioEvent::Ready);
 
         rig.speech().tick();
 
@@ -849,7 +931,7 @@ mod tests {
         // Time for the audio thread to find the session gone; it must report nothing.
         assert!(rig.events.recv_timeout(Duration::from_millis(100)).is_err());
 
-        rig.stt(SttEvent::Failed(failure(FailureKind::KeyRejected)));
+        rig.audio(AudioEvent::Failed(failure(FailureKind::KeyRejected)));
 
         assert_eq!(rig.failed_with(), FailureKind::KeyRejected);
     }

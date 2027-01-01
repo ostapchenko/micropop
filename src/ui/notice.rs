@@ -38,7 +38,7 @@ fn look(notice: &Notice) -> Look<'_> {
 
 fn title(action: NoticeAction) -> &'static str {
     match action {
-        NoticeAction::OpenSettings => "Open Settings",
+        NoticeAction::OpenAudioSettings | NoticeAction::OpenTextSettings => "Open Settings",
         NoticeAction::OpenMicrophoneSettings => "Open Microphone Settings",
         NoticeAction::OpenAccessibilitySettings => "Open Accessibility Settings",
     }
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn an_error_offers_its_action() {
         for (action, title) in [
-            (NoticeAction::OpenSettings, "Open Settings"),
+            (NoticeAction::OpenAudioSettings, "Open Settings"),
             (
                 NoticeAction::OpenMicrophoneSettings,
                 "Open Microphone Settings",

@@ -14,10 +14,10 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use crate::audio::{AudioEvent, AudioService, Input, Running};
 use crate::secrets::ApiKey;
-use crate::services::{Choice, Failure, FailureKind, OptionKind, OptionSpec};
+use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
 use crate::settings::OptionValues;
-use crate::stt::{Input, Running, SttEvent, SttService};
 
 const URL: &str = "wss://api.deepgram.com/v1/listen";
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
@@ -43,11 +43,23 @@ const LANGUAGE: OptionSpec = OptionSpec {
     label: "Languages",
     kind: OptionKind::UpTo {
         max: MAX_LANGUAGES,
-        empty_label: "Automatic",
+        none: ModeText {
+            label: "Automatic",
+            help: "Recognizes any language Deepgram knows, also mixed.",
+        },
+        together: ModeText {
+            label: "Mix up to 3",
+            help: "For mixing languages in one dictation. Deepgram prefers the chosen ones but \
+                   may still recognize others. With only one chosen, it recognizes nothing else.",
+        },
+        one_at_a_time: ModeText {
+            label: "One at a time, up to 3",
+            help: "Only the language shown in the dictation pop-up is recognized. Switch it \
+                   there; your last choice is remembered.",
+        },
     },
     choices: LANGUAGES,
-    help: "With one language, Deepgram expects only that language. \
-           With two or three, it favors them but may still recognize others.",
+    help: "",
 };
 
 // Xhosa is left out because it has no single-language mode.
@@ -108,7 +120,7 @@ const LANGUAGES: &[Choice] = &[
     choice("zu", "Zulu"),
 ];
 
-/// The Deepgram speech-to-text service.
+/// The Deepgram audio provider.
 pub struct Deepgram {
     url: String,
     connect_limit: Duration,
@@ -128,7 +140,7 @@ impl Default for Deepgram {
     }
 }
 
-impl SttService for Deepgram {
+impl AudioService for Deepgram {
     fn id(&self) -> &'static str {
         "deepgram"
     }
@@ -152,7 +164,7 @@ impl SttService for Deepgram {
         rt: &tokio::runtime::Handle,
         key: ApiKey,
         options: &OptionValues,
-        on_event: Box<dyn Fn(SttEvent) + Send>,
+        on_event: Box<dyn Fn(AudioEvent) + Send>,
     ) -> Running {
         let url = format!("{}?{}", self.url, listen_query(options));
         let limit = self.connect_limit;
@@ -166,7 +178,7 @@ impl SttService for Deepgram {
                     Ok(socket) => transcribe(socket, queued, &mut *on_event).await,
                     Err(failure) => Err(failure),
                 };
-                on_event(end.unwrap_or_else(SttEvent::Failed));
+                on_event(end.unwrap_or_else(AudioEvent::Failed));
             };
             tokio::select! {
                 // Cancellation first, so that a cancelled session reports nothing more.
@@ -235,9 +247,9 @@ async fn connect(url: &str, key: &ApiKey, limit: Duration) -> Result<Socket, Fai
 async fn transcribe(
     socket: Socket,
     input: mpsc::Receiver<Input>,
-    on_event: &mut (dyn Fn(SttEvent) + Send),
-) -> Result<SttEvent, Failure> {
-    on_event(SttEvent::Ready);
+    on_event: &mut (dyn Fn(AudioEvent) + Send),
+) -> Result<AudioEvent, Failure> {
+    on_event(AudioEvent::Ready);
     let (sink, mut stream) = socket.split();
     let mut sending = pin!(send_audio(sink, input));
     let mut close_sent = false;
@@ -255,13 +267,13 @@ async fn transcribe(
                         on_event(event);
                     }
                 }
-                Some(Reply::Metadata {}) if close_sent => return Ok(SttEvent::Finished),
+                Some(Reply::Metadata {}) if close_sent => return Ok(AudioEvent::Finished),
                 Some(Reply::Error {}) => {
                     return Err(failure(FailureKind::Service, "Deepgram reported an error."));
                 }
                 // Before `CloseStream`, metadata is no answer to it.
                 Some(Reply::Metadata {} | Reply::Unknown) => {}
-                None if close_sent => return Ok(SttEvent::CutOff),
+                None if close_sent => return Ok(AudioEvent::CutOff),
                 None => return Err(connection_lost()),
             }
         }
@@ -322,13 +334,13 @@ struct Alternative {
     transcript: String,
 }
 
-fn transcript_event(is_final: bool, channel: Channel) -> Option<SttEvent> {
+fn transcript_event(is_final: bool, channel: Channel) -> Option<AudioEvent> {
     let text = channel.alternatives.into_iter().next()?.transcript;
     if is_final {
         // Even when empty: it clears the interim text.
-        Some(SttEvent::Final(text))
+        Some(AudioEvent::Final(text))
     } else {
-        (!text.is_empty()).then_some(SttEvent::Interim(text))
+        (!text.is_empty()).then_some(AudioEvent::Interim(text))
     }
 }
 
@@ -429,18 +441,7 @@ mod tests {
             }]
         );
         assert_eq!(languages.id, "languages");
-        assert_eq!(
-            languages.kind,
-            OptionKind::UpTo {
-                max: 3,
-                empty_label: "Automatic"
-            }
-        );
-        assert_eq!(
-            languages.help,
-            "With one language, Deepgram expects only that language. \
-             With two or three, it favors them but may still recognize others."
-        );
+        assert!(matches!(languages.kind, OptionKind::UpTo { max: 3, .. }));
         let codes: std::collections::BTreeSet<_> = languages
             .choices
             .iter()

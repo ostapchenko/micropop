@@ -1,7 +1,7 @@
 //! Carries out what the pop-up's microphone menu asks for.
 
-use super::{Controller, Microphone, Platform, Session, current};
-use crate::dictation::State;
+use super::audio::{Microphone, recording};
+use super::{Controller, Platform, Session};
 use crate::microphones::{Device, Devices, MenuEvent};
 use crate::services::Failure;
 
@@ -23,10 +23,7 @@ impl<P: Platform> Controller<P> {
         let chosen = self.chosen_microphone();
         let missing = |devices: &Devices| chosen.as_ref().filter(|chosen| !devices.has(chosen));
         let was_missing = self.devices.as_ref().and_then(missing).is_some();
-        let live = self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.dictation.is_live());
+        let live = self.open.as_ref().is_some_and(|open| open.work.is_live());
         let missing = missing(&devices).cloned();
         // Without any microphone the dictation fails, and says so itself.
         let notice = missing
@@ -56,15 +53,15 @@ impl<P: Platform> Controller<P> {
         switched: Result<(), Failure>,
     ) {
         let chosen = self.chosen_microphone();
-        let Some(open) = current(&mut self.open, session) else {
+        let Some(open) = recording(&mut self.open, session) else {
             return;
         };
         match switched {
-            Ok(()) => open.device = device,
+            Ok(()) => open.recording.device = device,
             // A later choice is still being tried, and has the last word.
             Err(_) if chosen != device => {}
             Err(failure) => {
-                let previous = open.device.clone();
+                let previous = open.recording.device.clone();
                 self.keep_microphone(previous);
                 self.set_microphone_notice(Some(format!(
                     "{} The previous microphone is still in use.",
@@ -78,11 +75,11 @@ impl<P: Platform> Controller<P> {
     pub(super) fn switch_microphone(&mut self) {
         let device = self.chosen_microphone();
         let Some(open) = &self.open else { return };
-        if let (State::Listening, Microphone::On(speech)) =
-            (open.dictation.state(), &open.microphone)
+        if let Microphone::On(speech) = &open.recording.microphone
+            && open.work.is_listening()
         {
             self.platform
-                .switch_microphone(open.session, speech, device);
+                .switch_microphone(open.recording.session, speech, device);
         }
     }
 
@@ -106,9 +103,9 @@ impl<P: Platform> Controller<P> {
 
     fn set_microphone_notice(&mut self, notice: Option<String>) {
         if let Some(open) = &mut self.open
-            && open.microphone_notice != notice
+            && open.recording.notice != notice
         {
-            open.microphone_notice = notice;
+            open.recording.notice = notice;
             self.render();
         }
     }
@@ -118,7 +115,9 @@ impl<P: Platform> Controller<P> {
 mod tests {
     use super::super::tests::{Call, Rig};
     use super::*;
+
     use crate::dictation::Event;
+
     use crate::services::FailureKind;
 
     fn device(id: &str) -> Device {

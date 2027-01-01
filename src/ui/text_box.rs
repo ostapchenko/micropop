@@ -1,24 +1,30 @@
 //! A plain-text box that grows with its text.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSColor, NSFont, NSLayoutConstraint, NSScrollView,
-    NSTextInputClient, NSTextInputTraitType, NSTextView, NSView,
+    NSAccessibility, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSColor, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutConstraint, NSScrollView,
+    NSStringDrawing, NSTextInputClient, NSTextInputTraitType, NSTextView, NSView,
 };
-use objc2_foundation::{NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::keys::EditCommand;
+use super::shade;
+use crate::conversation::Cursor;
 
 const FONT_SIZE: f64 = 15.0;
+const PLACEHOLDER_SHADE: f64 = 0.5;
 
 struct ViewIvars {
     on_edit: Box<dyn Fn()>,
     /// Whether the text is being changed from code.
     quiet: Cell<bool>,
+    /// Shown while there is no text.
+    placeholder: RefCell<Retained<NSString>>,
 }
 
 define_class!(
@@ -30,6 +36,13 @@ define_class!(
     struct PlainTextView;
 
     impl PlainTextView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            // SAFETY: the superclass implements this method with this signature.
+            let () = unsafe { msg_send![super(self), drawRect: dirty] };
+            self.draw_placeholder();
+        }
+
         // Sent for the owner's changes, but also when code makes AppKit accept a half-typed word.
         #[unsafe(method(didChangeText))]
         fn did_change_text(&self) {
@@ -55,9 +68,29 @@ impl PlainTextView {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             on_edit,
             quiet: Cell::new(false),
+            placeholder: RefCell::new(NSString::new()),
         });
         // SAFETY: NSTextView inherits this initialiser, which takes the frame.
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+    }
+
+    fn draw_placeholder(&self) {
+        let (Some(font), 0) = (self.font(), self.string().length()) else {
+            return;
+        };
+        // The system's own color for this disappears on the pop-up's material in dark mode.
+        let color = shade(PLACEHOLDER_SHADE);
+        // SAFETY: the constants are immutable strings that AppKit provides.
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [&font, &color];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        // SAFETY: the attributes have the types their names ask for.
+        unsafe {
+            self.ivars()
+                .placeholder
+                .borrow()
+                .drawAtPoint_withAttributes(NSPoint::ZERO, Some(&attributes));
+        }
     }
 
     /// Makes a change that is not the owner's, so it is not reported as an edit.
@@ -75,7 +108,8 @@ impl PlainTextView {
 
 /// A box for plain text that grows line by line up to a limit, then scrolls.
 pub struct TextBox {
-    scroll: Retained<NSScrollView>,
+    /// `None` for a box that is always as high as its text.
+    scroll: Option<Retained<NSScrollView>>,
     view: Retained<PlainTextView>,
     height: Retained<NSLayoutConstraint>,
     line_height: f64,
@@ -93,45 +127,39 @@ impl TextBox {
         label: &str,
         on_edit: impl Fn() + 'static,
     ) -> Self {
-        let font = NSFont::systemFontOfSize(FONT_SIZE);
-        let view = PlainTextView::new(mtm, Box::new(on_edit));
-        // Asking for the layout manager first settles which of its two text engines AppKit
-        // uses; this one can measure the text.
-        // SAFETY: the view keeps its layout manager for as long as it lives.
-        let line_height = unsafe { view.layoutManager() }
-            .map_or(FONT_SIZE, |layout| layout.defaultLineHeightForFont(&font));
-        make_plain(&view);
-        view.setFont(Some(&font));
-        view.setTextColor(Some(&NSColor::labelColor()));
-        view.setDrawsBackground(false);
-        view.setAccessibilityLabel(Some(&NSString::from_str(label)));
-
+        let (view, line_height) = text_view(mtm, label, Box::new(on_edit));
         view.setVerticallyResizable(true);
         view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        // SAFETY: the view keeps its text container for as long as it lives.
-        if let Some(container) = unsafe { view.textContainer() } {
-            // Lines the text up with what is above and below the box.
-            container.setLineFragmentPadding(0.0);
-        }
 
         let scroll = NSScrollView::new(mtm);
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&view));
-        let height =
-            scroll
-                .heightAnchor()
-                .constraintEqualToConstant(box_height(1, line_height, max_lines));
-        height.setActive(true);
-
+        let height = fixed_height(&scroll, line_height);
         Self {
-            scroll,
+            scroll: Some(scroll),
             view,
             height,
             line_height,
             max_lines,
+        }
+    }
+
+    /// As [`new`](Self::new), but always as high as its text, for a place that scrolls itself.
+    #[must_use]
+    pub fn unlimited(mtm: MainThreadMarker, label: &str, on_edit: impl Fn() + 'static) -> Self {
+        let (view, line_height) = text_view(mtm, label, Box::new(on_edit));
+        view.setVerticallyResizable(false);
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let height = fixed_height(&view, line_height);
+        Self {
+            scroll: None,
+            view,
+            height,
+            line_height,
+            max_lines: usize::MAX,
         }
     }
 
@@ -151,6 +179,58 @@ impl TextBox {
         // Older edits no longer fit this text.
         self.forget_edits();
         self.fit();
+    }
+
+    /// Shows this in the box while there is no text.
+    pub fn set_placeholder(&self, words: &str) {
+        let words = NSString::from_str(words);
+        self.view.setAccessibilityPlaceholderValue(Some(&words));
+        self.view.ivars().placeholder.replace(words);
+        self.view.setNeedsDisplay(true);
+    }
+
+    /// The width the text needs to have no line broken.
+    pub(super) fn natural_width(&self) -> f64 {
+        // SAFETY: the view keeps its text storage for as long as it lives.
+        let storage = unsafe { self.view.textStorage() };
+        // Layout rounds differently than measuring.
+        storage.map_or(0.0, |storage| storage.size().width.ceil() + 1.0)
+    }
+
+    /// Shows a text that mostly grows at its end, and keeps what is selected in it.
+    pub fn follow(&self, text: &str) {
+        let before = self.text();
+        let Some(more) = text.strip_prefix(before.as_str()) else {
+            return self.set_text(text);
+        };
+        // SAFETY: the view keeps its text storage for as long as it lives.
+        if let Some(storage) = unsafe { self.view.textStorage() }
+            && !before.is_empty()
+            && !more.is_empty()
+        {
+            let end = NSRange::new(storage.length(), 0);
+            storage.replaceCharactersInRange_withString(end, &NSString::from_str(more));
+        } else {
+            self.set_text(text);
+        }
+    }
+
+    /// The text before, in and after the selection.
+    #[must_use]
+    pub fn cursor(&self) -> Cursor {
+        let text = self.view.string();
+        let selected = self.view.selectedRange();
+        Cursor {
+            before: text.substringToIndex(selected.location).to_string(),
+            selected: text.substringWithRange(selected).to_string(),
+            after: text.substringFromIndex(selected.end()).to_string(),
+        }
+    }
+
+    /// Puts the cursor after this many UTF-16 units.
+    pub fn place_cursor(&self, place: usize) {
+        let end = self.view.string().length();
+        self.view.setSelectedRange(NSRange::new(place.min(end), 0));
     }
 
     /// Makes the edits so far impossible to undo.
@@ -252,13 +332,49 @@ impl TextBox {
 
     /// The view to put in a layout.
     pub(super) fn view(&self) -> &NSView {
-        &self.scroll
+        match &self.scroll {
+            Some(scroll) => scroll,
+            None => &self.view,
+        }
     }
 
     /// The view that takes the keyboard.
     pub(super) fn input(&self) -> &NSView {
         &self.view
     }
+}
+
+/// An empty view for plain text, and the height of its lines.
+fn text_view(
+    mtm: MainThreadMarker,
+    label: &str,
+    on_edit: Box<dyn Fn()>,
+) -> (Retained<PlainTextView>, f64) {
+    let font = NSFont::systemFontOfSize(FONT_SIZE);
+    let view = PlainTextView::new(mtm, on_edit);
+    // Asking for the layout manager first settles which of its two text engines AppKit
+    // uses; this one can measure the text.
+    // SAFETY: the view keeps its layout manager for as long as it lives.
+    let line_height = unsafe { view.layoutManager() }
+        .map_or(FONT_SIZE, |layout| layout.defaultLineHeightForFont(&font));
+    make_plain(&view);
+    view.setFont(Some(&font));
+    view.setTextColor(Some(&NSColor::labelColor()));
+    view.setDrawsBackground(false);
+    view.setAccessibilityLabel(Some(&NSString::from_str(label)));
+
+    // SAFETY: the view keeps its text container for as long as it lives.
+    if let Some(container) = unsafe { view.textContainer() } {
+        // Lines the text up with what is above and below the box.
+        container.setLineFragmentPadding(0.0);
+    }
+    (view, line_height)
+}
+
+fn fixed_height(view: &NSView, line_height: f64) -> Retained<NSLayoutConstraint> {
+    let height = view.heightAnchor().constraintEqualToConstant(line_height);
+    height.setActive(true);
+    height
 }
 
 /// The text selected in this view, or `None` when nothing is selected.

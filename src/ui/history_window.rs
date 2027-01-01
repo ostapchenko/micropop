@@ -10,40 +10,72 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBackingStoreType, NSBorderType, NSColor,
     NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSLayoutConstraint,
-    NSLineBreakMode, NSScrollView, NSStackView, NSStackViewGravity, NSTableCellView, NSTableColumn,
-    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSTextView, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSLineBreakMode, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView,
+    NSStackViewGravity, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTextField, NSTextView, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
     NSRect, NSSize, NSString, NSTimeZone, ns_string,
 };
 
-use super::controls::ComputedButton;
+use super::controls::{ComputedButton, Target};
 use super::notice::NoticeView;
 use super::text_box::selected_text;
 use super::{column, line, name, present};
-use crate::history_model::{Action, Contents, View, format_time, neighbors, preview, status_word};
+use crate::history_model::{Action, Contents, Tab, View, format_time, label, neighbors, preview};
 use crate::keyboard::is_command_key;
 use crate::notice::Notice;
-use crate::store::Entry;
+use crate::store::{Entry, EntryId};
 
 const SIZE: NSSize = NSSize::new(640.0, 560.0);
 const SMALLEST: NSSize = NSSize::new(480.0, 380.0);
 const MARGIN: f64 = 20.0;
 const ROW_HEIGHT: f64 = 24.0;
 /// Titles and widths. The last column takes what is left.
-const COLUMNS: [(&str, f64); 3] = [("Time", 130.0), ("Status", 80.0), ("Text", 200.0)];
+const COLUMNS: [(&str, f64); 3] = [("Time", 130.0), ("Status", 150.0), ("Text", 200.0)];
 
-const QUESTION: &str = "Delete all dictations? This can't be undone.";
-const EMPTY: &str = "No dictations yet. What you dictate will appear here.";
+const TABS: [(Tab, &str); 3] = [
+    (Tab::All, "All"),
+    (Tab::Dictations, "Dictations"),
+    (Tab::Conversations, "Conversations"),
+];
+
+/// What the window says about a part of History.
+struct Words {
+    question: &'static str,
+    empty: &'static str,
+    /// The title of the second column.
+    label: &'static str,
+}
+
+fn words(tab: Tab) -> Words {
+    match tab {
+        Tab::All => Words {
+            question: "Delete all dictations and conversations? This can't be undone.",
+            empty: "Nothing here yet. Your dictations and conversations will appear here.",
+            label: "Kind",
+        },
+        Tab::Dictations => Words {
+            question: "Delete all dictations? This can't be undone.",
+            empty: "No dictations yet. What you dictate will appear here.",
+            label: "Status",
+        },
+        Tab::Conversations => Words {
+            question: "Delete all conversations? This can't be undone.",
+            empty: "No conversations yet. What you ask and the answers will appear here.",
+            label: "Prompt",
+        },
+    }
+}
 
 type Send = Rc<dyn Fn(Action)>;
 
 /// What is on screen, so that a click is about that and nothing newer.
 #[derive(Default, Clone, Copy)]
 struct Shown {
-    entry: Option<i64>,
+    entry: Option<EntryId>,
     newer: Option<usize>,
     older: Option<usize>,
     asks_to_clear: bool,
@@ -113,7 +145,7 @@ impl KeyWindow {
 /// An entry as the table shows it.
 #[derive(PartialEq, Eq)]
 struct Row {
-    id: i64,
+    id: EntryId,
     /// One text for each of [`COLUMNS`].
     cells: [String; COLUMNS.len()],
 }
@@ -216,7 +248,9 @@ pub struct HistoryWindow {
     unreadable: NoticeView,
     /// What went wrong with the last thing the owner did.
     notice: NoticeView,
+    tabs: Tabs,
     question: Retained<NSStackView>,
+    warning: NoticeView,
     cancel: ComputedButton,
     /// Shown instead of the entries when there are none.
     message: Retained<NSTextField>,
@@ -226,6 +260,7 @@ pub struct HistoryWindow {
     page: Retained<NSTextField>,
     newer: ComputedButton,
     older: ComputedButton,
+    open: ComputedButton,
     text: Retained<NSTextView>,
     shown: Rc<Cell<Shown>>,
     // The window and the table hold it weakly.
@@ -270,19 +305,22 @@ impl HistoryWindow {
             scroll.setBorderType(NSBorderType::BezelBorder);
         }
 
-        let newer = button("Newer", "Newer dictations", |shown| {
+        let newer = button("Newer", "Newer entries", |shown| {
             shown.newer.map(Action::ShowPage)
         });
-        let older = button("Older", "Older dictations", |shown| {
+        let older = button("Older", "Older entries", |shown| {
             shown.older.map(Action::ShowPage)
         });
-        let clear = button("Clear All…", "Delete all dictations", |_| {
+        let clear = button("Clear All…", "Delete all entries", |_| {
             Some(Action::AskToClear)
+        });
+        let open = button("Open", "Go on with this conversation", |shown| {
+            shown.entry.map(Action::Open)
         });
         let copy = button("Copy", "Copy the full text", |shown| {
             shown.entry.map(Action::Copy)
         });
-        let delete = button("Delete", "Delete this dictation", |shown| {
+        let delete = button("Delete", "Delete this entry", |shown| {
             shown.entry.map(Action::Delete)
         });
         let cancel = button("Cancel", "Cancel, delete nothing", |_| {
@@ -290,36 +328,30 @@ impl HistoryWindow {
         });
         // Return cancels.
         cancel.view().setKeyEquivalent(ns_string!("\r"));
-        let confirm = button("Delete All", "Delete all dictations now", |_| {
+        let confirm = button("Delete All", "Delete all entries now", |_| {
             Some(Action::ConfirmClear)
         });
 
         let page = NSTextField::labelWithString(ns_string!(""), mtm);
         let paging = line(mtm, &[newer.view(), &page, older.view()]);
-        paging.addView_inGravity(clear.view(), NSStackViewGravity::Trailing);
+        trailing(&paging, &[&clear]);
         // Apart, so that one is not clicked for the other.
-        let actions = line(mtm, &[copy.view()]);
-        actions.addView_inGravity(delete.view(), NSStackViewGravity::Trailing);
+        // Open comes and goes, and so is last, where it moves nothing.
+        let actions = line(mtm, &[copy.view(), open.view()]);
+        trailing(&actions, &[&delete]);
         let entries = wide_column(mtm, &[&table_view, &paging, &text_view, &actions]);
-        table_view
-            .heightAnchor()
-            .constraintEqualToAnchor_multiplier(&text_view.heightAnchor(), 1.5)
-            .setActive(true);
+        share_height(&table_view, &text_view);
 
-        let [unreadable, notice] = [(); 2].map(|()| NoticeView::new(mtm, |_| {}));
-        let warning = NoticeView::new(mtm, |_| {});
-        warning.set(Some(&Notice::Warning(QUESTION.into())));
+        let [unreadable, notice, warning] = [(); 3].map(|()| NoticeView::new(mtm, |_| {}));
         let question = line(mtm, &[warning.view()]);
-        for button in [&cancel, &confirm] {
-            question.addView_inGravity(button.view(), NSStackViewGravity::Trailing);
-        }
+        trailing(&question, &[&cancel, &confirm]);
         let message = NSTextField::labelWithString(ns_string!(""), mtm);
         message.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
-        let content = wide_column(
-            mtm,
-            &[unreadable.view(), notice.view(), &question, &entries],
-        );
+        let tabs = Tabs::new(mtm, &send);
+        let problems = [unreadable.view(), notice.view()];
+        let rows: [&NSView; 5] = [tabs.view(), problems[0], problems[1], &question, &entries];
+        let content = wide_column(mtm, &rows);
         let window = KeyWindow::new(
             mtm,
             WindowIvars {
@@ -335,7 +367,9 @@ impl HistoryWindow {
             window,
             unreadable,
             notice,
+            tabs,
             question,
+            warning,
             cancel,
             message,
             entries,
@@ -343,6 +377,7 @@ impl HistoryWindow {
             page,
             newer,
             older,
+            open,
             text,
             shown,
             delegate,
@@ -357,6 +392,13 @@ impl HistoryWindow {
 
     /// Shows History as it is now.
     pub fn render(&self, view: &View) {
+        let words = words(view.tab());
+        self.tabs.select(view.tab());
+        self.warning
+            .set(Some(&Notice::Warning(words.question.into())));
+        if let Some(column) = self.table.tableColumns().iter().nth(1) {
+            column.setTitle(&NSString::from_str(words.label));
+        }
         let mut shown = Shown {
             asks_to_clear: view.asks_to_clear,
             ..Shown::default()
@@ -371,10 +413,12 @@ impl HistoryWindow {
                 let label = format!("Page {} of {}", page.page + 1, page.pages);
                 self.page.setStringValue(&NSString::from_str(&label));
                 let empty = page.entries.is_empty();
-                (&page.entries, if empty { EMPTY } else { "" }, None)
+                (&page.entries, if empty { words.empty } else { "" }, None)
             }
         };
-        self.render_entries(entries, shown.entry);
+        self.render_entries(entries, shown.entry, view.tab());
+        let is_conversation = matches!(shown.entry, Some(EntryId::Conversation(_)));
+        self.open.view().setHidden(!is_conversation);
         self.unreadable.set(unreadable);
         self.notice.set(view.notice.as_ref());
         self.message.setStringValue(&NSString::from_str(message));
@@ -403,10 +447,13 @@ impl HistoryWindow {
             .is_none_or(|focus| focus.isEqual(Some(&self.window)))
     }
 
-    fn render_entries(&self, entries: &[Entry], selected: Option<i64>) {
+    fn render_entries(&self, entries: &[Entry], selected: Option<EntryId>, tab: Tab) {
         let now = now_ms();
         let zone = NSTimeZone::localTimeZone();
-        let rows: Vec<Row> = entries.iter().map(|entry| row(entry, now, &zone)).collect();
+        let rows: Vec<Row> = entries
+            .iter()
+            .map(|entry| row(entry, tab, now, &zone))
+            .collect();
         let place = rows.iter().position(|row| Some(row.id) == selected);
         let ivars = self.delegate.ivars();
         ivars.quiet.set(true);
@@ -436,20 +483,73 @@ impl HistoryWindow {
     }
 }
 
-impl Drop for HistoryWindow {
-    fn drop(&mut self) {
-        // AppKit keeps text views and tables for a while after their window is gone.
-        self.render_entries(&[], None);
+/// The switch between the parts of History.
+struct Tabs {
+    view: Retained<NSSegmentedControl>,
+    row: Retained<NSStackView>,
+    _target: Retained<Target>,
+}
+
+impl Tabs {
+    fn new(mtm: MainThreadMarker, send: &Send) -> Self {
+        let titles = TABS.map(|(_, title)| NSString::from_str(title));
+        // SAFETY: there is no target or action yet, so nothing is required of them.
+        let view = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&titles),
+                NSSegmentSwitchTracking::SelectOne,
+                None,
+                None,
+                mtm,
+            )
+        };
+        name(&view, "Part of History");
+        let target = Target::of(mtm, &view, {
+            // The target belongs to this value, not to the view, so nothing refers in a circle.
+            let (view, send) = (view.clone(), Rc::clone(send));
+            move || {
+                let place = usize::try_from(view.selectedSegment()).ok();
+                if let Some((tab, _)) = place.and_then(|place| TABS.get(place)) {
+                    send(Action::ShowTab(*tab));
+                }
+            }
+        });
+        let row = line(mtm, &[]);
+        row.addView_inGravity(&view, NSStackViewGravity::Center);
+        Self {
+            view,
+            row,
+            _target: target,
+        }
+    }
+
+    fn select(&self, tab: Tab) {
+        let place = TABS.iter().position(|(known, _)| *known == tab);
+        if let Some(place) = place.and_then(|place| place.try_into().ok()) {
+            self.view.setSelectedSegment(place);
+        }
+    }
+
+    fn view(&self) -> &NSView {
+        &self.row
     }
 }
 
-fn row(entry: &Entry, now: i64, zone: &NSTimeZone) -> Row {
+impl Drop for HistoryWindow {
+    fn drop(&mut self) {
+        // AppKit keeps text views and tables for a while after their window is gone.
+        self.render_entries(&[], None, Tab::All);
+    }
+}
+
+fn row(entry: &Entry, tab: Tab, now: i64, zone: &NSTimeZone) -> Row {
+    let (name, text) = label(entry, tab);
     Row {
         id: entry.id,
         cells: [
             format_time(entry.created_ms, now, zone),
-            status_word(entry.status).into(),
-            preview(&entry.text),
+            name.into(),
+            preview(text),
         ],
     }
 }
@@ -516,6 +616,21 @@ fn set_up_window(window: &KeyWindow, content: &NSView, message: &NSView, delegat
     window.setContentSize(SIZE);
 }
 
+/// Puts buttons at the end of a line.
+fn trailing(line: &NSStackView, buttons: &[&ComputedButton]) {
+    for button in buttons {
+        line.addView_inGravity(button.view(), NSStackViewGravity::Trailing);
+    }
+}
+
+/// Gives the table somewhat more height than the text below it.
+fn share_height(table: &NSView, text: &NSView) {
+    table
+        .heightAnchor()
+        .constraintEqualToAnchor_multiplier(&text.heightAnchor(), 1.5)
+        .setActive(true);
+}
+
 /// Views below each other, each as wide as the column.
 fn wide_column(mtm: MainThreadMarker, views: &[&NSView]) -> Retained<NSStackView> {
     let column = column(mtm, views);
@@ -541,7 +656,7 @@ fn table(mtm: MainThreadMarker, delegate: &Delegate) -> Retained<NSTableView> {
     table.setUsesAlternatingRowBackgroundColors(true);
     table.setAllowsColumnReordering(false);
     table.setAllowsEmptySelection(false);
-    name(&table, "Dictations");
+    name(&table, "Entries");
     // SAFETY: the table holds both weakly, and `HistoryWindow` keeps them alive.
     unsafe {
         table.setDataSource(Some(ProtocolObject::from_ref(delegate)));

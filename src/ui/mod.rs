@@ -1,25 +1,34 @@
 //! Everything Micropop puts on screen.
 
+use std::ptr::NonNull;
+
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSImage, NSLayoutAttribute, NSStackView, NSStackViewGravity,
-    NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSAccessibility, NSAppearance, NSApplication, NSColor, NSImage, NSLayoutAttribute,
+    NSLayoutConstraint, NSStackView, NSStackViewGravity, NSUserInterfaceLayoutOrientation, NSView,
+    NSWindow,
 };
 use objc2_foundation::{NSArray, NSString};
 
 pub mod about_window;
 mod controls;
+pub mod conversation_popup;
 pub mod dictation_popup;
 pub mod history_window;
 pub mod keys;
+mod language_menu;
 pub(crate) mod menu_bar;
 mod microphone_menu;
+mod motion;
 mod notice;
 pub mod panel;
 mod settings_controls;
 pub mod settings_window;
 pub mod text_box;
+mod tip;
+mod waiting;
 mod waveform;
 
 /// A system symbol, described for `VoiceOver`. `None` if this macOS lacks it.
@@ -28,6 +37,20 @@ fn symbol(name: &str, description: &str) -> Option<Retained<NSImage>> {
         &NSString::from_str(name),
         Some(&NSString::from_str(description)),
     )
+}
+
+/// A little darker than what is behind it, or lighter in dark mode.
+fn shade(strength: f64) -> Retained<NSColor> {
+    let [light, dark] = [0.0, 1.0].map(|white| NSColor::colorWithWhite_alpha(white, strength));
+    let provider = RcBlock::new(move |appearance: NonNull<NSAppearance>| {
+        // SAFETY: AppKit passes the appearance to draw for, which lives during the call.
+        let name = unsafe { appearance.as_ref() }.name();
+        // So are all of macOS's dark ones called.
+        let is_dark = name.to_string().contains("Dark");
+        NonNull::from(if is_dark { &*dark } else { &*light })
+    });
+    // SAFETY: the block returns a color that it keeps alive itself.
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
 }
 
 /// The space between views side by side.
@@ -65,6 +88,50 @@ fn present(window: &NSWindow) {
     window.makeKeyAndOrderFront(None);
     // Activating takes a moment, and until then the usual ordering call does nothing.
     window.orderFrontRegardless();
+}
+
+define_class!(
+    // SAFETY: NSView puts no requirements on subclasses that only change this, and TopDown does
+    // not implement Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    /// A view that fills from the top, for what is scrolled.
+    struct TopDown;
+
+    impl TopDown {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl TopDown {
+    /// One that is as large as this view.
+    fn around(mtm: MainThreadMarker, content: &NSView) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: NSView's `init` takes no arguments and returns the initialised object.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        for view in [&*this as &NSView, content] {
+            view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        }
+        this.addSubview(content);
+        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+            content
+                .topAnchor()
+                .constraintEqualToAnchor(&this.topAnchor()),
+            content
+                .bottomAnchor()
+                .constraintEqualToAnchor(&this.bottomAnchor()),
+            content
+                .leadingAnchor()
+                .constraintEqualToAnchor(&this.leadingAnchor()),
+            content
+                .trailingAnchor()
+                .constraintEqualToAnchor(&this.trailingAnchor()),
+        ]));
+        this
+    }
 }
 
 /// Gives the keyboard to the frontmost open window. Pop-ups can't become the main window, so

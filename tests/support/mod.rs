@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSView, NSWindow,
 };
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSDate, NSPoint, NSRunLoop, NSString};
 
 pub(crate) use screen::show_unseen;
 
@@ -116,4 +116,11 @@ pub(crate) fn key_event(
         code,
     )
     .unwrap()
+}
+
+/// Lets notifications that wait for the end of the event arrive.
+#[allow(dead_code, reason = "not every window test needs it")]
+pub(crate) fn settle_notifications() {
+    let soon = NSDate::dateWithTimeIntervalSinceNow(0.05);
+    NSRunLoop::currentRunLoop().runUntilDate(&soon);
 }

@@ -9,11 +9,11 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use micropop::audio::deepgram::Deepgram;
+use micropop::audio::{AudioEvent, AudioService, Input, Running};
 use micropop::secrets::ApiKey;
 use micropop::services::{Failure, FailureKind};
 use micropop::settings::OptionValues;
-use micropop::stt::deepgram::Deepgram;
-use micropop::stt::{Input, Running, SttEvent, SttService};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -43,7 +43,7 @@ async fn listen_within(limit: Duration) -> (TcpListener, Deepgram) {
     (listener, Deepgram::new(url, limit))
 }
 
-fn start(service: &Deepgram, key: &str) -> (Running, UnboundedReceiver<SttEvent>) {
+fn start(service: &Deepgram, key: &str) -> (Running, UnboundedReceiver<AudioEvent>) {
     start_with(service, key, &OptionValues::new())
 }
 
@@ -51,7 +51,7 @@ fn start_with(
     service: &Deepgram,
     key: &str,
     options: &OptionValues,
-) -> (Running, UnboundedReceiver<SttEvent>) {
+) -> (Running, UnboundedReceiver<AudioEvent>) {
     let (events, received) = unbounded_channel();
     let running = service.start(
         &Handle::current(),
@@ -81,7 +81,7 @@ async fn refuse(listener: &TcpListener, status: &str) {
     stream.write_all(response.as_bytes()).await.unwrap();
 }
 
-async fn next(events: &mut UnboundedReceiver<SttEvent>) -> Option<SttEvent> {
+async fn next(events: &mut UnboundedReceiver<AudioEvent>) -> Option<AudioEvent> {
     timeout(PATIENCE, events.recv()).await.unwrap()
 }
 
@@ -116,8 +116,8 @@ fn check(failure: &Failure, kind: FailureKind) {
 }
 
 /// Expects a failure of this kind, and nothing after it.
-async fn fails(events: &mut UnboundedReceiver<SttEvent>, kind: FailureKind) -> Failure {
-    let Some(SttEvent::Failed(failure)) = next(events).await else {
+async fn fails(events: &mut UnboundedReceiver<AudioEvent>, kind: FailureKind) -> Failure {
+    let Some(AudioEvent::Failed(failure)) = next(events).await else {
         panic!("expected a failure");
     };
     check(&failure, kind);
@@ -165,18 +165,18 @@ async fn results_arrive_as_interim_and_final_events_in_order() {
     say(&mut server, &results(true, "Hello.")).await;
     say(&mut server, &results(false, "the")).await;
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Interim("hel".into()))
+        Some(AudioEvent::Interim("hel".into()))
     );
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Final("Hello.".into()))
+        Some(AudioEvent::Final("Hello.".into()))
     );
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Interim("the".into()))
+        Some(AudioEvent::Interim("the".into()))
     );
 }
 
@@ -189,10 +189,10 @@ async fn an_empty_interim_is_skipped_and_an_empty_final_is_forwarded() {
     say(&mut server, &results(false, "")).await;
     say(&mut server, &results(true, "")).await;
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Final(String::new()))
+        Some(AudioEvent::Final(String::new()))
     );
 }
 
@@ -213,10 +213,10 @@ async fn unknown_and_malformed_messages_are_ignored() {
     server.send(Message::binary(vec![1, 2, 3])).await.unwrap();
     say(&mut server, &results(true, "still here")).await;
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Final("still here".into()))
+        Some(AudioEvent::Final("still here".into()))
     );
 }
 
@@ -269,8 +269,8 @@ async fn dropping_the_input_sender_finishes_the_session() {
     assert_eq!(received(&mut server).await, Message::binary(vec![1, 0]));
     assert_eq!(received(&mut server).await, Message::text(CLOSE_STREAM));
     say(&mut server, METADATA).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
-    assert_eq!(next(&mut events).await, Some(SttEvent::Finished));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Finished));
 }
 
 #[tokio::test]
@@ -285,12 +285,12 @@ async fn metadata_finishes_the_session_and_nothing_follows() {
     say(&mut server, METADATA).await;
     say(&mut server, &results(true, "too late")).await;
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Final("last words".into()))
+        Some(AudioEvent::Final("last words".into()))
     );
-    assert_eq!(next(&mut events).await, Some(SttEvent::Finished));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Finished));
     assert_eq!(next(&mut events).await, None);
 }
 
@@ -305,12 +305,12 @@ async fn a_connection_lost_after_close_stream_is_cut_off() {
     say(&mut server, &results(true, "last words")).await;
     drop(server);
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Final("last words".into()))
+        Some(AudioEvent::Final("last words".into()))
     );
-    assert_eq!(next(&mut events).await, Some(SttEvent::CutOff));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::CutOff));
     assert_eq!(next(&mut events).await, None);
 }
 
@@ -324,8 +324,8 @@ async fn a_close_frame_after_close_stream_is_cut_off() {
 
     server.close(None).await.unwrap();
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
-    assert_eq!(next(&mut events).await, Some(SttEvent::CutOff));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::CutOff));
     assert_eq!(next(&mut events).await, None);
 }
 
@@ -334,7 +334,7 @@ async fn a_connection_lost_before_finish_is_a_connection_failure() {
     let (listener, service) = listen().await;
     let (_running, mut events) = start(&service, KEY);
     let server = accept(&listener).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
 
     drop(server);
 
@@ -346,7 +346,7 @@ async fn a_close_frame_before_finish_is_a_connection_failure() {
     let (listener, service) = listen().await;
     let (_running, mut events) = start(&service, KEY);
     let mut server = accept(&listener).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
 
     server.close(None).await.unwrap();
 
@@ -358,7 +358,7 @@ async fn metadata_before_finish_does_not_hide_that_the_connection_is_lost() {
     let (listener, service) = listen().await;
     let (_running, mut events) = start(&service, KEY);
     let mut server = accept(&listener).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
 
     say(&mut server, METADATA).await;
     server.close(None).await.unwrap();
@@ -381,10 +381,10 @@ async fn results_arrive_while_audio_is_stuck_being_sent() {
 
     say(&mut server, &results(false, "hello")).await;
 
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
     assert_eq!(
         next(&mut events).await,
-        Some(SttEvent::Interim("hello".into()))
+        Some(AudioEvent::Interim("hello".into()))
     );
 }
 
@@ -393,7 +393,7 @@ async fn an_error_message_is_a_service_failure_without_the_server_text() {
     let (listener, service) = listen().await;
     let (_running, mut events) = start(&service, KEY);
     let mut server = accept(&listener).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
 
     say(
         &mut server,
@@ -454,7 +454,7 @@ async fn dropping_running_closes_the_connection_and_reports_nothing() {
     let (listener, service) = listen().await;
     let (running, mut events) = start(&service, KEY);
     let mut server = accept(&listener).await;
-    assert_eq!(next(&mut events).await, Some(SttEvent::Ready));
+    assert_eq!(next(&mut events).await, Some(AudioEvent::Ready));
 
     drop(running);
 
@@ -496,7 +496,7 @@ async fn a_key_check_gives_up_at_the_connect_limit() {
 
 #[test]
 fn deepgram_is_the_one_service() {
-    let services = micropop::stt::all();
+    let services = micropop::audio::all();
 
     let [service] = services.as_slice() else {
         panic!("expected one service");

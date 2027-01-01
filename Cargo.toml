@@ -2,7 +2,7 @@
 name = "micropop"
 version = "0.1.0"
 edition = "2024"
-description = "Dictate into any app: press the shortcut and speak, and your words are typed where the cursor is."
+description = "Dictate into any app, or refine a message and ask a question with AI. The result is typed where the cursor is."
 authors = ["Anton Ostapchenko"]
 publish = false
 
@@ -19,6 +19,7 @@ cpal = "=0.18.2"
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "=0.30.0", features = ["native-tls"] }
 futures-util = "=0.3.34"
+rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "native-tls"] }
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 keyring = "=4.2.0"
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -30,6 +31,11 @@ tempfile = "=3.27.0"
 [[test]]
 name = "popup"
 # AppKit works only on the main thread, where the standard test runner never runs tests.
+harness = false
+
+[[test]]
+name = "conversation"
+# As above.
 harness = false
 
 [[test]]

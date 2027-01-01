@@ -1,4 +1,4 @@
-//! What the speech and conversation services have in common.
+//! What the audio and text providers have in common.
 
 use std::error::Error;
 use std::fmt;
@@ -10,6 +10,8 @@ use crate::settings::OptionValues;
 pub enum FailureKind {
     /// No API key is saved for the service.
     NoKey,
+    /// No model is chosen for the service.
+    NoModel,
     /// The service refused the API key.
     KeyRejected,
     /// Micropop is not allowed to use the microphone.
@@ -57,9 +59,44 @@ pub enum OptionKind {
     UpTo {
         /// The most that can be picked.
         max: usize,
-        /// What Settings calls picking none.
-        empty_label: &'static str,
+        /// Picking none.
+        none: ModeText,
+        /// Using all that are picked together.
+        together: ModeText,
+        /// Using one of them, which can be switched in the pop-up.
+        one_at_a_time: ModeText,
     },
+}
+
+/// What Settings says about a way to use the choices of an option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeText {
+    /// Its name.
+    pub label: &'static str,
+    /// An explanation, shown while it is chosen.
+    pub help: &'static str,
+}
+
+/// How the choices of an option are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// None is picked.
+    None,
+    /// All that are picked, together.
+    Together,
+    /// One of them, which can be switched in the pop-up.
+    OneAtATime,
+}
+
+/// What can be switched between in the pop-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switcher {
+    /// The ID of the option.
+    pub option: &'static str,
+    /// The choices, at least two.
+    pub choices: Vec<Choice>,
+    /// The one in use.
+    pub active: Choice,
 }
 
 /// An option a service offers, from which Settings builds its controls.
@@ -102,6 +139,36 @@ impl OptionSpec {
         }
         chosen
     }
+
+    /// The name the choice in use is saved under, which only one-at-a-time has.
+    #[must_use]
+    pub fn active_id(&self) -> String {
+        format!("{}.active", self.id)
+    }
+
+    /// The one choice in use, if they are used one at a time.
+    #[must_use]
+    pub fn active(&self, saved: &OptionValues) -> Option<Choice> {
+        let active = saved.get(&self.active_id())?.first();
+        let chosen = self.chosen(saved);
+        let found = chosen
+            .iter()
+            .find(|choice| Some(choice.value) == active.map(String::as_str));
+        found.or(chosen.first()).copied()
+    }
+}
+
+/// The options as a service gets them: where one choice is used at a time, only that one.
+#[must_use]
+pub fn in_use(specs: &[OptionSpec], saved: &OptionValues) -> OptionValues {
+    let mut options = saved.clone();
+    for spec in specs {
+        options.remove(&spec.active_id());
+        if let Some(active) = spec.active(saved) {
+            options.insert(spec.id.into(), vec![active.value.into()]);
+        }
+    }
+    options
 }
 
 #[cfg(test)]
@@ -116,6 +183,38 @@ mod tests {
         };
 
         assert_eq!(failure.to_string(), "No connection");
+    }
+
+    const NO_TEXT: ModeText = ModeText {
+        label: "",
+        help: "",
+    };
+
+    #[test]
+    fn one_at_a_time_gives_the_service_only_the_one_in_use() {
+        let spec = OptionSpec {
+            id: "letters",
+            label: "Letters",
+            kind: OptionKind::UpTo {
+                max: 3,
+                none: NO_TEXT,
+                together: NO_TEXT,
+                one_at_a_time: NO_TEXT,
+            },
+            choices: CHOICES,
+            help: "",
+        };
+        let values = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let letters = |used: &[&str]| OptionValues::from([("letters".into(), values(used))]);
+        let saved = letters(&["a", "b"]);
+        assert_eq!(in_use(&[spec], &saved), saved);
+
+        // One that is no longer picked gives way to the first.
+        for (active, used) in [("b", "b"), ("c", "a"), ("?", "a")] {
+            let mut saved = saved.clone();
+            saved.insert("letters.active".into(), values(&[active]));
+            assert_eq!(in_use(&[spec], &saved), letters(&[used]));
+        }
     }
 
     const CHOICES: &[Choice] = &[
@@ -152,7 +251,9 @@ mod tests {
     fn unknown_repeated_and_excess_choices_are_left_out() {
         let kind = OptionKind::UpTo {
             max: 2,
-            empty_label: "None",
+            none: NO_TEXT,
+            together: NO_TEXT,
+            one_at_a_time: NO_TEXT,
         };
         assert_eq!(chosen(kind, &["b", "?", "b", "a", "c"]), ["b", "a"]);
         assert_eq!(chosen(kind, &["?"]), [""; 0]);

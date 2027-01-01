@@ -13,6 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSEdgeInsets, NSObject, NSPoint, NSString, ns_string};
 
 use super::keys::{KeyAction, KeyPress, edit_command, key_action};
+use super::language_menu::LanguageMenu;
 use super::menu_bar::Command;
 use super::microphone_menu::MicrophoneMenu;
 use super::notice::NoticeView;
@@ -24,6 +25,7 @@ use crate::dictation::{Event, Next, State};
 use crate::level::Level;
 use crate::microphones::{Device, Devices, MenuEvent};
 use crate::notice::{Notice, NoticeAction};
+use crate::services::Switcher;
 
 const WIDTH: f64 = 480.0;
 const MARGIN: f64 = 16.0;
@@ -51,6 +53,15 @@ impl Stage {
     }
 }
 
+/// What the owner did with a menu of the pop-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Menu {
+    /// Something with the menu of microphones.
+    Microphone(MenuEvent),
+    /// This language was chosen.
+    Language(&'static str),
+}
+
 /// The Dictation pop-up. It shows what it is given and reports what the owner does.
 pub struct DictationPopup {
     parts: Rc<Parts>,
@@ -67,7 +78,7 @@ impl DictationPopup {
         level: Level,
         on_event: impl Fn(Event) + 'static,
         on_action: impl Fn(NoticeAction) + 'static,
-        on_microphone: impl Fn(MenuEvent) + 'static,
+        on_menu: impl Fn(Menu) + 'static,
         on_command: impl Fn(Command) + 'static,
     ) -> Self {
         // Everything inside refers back weakly, so the pop-up does not keep itself alive.
@@ -79,7 +90,7 @@ impl DictationPopup {
                     level,
                     Box::new(on_event),
                     on_action,
-                    on_microphone,
+                    on_menu,
                     Box::new(on_command),
                 )
             }),
@@ -131,12 +142,19 @@ impl DictationPopup {
         self.parts.microphones.set(devices, chosen);
         self.parts.panel.fit();
     }
+
+    /// Offers these languages to switch between, or none.
+    pub fn set_languages(&self, languages: Option<&Switcher>) {
+        self.parts.languages.set(languages);
+        self.parts.panel.fit();
+    }
 }
 
 struct Parts {
     panel: Panel,
     status_icon: Retained<NSImageView>,
     status_label: Retained<NSTextField>,
+    languages: LanguageMenu,
     microphones: MicrophoneMenu,
     text_box: TextBox,
     notice: NoticeView,
@@ -159,7 +177,7 @@ impl Parts {
         level: Level,
         on_event: Box<dyn Fn(Event)>,
         on_action: impl Fn(NoticeAction) + 'static,
-        on_microphone: impl Fn(MenuEvent) + 'static,
+        on_menu: impl Fn(Menu) + 'static,
         on_command: Box<dyn Fn(Command)>,
     ) -> Self {
         let status_icon = NSImageView::new(mtm);
@@ -171,7 +189,13 @@ impl Parts {
             weight,
         )));
         let status_row = line(mtm, &[&status_icon, &status_label]);
-        let microphones = MicrophoneMenu::new(mtm, on_microphone);
+        let on_menu = Rc::new(on_menu);
+        let languages = LanguageMenu::new(mtm, {
+            let on_menu = Rc::clone(&on_menu);
+            move |value| on_menu(Menu::Language(value))
+        });
+        let microphones = MicrophoneMenu::new(mtm, move |event| on_menu(Menu::Microphone(event)));
+        status_row.addView_inGravity(languages.view(), NSStackViewGravity::Trailing);
         status_row.addView_inGravity(microphones.view(), NSStackViewGravity::Trailing);
 
         let text_box = TextBox::new(mtm, MAX_LINES, "Dictated text", {
@@ -209,6 +233,7 @@ impl Parts {
             panel,
             status_icon,
             status_label,
+            languages,
             microphones,
             text_box,
             notice,

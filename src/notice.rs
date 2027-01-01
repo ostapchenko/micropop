@@ -3,8 +3,10 @@
 /// What the owner can do about a notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeAction {
-    /// Open Micropop's settings.
-    OpenSettings,
+    /// Open the part of Micropop's settings that is about dictation.
+    OpenAudioSettings,
+    /// Open the part of Micropop's settings that is about conversations.
+    OpenTextSettings,
     /// Open the microphone permission in System Settings.
     OpenMicrophoneSettings,
     /// Open the Accessibility permission in System Settings.

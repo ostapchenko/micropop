@@ -10,7 +10,7 @@ use objc2_app_kit::{
     NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
     NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
 use super::keys::KeyPress;
 
@@ -21,12 +21,18 @@ const SPACE_ABOVE: f64 = 0.2;
 
 type KeyHandler = Box<dyn Fn(KeyPress) -> bool>;
 
+struct PanelIvars {
+    on_key: KeyHandler,
+    /// Whether text that cannot be edited is there to be selected, rather than to drag by.
+    for_reading: bool,
+}
+
 define_class!(
     // SAFETY: NSPanel's subclassing rules are kept (every override that replaces behaviour calls
     // super for what it does not handle), and KeyPanel does not implement Drop.
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = KeyHandler]
+    #[ivars = PanelIvars]
     struct KeyPanel;
 
     impl KeyPanel {
@@ -71,8 +77,8 @@ define_class!(
 );
 
 impl KeyPanel {
-    fn new(mtm: MainThreadMarker, size: NSSize, on_key: KeyHandler) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(on_key);
+    fn new(mtm: MainThreadMarker, size: NSSize, ivars: PanelIvars) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: this is NSPanel's designated initialiser with the argument types it takes.
         unsafe {
             msg_send![
@@ -97,7 +103,7 @@ impl KeyPanel {
                 // Live text cannot be edited yet, and is most of the pop-up.
                 || current
                     .downcast_ref::<NSTextView>()
-                    .is_some_and(NSTextView::isEditable);
+                    .is_some_and(|text| text.isEditable() || self.ivars().for_reading);
             if takes_clicks {
                 return false;
             }
@@ -109,7 +115,7 @@ impl KeyPanel {
 
     fn handles(&self, event: &NSEvent) -> bool {
         event.r#type() == NSEventType::KeyDown
-            && (self.ivars())(KeyPress::from_event(self.mtm(), event))
+            && (self.ivars().on_key)(KeyPress::from_event(self.mtm(), event))
     }
 }
 
@@ -130,8 +136,31 @@ impl Panel {
         content: &NSView,
         on_key: impl Fn(KeyPress) -> bool + 'static,
     ) -> Self {
+        let ivars = PanelIvars {
+            on_key: Box::new(on_key),
+            for_reading: false,
+        };
+        Self::with_ivars(mtm, content, ivars)
+    }
+
+    /// As [`new`](Self::new), but text that cannot be edited can be selected with the mouse,
+    /// so the panel is not dragged by it.
+    #[must_use]
+    pub fn for_reading(
+        mtm: MainThreadMarker,
+        content: &NSView,
+        on_key: impl Fn(KeyPress) -> bool + 'static,
+    ) -> Self {
+        let ivars = PanelIvars {
+            on_key: Box::new(on_key),
+            for_reading: true,
+        };
+        Self::with_ivars(mtm, content, ivars)
+    }
+
+    fn with_ivars(mtm: MainThreadMarker, content: &NSView, ivars: PanelIvars) -> Self {
         content.layoutSubtreeIfNeeded();
-        let window = KeyPanel::new(mtm, content.fittingSize(), Box::new(on_key));
+        let window = KeyPanel::new(mtm, content.fittingSize(), ivars);
         // SAFETY: closing must not release the window, which `Panel` owns.
         unsafe { window.setReleasedWhenClosed(false) };
         window.setLevel(NSFloatingWindowLevel);
@@ -217,6 +246,27 @@ impl Panel {
         }
     }
 
+    /// Whether the panel has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
+    /// The height of the screen the panel is on, without the menu bar and the Dock.
+    pub(super) fn screen_height(&self) -> f64 {
+        self.window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(self.window.mtm()))
+            .map_or(f64::MAX, |screen| screen.visibleFrame().size.height)
+    }
+
+    /// Whether the cursor is in this view.
+    pub(super) fn is_focused(&self, view: &NSView) -> bool {
+        self.window
+            .firstResponder()
+            .is_some_and(|focus| focus.isEqual(Some(view)))
+    }
+
     /// Puts the cursor in this view.
     pub(super) fn focus_view(&self, view: &NSView) {
         self.window.makeFirstResponder(Some(view));
@@ -230,7 +280,7 @@ fn background(mtm: MainThreadMarker, content: &NSView) -> Retained<NSVisualEffec
     background.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     // Micropop is never the active app, which would otherwise dim it.
     background.setState(NSVisualEffectState::Active);
-    background.setMaskImage(Some(&rounded_mask()));
+    background.setMaskImage(Some(&rounded_mask(CORNER_RADIUS)));
 
     content.setTranslatesAutoresizingMaskIntoConstraints(false);
     background.addSubview(content);
@@ -247,12 +297,11 @@ fn background(mtm: MainThreadMarker, content: &NSView) -> Retained<NSVisualEffec
 }
 
 /// A rounded rectangle whose middle stretches to any size.
-fn rounded_mask() -> Retained<NSImage> {
-    let side = CORNER_RADIUS * 2.0 + 1.0;
-    let draw = RcBlock::new(|rect: NSRect| {
+pub(super) fn rounded_mask(radius: f64) -> Retained<NSImage> {
+    let side = radius * 2.0 + 1.0;
+    let draw = RcBlock::new(move |rect: NSRect| {
         NSColor::blackColor().setFill();
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, CORNER_RADIUS, CORNER_RADIUS)
-            .fill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius).fill();
         Bool::YES
     });
     let image =
@@ -260,10 +309,10 @@ fn rounded_mask() -> Retained<NSImage> {
     // Images stretch unless told otherwise, which macOS insists on here. Saying so would break it:
     // `objc2-app-kit` 0.3.2 has the values of `Stretch` and `Tile` swapped on Apple silicon.
     image.setCapInsets(NSEdgeInsets {
-        top: CORNER_RADIUS,
-        left: CORNER_RADIUS,
-        bottom: CORNER_RADIUS,
-        right: CORNER_RADIUS,
+        top: radius,
+        left: radius,
+        bottom: radius,
+        right: radius,
     });
     image
 }

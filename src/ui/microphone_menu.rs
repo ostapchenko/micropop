@@ -6,8 +6,8 @@ use std::rc::Rc;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSControlSize, NSFont, NSLineBreakMode, NSMenuItem, NSPopUpButton,
-    NSPopUpButtonWillPopUpNotification,
+    NSAccessibility, NSControlSize, NSFont, NSLayoutConstraintOrientation, NSLineBreakMode,
+    NSMenuItem, NSPopUpButton, NSPopUpButtonWillPopUpNotification,
 };
 use objc2_foundation::{NSRect, NSString, ns_string};
 
@@ -16,6 +16,9 @@ use crate::microphones::{Choice, Device, Devices, MenuEvent};
 
 /// Longer names are cut, so that the status beside the menu keeps its room.
 const MAX_WIDTH: f64 = 220.0;
+
+/// Below that of every other text in the row.
+const SHRINKS: f32 = 490.0;
 
 /// Hidden until the microphones are known.
 pub(super) struct MicrophoneMenu {
@@ -35,6 +38,11 @@ impl MicrophoneMenu {
         view.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         view.setAccessibilityLabel(Some(ns_string!("Microphone")));
         view.setHidden(true);
+        // Gives way before the status beside it does.
+        view.setContentCompressionResistancePriority_forOrientation(
+            SHRINKS,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
         view.widthAnchor()
             .constraintLessThanOrEqualToConstant(MAX_WIDTH)
             .setActive(true);

@@ -12,7 +12,7 @@ use objc2_foundation::{
 
 use crate::dictation::Status;
 use crate::notice::Notice;
-use crate::store::{Page, StoreError};
+use crate::store::{About, Entry, EntryId, Page, Store, StoreError};
 
 /// How many characters of the text a preview shows.
 const PREVIEW_LENGTH: usize = 80;
@@ -21,19 +21,35 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// What History is narrowed down to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    /// Everything, in one list.
+    #[default]
+    All,
+    /// What was dictated.
+    Dictations,
+    /// What was said to AI.
+    Conversations,
+}
+
 /// What the owner did in the window. Each names what was on screen at that moment.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Narrow History down to this.
+    ShowTab(Tab),
     /// Show the whole text of the entry with this ID.
-    Select(i64),
+    Select(EntryId),
+    /// Go on with the conversation with this ID.
+    Open(EntryId),
     /// Show the page with this number.
     ShowPage(usize),
     /// Copy the whole text of the entry with this ID.
-    Copy(i64),
+    Copy(EntryId),
     /// Copy this part of a text.
     CopyPart(String),
     /// Delete the entry with this ID.
-    Delete(i64),
+    Delete(EntryId),
     /// Ask whether to delete everything.
     AskToClear,
     /// Delete nothing after all.
@@ -48,9 +64,28 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deletion {
     /// The entry with this ID.
-    Entry(i64),
-    /// Every entry except one in progress.
-    All,
+    Entry(EntryId),
+    /// Every entry of this part except one in progress.
+    All(Tab),
+}
+
+impl Deletion {
+    /// Deletes it.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn carry_out(self, store: &mut Store) -> Result<(), StoreError> {
+        match self {
+            Self::Entry(EntryId::Dictation(id)) => store.delete_dictation(id),
+            Self::Entry(EntryId::Conversation(id)) => store.delete_conversation(id),
+            Self::All(Tab::Dictations) => store.clear_dictations(),
+            Self::All(Tab::Conversations) => store.clear_conversations(),
+            Self::All(Tab::All) => {
+                store.clear_dictations()?;
+                store.clear_conversations()
+            }
+        }
+    }
 }
 
 /// A request for a page. It comes back with the page, so that an outdated answer can be told
@@ -58,8 +93,24 @@ pub enum Deletion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Load {
     number: u64,
+    /// The part to read.
+    pub tab: Tab,
     /// The page to read.
     pub page: usize,
+}
+
+impl Load {
+    /// Reads the page.
+    ///
+    /// # Errors
+    /// If the database cannot be read.
+    pub fn read(self, store: &Store) -> Result<Page, StoreError> {
+        match self.tab {
+            Tab::All => store.everything(self.page),
+            Tab::Dictations => store.dictations(self.page),
+            Tab::Conversations => store.conversations(self.page),
+        }
+    }
 }
 
 /// What the main part of the window shows.
@@ -73,7 +124,7 @@ pub enum Contents {
         /// The page as it was read.
         page: Page,
         /// The entry whose whole text is shown; `None` only if there are no entries.
-        selected: Option<i64>,
+        selected: Option<EntryId>,
     },
 }
 
@@ -89,6 +140,14 @@ pub struct View {
     wanted: Load,
 }
 
+impl View {
+    /// The part of History that is shown.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.wanted.tab
+    }
+}
+
 /// The History window's state. Entries are held only while the window is open.
 #[derive(Default)]
 pub struct HistoryModel {
@@ -100,8 +159,11 @@ pub struct HistoryModel {
 impl HistoryModel {
     /// Opens the window on the newest entries, or refreshes an open one.
     pub fn open(&mut self) -> Load {
-        let page = self.view.as_ref().map_or(0, |view| view.wanted.page);
-        let wanted = self.next_load(page);
+        let (tab, page) = self
+            .view
+            .as_ref()
+            .map_or_default(|view| (view.wanted.tab, view.wanted.page));
+        let wanted = self.next_load(tab, page);
         match &mut self.view {
             Some(view) => view.wanted = wanted,
             None => {
@@ -135,10 +197,28 @@ impl HistoryModel {
 
     /// Asks for a page, instead of any still on its way. `None` while the window is closed.
     pub fn show_page(&mut self, page: usize) -> Option<Load> {
-        let load = self.next_load(page);
+        let load = self.next_load(self.tab(), page);
         let view = self.view.as_mut()?;
         view.wanted = load;
         Some(load)
+    }
+
+    /// Turns to the newest entries of this part. `None` if it is on screen already.
+    pub fn show_tab(&mut self, tab: Tab) -> Option<Load> {
+        if self.tab() == tab {
+            return None;
+        }
+        let load = self.next_load(tab, 0);
+        let view = self.view.as_mut()?;
+        view.wanted = load;
+        view.contents = Contents::Loading;
+        Some(load)
+    }
+
+    /// The part on screen.
+    #[must_use]
+    pub fn tab(&self) -> Tab {
+        self.view.as_ref().map_or_default(View::tab)
     }
 
     /// Asks for the wanted page again, because History has changed.
@@ -164,7 +244,7 @@ impl HistoryModel {
     }
 
     /// Selects an entry of the page on screen.
-    pub fn select(&mut self, id: i64) {
+    pub fn select(&mut self, id: EntryId) {
         let known = self.text(id).is_some();
         if let Some(View {
             contents: Contents::Page { selected, .. },
@@ -178,7 +258,7 @@ impl HistoryModel {
 
     /// The whole text of an entry on screen.
     #[must_use]
-    pub fn text(&self, id: i64) -> Option<&str> {
+    pub fn text(&self, id: EntryId) -> Option<&str> {
         let Contents::Page { page, .. } = &self.view.as_ref()?.contents else {
             return None;
         };
@@ -210,17 +290,18 @@ impl HistoryModel {
         true
     }
 
-    fn next_load(&mut self, page: usize) -> Load {
+    fn next_load(&mut self, tab: Tab, page: usize) -> Load {
         self.loads += 1;
         Load {
             number: self.loads,
+            tab,
             page,
         }
     }
 }
 
 /// Which entry to select on a page that takes the place of `old`.
-fn selection(old: &Contents, asked_for: usize, new: &Page) -> Option<i64> {
+fn selection(old: &Contents, asked_for: usize, new: &Page) -> Option<EntryId> {
     let entries = &new.entries;
     let place = match old {
         Contents::Page { page, selected } => {
@@ -262,9 +343,27 @@ pub fn neighbors(page: &Page) -> (Option<usize>, Option<usize>) {
     )
 }
 
-/// The word for how a dictation ended.
+/// The name an entry goes by on this tab, next to its time, and the text it is recognised by.
 #[must_use]
-pub fn status_word(status: Status) -> &'static str {
+pub fn label(entry: &Entry, tab: Tab) -> (&str, &str) {
+    match &entry.about {
+        About::Dictation(status) if tab == Tab::All => (kind(*status), &entry.text),
+        About::Dictation(status) => (status_word(*status), &entry.text),
+        About::Conversation { title, first } => (title, first),
+    }
+}
+
+/// What a dictation is called among other entries. How it ended matters only if not as usual.
+fn kind(status: Status) -> &'static str {
+    match status {
+        Status::InProgress | Status::Completed => "Dictation",
+        Status::Canceled => "Dictation (canceled)",
+        Status::Failed => "Dictation (failed)",
+    }
+}
+
+/// The word for how a dictation ended.
+fn status_word(status: Status) -> &'static str {
     match status {
         Status::InProgress => "In progress",
         Status::Completed => "Completed",
@@ -351,13 +450,12 @@ mod tests {
     use objc2_foundation::NSString;
 
     use super::*;
-    use crate::store::Entry;
 
     fn entry(id: i64) -> Entry {
         Entry {
-            id,
+            id: EntryId::Dictation(id),
             created_ms: id,
-            status: Status::Completed,
+            about: About::Dictation(Status::Completed),
             text: format!("text {id}"),
         }
     }
@@ -385,11 +483,14 @@ mod tests {
 
     /// The number and entries of the page on screen, and the selected entry.
     fn shown(history: &HistoryModel) -> (usize, Vec<i64>, Option<i64>) {
+        let number = |id| match id {
+            EntryId::Dictation(id) | EntryId::Conversation(id) => id,
+        };
         let Contents::Page { page, selected } = contents(history) else {
             panic!("no page is shown");
         };
-        let ids = page.entries.iter().map(|entry| entry.id).collect();
-        (page.page, ids, *selected)
+        let ids = page.entries.iter().map(|entry| number(entry.id)).collect();
+        (page.page, ids, selected.map(number))
     }
 
     // Time
@@ -488,7 +589,7 @@ mod tests {
     fn a_page_opens_with_its_newest_entry_selected() {
         let mut history = showing(page(0, 2, &[9, 8]));
         assert_eq!(shown(&history), (0, vec![9, 8], Some(9)));
-        history.select(8);
+        history.select(EntryId::Dictation(8));
 
         let load = history.show_page(1).unwrap();
         history.loaded(load, Ok(page(1, 2, &[7, 6])));
@@ -499,16 +600,16 @@ mod tests {
     #[test]
     fn only_an_entry_on_screen_can_be_selected_or_copied() {
         let mut history = showing(page(0, 1, &[9, 8]));
-        history.select(5);
+        history.select(EntryId::Dictation(5));
         assert_eq!(shown(&history).2, Some(9));
-        assert_eq!(history.text(8), Some("text 8"));
-        assert_eq!(history.text(5), None);
+        assert_eq!(history.text(EntryId::Dictation(8)), Some("text 8"));
+        assert_eq!(history.text(EntryId::Dictation(5)), None);
     }
 
     #[test]
     fn deleting_selects_the_entry_that_takes_the_place() {
         let mut history = showing(page(0, 1, &[9, 8, 7]));
-        history.select(8);
+        history.select(EntryId::Dictation(8));
         let load = history.refresh().unwrap();
         history.loaded(load, Ok(page(0, 1, &[9, 7])));
         assert_eq!(shown(&history).2, Some(7));
@@ -532,7 +633,7 @@ mod tests {
     #[test]
     fn a_refresh_keeps_the_page_and_the_selection() {
         let mut history = showing(page(1, 2, &[5, 4, 3]));
-        history.select(4);
+        history.select(EntryId::Dictation(4));
         let load = history.refresh().unwrap();
         history.loaded(load, Ok(page(1, 2, &[6, 5, 4])));
         assert_eq!(shown(&history), (1, vec![6, 5, 4], Some(4)));
@@ -544,6 +645,23 @@ mod tests {
         let load = history.refresh().unwrap();
         history.loaded(load, Ok(page(0, 1, &[])));
         assert_eq!(shown(&history), (0, vec![], None));
+    }
+
+    #[test]
+    fn a_conversation_is_not_taken_for_the_dictation_with_its_number() {
+        let mut both = page(0, 1, &[1]);
+        both.entries.push(Entry {
+            id: EntryId::Conversation(1),
+            text: "chat".into(),
+            ..entry(1)
+        });
+        let mut history = showing(both);
+        history.select(EntryId::Conversation(1));
+        assert_eq!(history.text(EntryId::Conversation(1)), Some("chat"));
+        assert_eq!(history.text(EntryId::Dictation(1)), Some("text 1"));
+        let load = history.refresh().unwrap();
+        history.loaded(load, Ok(page(0, 1, &[1])));
+        assert_eq!(shown(&history).2, Some(1));
     }
 
     // Answers
@@ -579,7 +697,7 @@ mod tests {
         let mut history = showing(page(1, 2, &[1]));
         history.close();
         assert!(history.view().is_none());
-        assert_eq!(history.text(1), None);
+        assert_eq!(history.text(EntryId::Dictation(1)), None);
         assert_eq!(history.open().page, 0);
         assert!(matches!(contents(&history), Contents::Loading));
     }

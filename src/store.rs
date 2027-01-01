@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::dictation::Status;
 use crate::settings::Settings;
+use crate::text::{Message, Role, transcript};
 
 /// How many entries a History page holds.
 const PAGE_SIZE: u32 = 20;
@@ -23,7 +24,8 @@ const PAGE_SIZE: u32 = 20;
 const SETTINGS_KEY: &str = "settings";
 
 /// Each step brings the database one version further. Never edit a released step.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE dictations (
         id INTEGER PRIMARY KEY,
         created_ms INTEGER NOT NULL,
@@ -31,7 +33,26 @@ const MIGRATIONS: &[&str] = &["
         text TEXT NOT NULL
     );
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"];
+",
+    "
+    CREATE TABLE conversations (
+        id INTEGER PRIMARY KEY,
+        created_ms INTEGER NOT NULL,
+        active_ms INTEGER NOT NULL,
+        prompt TEXT NOT NULL,
+        title TEXT NOT NULL,
+        instructions TEXT NOT NULL
+    );
+    CREATE TABLE messages (
+        conversation INTEGER NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+        place INTEGER NOT NULL,
+        from_owner INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        complete INTEGER NOT NULL,
+        PRIMARY KEY (conversation, place)
+    ) WITHOUT ROWID;
+",
+];
 
 /// Why the history database could not do its work.
 ///
@@ -87,16 +108,40 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-/// One dictation in History.
+/// What kind of entry it is, and what only that kind has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum About {
+    /// A dictation, and how it ended.
+    Dictation(Status),
+    /// A conversation.
+    Conversation {
+        /// The name of its prompt.
+        title: String,
+        /// How its first message begins.
+        first: String,
+    },
+}
+
+/// Identifies an entry. Dictations and conversations are numbered apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryId {
+    /// The dictation with this number.
+    Dictation(i64),
+    /// The conversation with this number.
+    Conversation(i64),
+}
+
+/// One dictation or conversation in History.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     /// Identifies the entry for updates and deletion.
-    pub id: i64,
-    /// When the dictation started, in milliseconds since the Unix epoch.
+    pub id: EntryId,
+    /// When the dictation started or the conversation last went on, in milliseconds since the
+    /// Unix epoch.
     pub created_ms: i64,
-    /// How the dictation ended.
-    pub status: Status,
-    /// The dictated text.
+    /// What kind of entry it is.
+    pub about: About,
+    /// The dictated text, or the whole conversation.
     pub text: String,
 }
 
@@ -106,7 +151,6 @@ impl fmt::Debug for Entry {
         f.debug_struct("Entry")
             .field("id", &self.id)
             .field("created_ms", &self.created_ms)
-            .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }
@@ -120,6 +164,32 @@ pub struct Page {
     pub page: usize,
     /// How many pages there are; at least 1.
     pub pages: usize,
+}
+
+/// A conversation as it is saved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Record {
+    /// When it started, in milliseconds since the Unix epoch.
+    pub created_ms: i64,
+    /// When the last message was written, likewise.
+    pub active_ms: i64,
+    /// The ID of its prompt.
+    pub prompt: String,
+    /// The name the prompt had.
+    pub title: String,
+    /// The instructions the prompt had.
+    pub instructions: String,
+    /// Everything said.
+    pub messages: Vec<Message>,
+}
+
+/// Why a conversation is saved, which decides whether one deleted meanwhile comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveKind {
+    /// The owner sent a message, and so goes on with it.
+    Sent,
+    /// Anything else.
+    Update,
 }
 
 /// The open history database.
@@ -140,6 +210,7 @@ impl Store {
         let mut conn = Connection::open(path)?;
         // First, so that what a migration removes is overwritten too.
         conn.pragma_update(None, "secure_delete", true)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn, MIGRATIONS)?;
         conn.execute(
             "UPDATE dictations SET status = ?1 WHERE status = ?2",
@@ -177,33 +248,88 @@ impl Store {
         Ok(())
     }
 
-    /// Returns a page of finished entries; past the end gives the last page.
+    /// Returns a page of everything except dictations in progress; past the end gives the last
+    /// page.
+    ///
+    /// # Errors
+    /// If the database cannot be read or holds an unknown status.
+    pub fn everything(&self, page: usize) -> Result<Page, StoreError> {
+        self.entries(page, true, true)
+    }
+
+    /// Returns a page of finished dictations; past the end gives the last page.
     ///
     /// # Errors
     /// If the database cannot be read or holds an unknown status.
     pub fn dictations(&self, page: usize) -> Result<Page, StoreError> {
+        self.entries(page, true, false)
+    }
+
+    /// Returns a page of conversations; past the end gives the last page.
+    ///
+    /// # Errors
+    /// If the database cannot be read.
+    pub fn conversations(&self, page: usize) -> Result<Page, StoreError> {
+        self.entries(page, false, true)
+    }
+
+    fn entries(
+        &self,
+        page: usize,
+        dictations: bool,
+        conversations: bool,
+    ) -> Result<Page, StoreError> {
         let hidden = status_name(Status::InProgress);
         let count: u32 = self.conn.query_row(
-            "SELECT COUNT(*) FROM dictations WHERE status != ?1",
-            [hidden],
+            "SELECT (SELECT COUNT(*) FROM dictations WHERE ?1 AND status != ?3)
+                  + (SELECT COUNT(*) FROM conversations WHERE ?2)",
+            params![dictations, conversations, hidden],
             |row| row.get(0),
         )?;
-        let pages = count.div_ceil(PAGE_SIZE).max(1);
-        let page = u32::try_from(page).map_or(pages - 1, |page| page.min(pages - 1));
+        let (page, pages) = place(page, count);
         let mut query = self.conn.prepare(
-            "SELECT id, created_ms, status, text FROM dictations WHERE status != ?1
-             ORDER BY created_ms DESC, id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT 0 AS is_conversation, id, created_ms AS ms, status, text
+             FROM dictations WHERE ?1 AND status != ?3
+             UNION ALL
+             SELECT 1, id, active_ms, title, '' FROM conversations WHERE ?2
+             ORDER BY ms DESC, is_conversation, id DESC LIMIT ?4 OFFSET ?5",
         )?;
+        let offset = i64::from(page) * i64::from(PAGE_SIZE);
         let entries = query
             .query_and_then(
-                params![hidden, PAGE_SIZE, i64::from(page) * i64::from(PAGE_SIZE)],
-                read_entry,
+                params![dictations, conversations, hidden, PAGE_SIZE, offset],
+                |row| self.read_entry(row),
             )?
             .collect::<Result<_, _>>()?;
         Ok(Page {
             entries,
             page: page as usize,
             pages: pages as usize,
+        })
+    }
+
+    fn read_entry(&self, row: &Row<'_>) -> Result<Entry, StoreError> {
+        let id = row.get(1)?;
+        let created_ms = row.get(2)?;
+        let name: String = row.get(3)?;
+        if row.get(0)? {
+            let messages = self.messages(id)?;
+            let first = messages.first().map(|message| message.text.clone());
+            return Ok(Entry {
+                id: EntryId::Conversation(id),
+                created_ms,
+                about: About::Conversation {
+                    title: name,
+                    first: first.unwrap_or_default(),
+                },
+                text: transcript(&messages),
+            });
+        }
+        Ok(Entry {
+            id: EntryId::Dictation(id),
+            created_ms,
+            about: About::Dictation(status_named(&name)?),
+            text: row.get(4)?,
         })
     }
 
@@ -236,6 +362,154 @@ impl Store {
             [status_name(Status::InProgress)],
         )?;
         Ok(())
+    }
+
+    /// Returns a whole conversation; `None` if it was deleted.
+    ///
+    /// # Errors
+    /// If the database cannot be read.
+    pub fn conversation(&self, id: i64) -> Result<Option<Record>, StoreError> {
+        let record = self
+            .conn
+            .query_row(
+                "SELECT created_ms, active_ms, prompt, title, instructions
+                 FROM conversations WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(Record {
+                        created_ms: row.get(0)?,
+                        active_ms: row.get(1)?,
+                        prompt: row.get(2)?,
+                        title: row.get(3)?,
+                        instructions: row.get(4)?,
+                        messages: Vec::new(),
+                    })
+                },
+            )
+            .optional()?;
+        record
+            .map(|record| {
+                Ok(Record {
+                    messages: self.messages(id)?,
+                    ..record
+                })
+            })
+            .transpose()
+    }
+
+    fn messages(&self, conversation: i64) -> Result<Vec<Message>, StoreError> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT from_owner, text, complete FROM messages WHERE conversation = ?1
+             ORDER BY place",
+        )?;
+        let messages = query
+            .query_map([conversation], |row| {
+                let from_owner = row.get(0)?;
+                Ok(Message {
+                    role: if from_owner {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    text: row.get(1)?,
+                    complete: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(messages)
+    }
+
+    /// Writes a conversation under this ID, or a new one, and returns the ID.
+    fn write_conversation(&mut self, id: Option<i64>, record: &Record) -> Result<i64, StoreError> {
+        let transaction = self.conn.transaction()?;
+        let id = if let Some(id) = id {
+            transaction.execute(
+                "UPDATE conversations SET active_ms = ?2 WHERE id = ?1",
+                [id, record.active_ms],
+            )?;
+            id
+        } else {
+            transaction.execute(
+                "INSERT INTO conversations (created_ms, active_ms, prompt, title, instructions)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    record.created_ms,
+                    record.active_ms,
+                    record.prompt,
+                    record.title,
+                    record.instructions
+                ],
+            )?;
+            transaction.last_insert_rowid()
+        };
+        let mut length = 0;
+        for (place, message) in (0_i64..).zip(&record.messages) {
+            transaction
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO messages
+                     (conversation, place, from_owner, text, complete)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![
+                    id,
+                    place,
+                    message.role == Role::User,
+                    message.text,
+                    message.complete
+                ])?;
+            length = place + 1;
+        }
+        transaction.execute(
+            "DELETE FROM messages WHERE conversation = ?1 AND place >= ?2",
+            [id, length],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    fn has_conversation(&self, id: i64) -> Result<bool, StoreError> {
+        let found = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// Removes one conversation with its messages.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn delete_conversation(&mut self, id: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Removes every conversation.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn clear_conversations(&mut self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM conversations", [])?;
+        Ok(())
+    }
+
+    /// Removes dictations started before this moment and conversations whose last message was
+    /// written before it. Returns whether there were any.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn delete_before(&mut self, ms: i64) -> Result<bool, StoreError> {
+        let transaction = self.conn.transaction()?;
+        let dictations = transaction.execute(
+            "DELETE FROM dictations WHERE created_ms < ?1 AND status != ?2",
+            params![ms, status_name(Status::InProgress)],
+        )?;
+        let conversations =
+            transaction.execute("DELETE FROM conversations WHERE active_ms < ?1", [ms])?;
+        transaction.commit()?;
+        Ok(dictations + conversations > 0)
     }
 
     /// Returns the saved settings, or the defaults if none were saved.
@@ -286,9 +560,8 @@ impl DictationEntry {
     /// The entry of a dictation started at this time; nothing is written yet.
     #[must_use]
     pub fn new(started: SystemTime) -> Self {
-        let since_epoch = started.duration_since(UNIX_EPOCH).unwrap_or_default();
         Self {
-            created_ms: i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX),
+            created_ms: epoch_ms(started),
             id: Arc::default(),
         }
     }
@@ -336,9 +609,64 @@ impl DictationEntry {
     }
 
     fn id(&self) -> MutexGuard<'_, Option<i64>> {
-        // It only ever holds a finished value, so a panic elsewhere does not spoil it.
-        self.id.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.id)
     }
+}
+
+/// The History entry of one conversation, which works like a [`DictationEntry`].
+#[derive(Clone, Default)]
+pub struct ConversationEntry {
+    id: Arc<Mutex<Option<i64>>>,
+}
+
+impl ConversationEntry {
+    /// The entry of a conversation that is in History under this ID.
+    #[must_use]
+    pub fn saved(id: i64) -> Self {
+        Self {
+            id: Arc::new(Mutex::new(Some(id))),
+        }
+    }
+
+    /// Writes the conversation. One deleted from History stays deleted until the owner sends
+    /// another message.
+    ///
+    /// # Errors
+    /// If the database cannot be used.
+    pub fn save(
+        &self,
+        store: &mut Store,
+        record: &Record,
+        kind: SaveKind,
+    ) -> Result<(), StoreError> {
+        let mut id = lock(&self.id);
+        let known = match *id {
+            Some(known) if store.has_conversation(known)? => Some(known),
+            Some(_) if kind == SaveKind::Update => return Ok(()),
+            Some(_) | None => None,
+        };
+        *id = Some(store.write_conversation(known, record)?);
+        Ok(())
+    }
+}
+
+fn lock(id: &Mutex<Option<i64>>) -> MutexGuard<'_, Option<i64>> {
+    // It only ever holds a finished value, so a panic elsewhere does not spoil it.
+    id.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A moment in milliseconds since the Unix epoch.
+#[must_use]
+pub fn epoch_ms(moment: SystemTime) -> i64 {
+    let since_epoch = moment.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The page to show and how many there are, for this many entries.
+fn place(page: usize, count: u32) -> (u32, u32) {
+    let pages = count.div_ceil(PAGE_SIZE).max(1);
+    let page = u32::try_from(page).map_or(pages - 1, |page| page.min(pages - 1));
+    (page, pages)
 }
 
 /// Restricts the database folder and file to this account before anything is
@@ -389,9 +717,8 @@ fn status_name(status: Status) -> &'static str {
     }
 }
 
-fn read_entry(row: &Row<'_>) -> Result<Entry, StoreError> {
-    let name: String = row.get(2)?;
-    let status = [
+fn status_named(name: &str) -> Result<Status, StoreError> {
+    [
         Status::InProgress,
         Status::Completed,
         Status::Canceled,
@@ -399,13 +726,7 @@ fn read_entry(row: &Row<'_>) -> Result<Entry, StoreError> {
     ]
     .into_iter()
     .find(|&status| status_name(status) == name)
-    .ok_or(StoreError::UnknownStatus)?;
-    Ok(Entry {
-        id: row.get(0)?,
-        created_ms: row.get(1)?,
-        status,
-        text: row.get(3)?,
-    })
+    .ok_or(StoreError::UnknownStatus)
 }
 
 type Job = Box<dyn FnOnce(Result<&mut Store, StoreError>) + Send>;
@@ -612,9 +933,9 @@ mod tests {
             let entry = store.dictations(0).unwrap().entries.remove(0);
 
             let expected = Entry {
-                id,
+                id: EntryId::Dictation(id),
                 created_ms: 7,
-                status,
+                about: About::Dictation(status),
                 text: "final".into(),
             };
             assert_eq!(entry, expected);
@@ -647,7 +968,7 @@ mod tests {
         let page = Store::open(&path).unwrap().dictations(0).unwrap();
 
         assert_eq!(texts(&page), ["cut off"]);
-        assert_eq!(page.entries[0].status, Status::Failed);
+        assert_eq!(page.entries[0].about, About::Dictation(Status::Failed));
     }
 
     #[test]
@@ -736,7 +1057,7 @@ mod tests {
 
         let shortcuts = BTreeMap::from([("dictation".into(), "ctrl+shift+KeyM".into())]);
         assert_eq!(settings.shortcuts, shortcuts);
-        assert_eq!(settings.stt, "deepgram");
+        assert_eq!(settings.audio, "deepgram");
         assert!(settings.options.is_empty());
     }
 
@@ -744,7 +1065,7 @@ mod tests {
     fn saved_settings_survive_reopening() {
         let (_dir, path, mut store) = open();
         let mut settings = Settings {
-            stt: "other".into(),
+            audio: "other".into(),
             ..Settings::default()
         };
         let values = BTreeMap::from([("language".into(), vec!["en".into(), "uk".into()])]);
@@ -770,7 +1091,7 @@ mod tests {
             r#"{"shortcuts":{},"stt":"deepgram","options":{},"theme":"dark"}"#,
         );
 
-        assert_eq!(store.load_settings().unwrap().stt, "deepgram");
+        assert_eq!(store.load_settings().unwrap().audio, "deepgram");
     }
 
     #[test]
@@ -780,7 +1101,7 @@ mod tests {
 
         let loaded = store.load_settings().unwrap();
 
-        assert_eq!((loaded.stt.as_str(), loaded.microphone), ("other", None));
+        assert_eq!((loaded.audio.as_str(), loaded.microphone), ("other", None));
     }
 
     #[test]
@@ -795,16 +1116,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_has_version_one() {
+    fn a_new_file_has_the_latest_version() {
         let (_dir, _path, store) = open();
 
-        assert_eq!(version(&store.conn), 1);
+        assert_eq!(version(&store.conn), 2);
     }
 
     #[test]
     fn a_newer_file_is_refused_and_left_unchanged() {
         let (_dir, path, store) = open();
-        store.conn.pragma_update(None, "user_version", 2).unwrap();
+        store.conn.pragma_update(None, "user_version", 3).unwrap();
         store
             .conn
             .execute(
@@ -960,7 +1281,7 @@ mod tests {
         let entries = finished_entries(worker, &path);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "one two three");
-        assert_eq!(entries[0].status, Status::Completed);
+        assert_eq!(entries[0].about, About::Dictation(Status::Completed));
         assert_eq!(entries[0].created_ms, 1_234);
     }
 
@@ -1027,9 +1348,9 @@ mod tests {
     #[test]
     fn debug_output_of_an_entry_hides_the_text() {
         let entry = Entry {
-            id: 1,
+            id: EntryId::Dictation(1),
             created_ms: 2,
-            status: Status::Completed,
+            about: About::Dictation(Status::Completed),
             text: "private words".into(),
         };
         let page = Page {
@@ -1053,5 +1374,188 @@ mod tests {
             .unwrap();
 
         assert_eq!(texts(&store.dictations(0).unwrap()), ["one two"]);
+    }
+
+    fn message(role: Role, text: &str, complete: bool) -> Message {
+        Message {
+            role,
+            text: text.into(),
+            complete,
+        }
+    }
+
+    /// A conversation last active at this moment, with one question and its answer.
+    fn record(active_ms: i64) -> Record {
+        Record {
+            created_ms: 1,
+            active_ms,
+            prompt: "refine".into(),
+            title: "Refine message".into(),
+            instructions: "Improve it.".into(),
+            messages: vec![
+                message(Role::User, "question", true),
+                message(Role::Assistant, "answer", true),
+            ],
+        }
+    }
+
+    fn converse(store: &mut Store, record: &Record) -> i64 {
+        let entry = ConversationEntry::default();
+        entry.save(store, record, SaveKind::Sent).unwrap();
+        let id = *lock(&entry.id);
+        id.unwrap()
+    }
+
+    fn rows(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_conversation_comes_back_as_it_was_saved_last() {
+        let (_dir, path, mut store) = open();
+        let entry = ConversationEntry::default();
+        let mut talk = record(5);
+        entry.save(&mut store, &talk, SaveKind::Sent).unwrap();
+        talk.active_ms = 9;
+        talk.messages.pop();
+        talk.messages
+            .push(message(Role::Assistant, "half an ans", false));
+        entry.save(&mut store, &talk, SaveKind::Update).unwrap();
+        drop(store);
+
+        // As after a crash: the answer is still marked incomplete.
+        let store = Store::open(&path).unwrap();
+        let page = store.conversations(0).unwrap();
+        let [shown] = &page.entries[..] else {
+            panic!("expected one entry");
+        };
+        assert_eq!(shown.created_ms, 9);
+        assert_eq!(
+            shown.about,
+            About::Conversation {
+                title: "Refine message".into(),
+                first: "question".into()
+            }
+        );
+        assert_eq!(shown.text, "You: question\n\nAI (incomplete): half an ans");
+        assert_eq!(shown.id, EntryId::Conversation(1));
+        assert!(store.conversation(1).unwrap() == Some(talk));
+    }
+
+    #[test]
+    fn messages_taken_back_are_gone_from_the_database() {
+        let (_dir, _path, mut store) = open();
+        let entry = ConversationEntry::default();
+        let mut talk = record(5);
+        entry.save(&mut store, &talk, SaveKind::Sent).unwrap();
+        talk.messages.pop();
+        entry.save(&mut store, &talk, SaveKind::Sent).unwrap();
+        assert_eq!(rows(&store), 1);
+    }
+
+    #[test]
+    fn a_deleted_conversation_comes_back_only_with_a_new_message() {
+        let (_dir, _path, mut store) = open();
+        let entry = ConversationEntry::default();
+        entry.save(&mut store, &record(5), SaveKind::Sent).unwrap();
+        let id = lock(&entry.id).unwrap();
+        store.delete_conversation(id).unwrap();
+        assert_eq!(rows(&store), 0);
+        assert!(store.conversation(id).unwrap().is_none());
+
+        entry
+            .save(&mut store, &record(6), SaveKind::Update)
+            .unwrap();
+        assert_eq!(store.conversations(0).unwrap().entries, []);
+
+        entry.save(&mut store, &record(7), SaveKind::Sent).unwrap();
+        assert_eq!(store.conversations(0).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn a_reopened_conversation_goes_on_in_the_same_entry() {
+        let (_dir, _path, mut store) = open();
+        let id = converse(&mut store, &record(5));
+        ConversationEntry::saved(id)
+            .save(&mut store, &record(6), SaveKind::Sent)
+            .unwrap();
+        let page = store.conversations(0).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, EntryId::Conversation(id));
+    }
+
+    #[test]
+    fn conversations_are_paged_by_their_last_message() {
+        let (_dir, _path, mut store) = open();
+        for active_ms in [3, 1, 2] {
+            converse(&mut store, &record(active_ms));
+        }
+        for _ in 0..PAGE_SIZE {
+            converse(&mut store, &record(0));
+        }
+        let page = store.conversations(0).unwrap();
+        let times: Vec<_> = page.entries.iter().map(|one| one.created_ms).collect();
+        assert_eq!(times[..4], [3, 2, 1, 0]);
+        assert_eq!((page.entries.len(), page.pages), (20, 2));
+        assert_eq!(store.conversations(9).unwrap().page, 1);
+    }
+
+    #[test]
+    fn everything_is_one_list_by_time_across_pages() {
+        let (_dir, _path, mut store) = open();
+        for ms in 0..15 {
+            add(&mut store, 2 * ms, "dictation", Status::Completed);
+            converse(&mut store, &record(2 * ms + 1));
+        }
+        add(&mut store, 99, "live", Status::InProgress);
+        let pages = [store.everything(0).unwrap(), store.everything(1).unwrap()];
+        assert_eq!((pages[0].pages, pages[0].entries.len()), (2, 20));
+        let times = pages.iter().flat_map(|page| &page.entries);
+        let times: Vec<_> = times.map(|entry| entry.created_ms).collect();
+        assert_eq!(times, (0..30).rev().collect::<Vec<_>>());
+        let newest = &pages[0].entries[..2];
+        assert!(matches!(newest[0].about, About::Conversation { .. }));
+        assert_eq!(newest[1].about, About::Dictation(Status::Completed));
+    }
+
+    #[test]
+    fn what_is_old_is_deleted_except_a_dictation_in_progress() {
+        let (_dir, _path, mut store) = open();
+        add(&mut store, 1, "live", Status::InProgress);
+        for ms in [4, 5] {
+            add(&mut store, ms, "dictation", Status::Completed);
+            converse(&mut store, &record(ms));
+        }
+        assert!(store.delete_before(5).unwrap());
+        assert!(!store.delete_before(5).unwrap());
+        let left = store.everything(0).unwrap().entries;
+        assert!(left.len() == 2 && left.iter().all(|entry| entry.created_ms == 5));
+        assert!(store.has_dictation(1).unwrap());
+
+        store.clear_conversations().unwrap();
+        assert_eq!(rows(&store), 0);
+        assert_eq!(store.dictations(0).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn a_database_from_before_conversations_keeps_its_dictations() {
+        let (_dir, path) = scratch();
+        make_private(&path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..1]).unwrap();
+        conn.execute(
+            "INSERT INTO dictations (created_ms, status, text) VALUES (1, 'completed', 'old')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(texts(&store.dictations(0).unwrap()), ["old"]);
+        converse(&mut store, &record(1));
     }
 }

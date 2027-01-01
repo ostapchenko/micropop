@@ -13,7 +13,7 @@ use crate::settings::OptionValues;
 
 /// What a speech-to-text session reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SttEvent {
+pub enum AudioEvent {
     /// The service is connected and taking audio.
     Ready,
     /// The current phrase so far; a later event replaces it.
@@ -57,8 +57,8 @@ impl Running {
     }
 }
 
-/// A speech-to-text service.
-pub trait SttService: Send + Sync {
+/// A audio provider.
+pub trait AudioService: Send + Sync {
     /// The name it is saved under.
     fn id(&self) -> &'static str;
 
@@ -77,12 +77,12 @@ pub trait SttService: Send + Sync {
         rt: &tokio::runtime::Handle,
         key: ApiKey,
         options: &OptionValues,
-        on_event: Box<dyn Fn(SttEvent) + Send>,
+        on_event: Box<dyn Fn(AudioEvent) + Send>,
     ) -> Running;
 }
 
-/// Every speech-to-text service.
+/// Every audio provider.
 #[must_use]
-pub fn all() -> Vec<Arc<dyn SttService>> {
+pub fn all() -> Vec<Arc<dyn AudioService>> {
     vec![Arc::new(deepgram::Deepgram::default())]
 }

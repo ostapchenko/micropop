@@ -1,11 +1,15 @@
 //! Carries out what the History window asks for.
 
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
-use super::{Controller, Platform};
+use super::{Controller, Platform, Session, Timer};
 use crate::clipboard::CopyError;
 use crate::history_model::{Action, Deletion, Load};
-use crate::store::{Page, StoreError};
+use crate::store::{EntryId, Page, StoreError, epoch_ms};
+
+/// How often old entries of History are looked for. Timers stand still while the Mac sleeps, so once
+/// a day could take a week.
+pub(super) const PURGE_INTERVAL: Duration = Duration::from_hours(1);
 
 impl<P: Platform> Controller<P> {
     /// Opens the History window, or brings it to the front.
@@ -23,7 +27,20 @@ impl<P: Platform> Controller<P> {
         // Doing anything else answers the question about deleting everything with no.
         let asked_to_clear = self.history.take_question();
         match action {
+            Action::ShowTab(tab) => {
+                if let Some(load) = self.history.show_tab(tab) {
+                    self.platform.load_history(load);
+                }
+            }
             Action::Select(id) => self.history.select(id),
+            // Only what is on screen can be gone on with.
+            Action::Open(id) => {
+                if let EntryId::Conversation(number) = id
+                    && self.history.text(id).is_some()
+                {
+                    self.platform.load_conversation(number);
+                }
+            }
             Action::ShowPage(page) => {
                 if let Some(load) = self.history.show_page(page) {
                     self.platform.load_history(load);
@@ -37,12 +54,16 @@ impl<P: Platform> Controller<P> {
                 let copied = self.platform.copy(&text);
                 self.report_copy(copied);
             }
-            Action::Delete(id) => self.delete(Deletion::Entry(id)),
+            Action::Delete(id) => {
+                if self.history.text(id).is_some() {
+                    self.delete(Deletion::Entry(id));
+                }
+            }
             Action::AskToClear => self.history.ask_to_clear(),
             Action::CancelClear => {}
             Action::ConfirmClear => {
                 if asked_to_clear {
-                    self.delete(Deletion::All);
+                    self.delete(Deletion::All(self.history.tab()));
                 }
             }
             Action::Close => {
@@ -62,8 +83,12 @@ impl<P: Platform> Controller<P> {
 
     /// Tells the owner that something was not deleted: in the window, or else in a pop-up.
     pub(crate) fn deletion_failed(&mut self, error: &StoreError) {
-        let reason = format!("Nothing was deleted: {error}");
-        if self.history.report(&reason) {
+        self.report_history(&format!("Nothing was deleted: {error}"));
+    }
+
+    /// Says what went wrong in the window, or else in a pop-up.
+    pub(super) fn report_history(&mut self, reason: &str) {
+        if self.history.report(reason) {
             self.render_history();
         } else {
             self.warn(format!("{reason}."));
@@ -93,10 +118,38 @@ impl<P: Platform> Controller<P> {
             self.platform.render_history(view);
         }
     }
+
+    /// Deletes what has been kept long enough, and comes back later.
+    pub(super) fn purge(&mut self) {
+        self.delete_old();
+        self.platform
+            .after(PURGE_INTERVAL, Session(0), Timer::Purge);
+    }
+
+    /// Deletes what has been kept long enough, if the owner has set a time.
+    pub(super) fn delete_old(&mut self) {
+        let settings = self.settings.current();
+        let kept = settings
+            .and_then(|settings| settings.keep_days)
+            .map(|days| Duration::from_hours(24) * days);
+        if let Some(before) = kept.and_then(|kept| SystemTime::now().checked_sub(kept)) {
+            self.platform.purge_history(epoch_ms(before));
+        }
+    }
+
+    /// Takes in that old entries were deleted.
+    pub(crate) fn history_purged(&mut self) {
+        self.refresh_history();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    use crate::dictation::Event;
+
+    use crate::notice::Notice;
+
     use std::mem;
 
     use super::super::tests::{Call, Rig};
@@ -132,7 +185,8 @@ mod tests {
         /// Reads the pages asked for, as the storage thread does.
         fn answer_history(&mut self) {
             for load in mem::take(&mut self.controller.platform.loads) {
-                let page = self.controller.platform.store.dictations(load.page);
+                let store = &self.controller.platform.store;
+                let page = load.read(store);
                 self.controller.history_loaded(load, page);
             }
         }
@@ -143,7 +197,7 @@ mod tests {
         }
 
         /// The IDs and texts in the window, newest first.
-        fn listed(&self) -> Vec<(i64, String)> {
+        fn listed(&self) -> Vec<(EntryId, String)> {
             let Some(Contents::Page { page, .. }) =
                 self.controller.history.view().map(|view| &view.contents)
             else {
@@ -159,7 +213,7 @@ mod tests {
             self.listed().into_iter().map(|(_, text)| text).collect()
         }
 
-        fn selected(&self) -> Option<i64> {
+        fn selected(&self) -> Option<EntryId> {
             match self.controller.history.view().map(|view| &view.contents) {
                 Some(Contents::Page { selected, .. }) => *selected,
                 _ => None,
@@ -266,7 +320,8 @@ mod tests {
     fn a_failed_deletion_is_explained_in_the_window_or_else_in_the_next_pop_up() {
         let mut rig = Rig::with_history(&["one"]);
         rig.open_history();
-        rig.controller.history_action(Action::Delete(1));
+        rig.controller
+            .history_action(Action::Delete(EntryId::Dictation(1)));
         rig.controller.deletion_failed(&StoreError::UnknownVersion);
         rig.answer_history();
         assert!(rig.problem().contains("Nothing was deleted"));

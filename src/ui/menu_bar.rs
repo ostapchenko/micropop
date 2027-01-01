@@ -12,13 +12,16 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSData, NSObject, NSString, ns_string};
 
-use crate::shortcuts::key_name;
+use crate::prompts::Prompt;
+use crate::shortcuts::{self, key_name};
 
 /// What the owner can ask Micropop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Start dictating.
     Dictate,
+    /// Start a conversation with the prompt at this place.
+    Converse(usize),
     /// Show past dictations.
     History,
     /// Change the settings.
@@ -43,6 +46,7 @@ fn menu_items() -> [(&'static str, Command); 5] {
 fn action(command: Command) -> Sel {
     match command {
         Command::Dictate => sel!(dictate:),
+        Command::Converse(_) => sel!(converse:),
         Command::History => sel!(history:),
         Command::Settings => sel!(settings:),
         Command::About => sel!(about:),
@@ -58,7 +62,7 @@ fn command_key(command: Command) -> &'static str {
         Command::History => "y",
         Command::Quit => "q",
         // The shortcut for Dictate is global and can be changed; see `MenuBar::show_shortcut`.
-        Command::Dictate | Command::About => "",
+        Command::Dictate | Command::Converse(_) | Command::About => "",
     }
 }
 
@@ -87,6 +91,13 @@ define_class!(
         #[unsafe(method(dictate:))]
         fn dictate(&self, _sender: &NSMenuItem) {
             (self.ivars())(Command::Dictate);
+        }
+
+        #[unsafe(method(converse:))]
+        fn converse(&self, sender: &NSMenuItem) {
+            if let Ok(place) = usize::try_from(sender.tag()) {
+                (self.ivars())(Command::Converse(place));
+            }
         }
 
         #[unsafe(method(history:))]
@@ -123,8 +134,10 @@ impl MenuTarget {
 pub(crate) struct MenuBar {
     _status_item: Retained<NSStatusItem>,
     dictate: Option<Retained<NSMenuItem>>,
+    /// The menu of prompts, and the item it hangs from.
+    prompts: (Retained<NSMenuItem>, Retained<NSMenu>),
     // Menu items hold their target weakly.
-    _target: Retained<MenuTarget>,
+    target: Retained<MenuTarget>,
 }
 
 impl MenuBar {
@@ -139,24 +152,54 @@ impl MenuBar {
                 .position(|(_, command)| *command == Command::Dictate)?;
             menu.itemAtIndex(place.try_into().ok()?)
         });
+        let conversation = NSMenuItem::new(mtm);
+        conversation.setTitle(ns_string!("New Conversation"));
+        let prompts = NSMenu::new(mtm);
+        conversation.setSubmenu(Some(&prompts));
+        if let Some(menu) = status_item.menu(mtm) {
+            // Right below Dictate.
+            menu.insertItem_atIndex(&conversation, 1);
+        }
         Self {
             _status_item: status_item,
             dictate,
-            _target: target,
+            prompts: (conversation, prompts),
+            target,
         }
+    }
+
+    /// Offers these prompts under New Conversation, with their shortcuts.
+    pub(crate) fn show_prompts(&self, prompts: &[Prompt]) {
+        let (conversation, menu) = &self.prompts;
+        menu.removeAllItems();
+        for (place, prompt) in prompts.iter().enumerate() {
+            let command = Command::Converse(place);
+            let item = command_item(menu.mtm(), prompt.title(), command, &self.target);
+            item.setTag(place.try_into().unwrap_or(-1));
+            let shortcut = prompt.shortcut.as_ref();
+            if let Some(shortcut) = shortcut.and_then(|text| shortcuts::parse(text).ok()) {
+                show_beside(&item, &shortcut);
+            }
+            menu.addItem(&item);
+        }
+        conversation.setHidden(prompts.is_empty());
     }
 
     /// Shows the shortcut that starts a dictation beside Dictate.
     pub(crate) fn show_shortcut(&self, shortcut: &HotKey) {
         if let Some(item) = &self.dictate {
-            let (key, modifiers) =
-                key_equivalent(shortcut).unwrap_or((String::new(), NSEventModifierFlags::empty()));
-            // Shown as in Settings, which goes by the position on a US keyboard.
-            item.setAllowsAutomaticKeyEquivalentLocalization(false);
-            item.setKeyEquivalent(&NSString::from_str(&key));
-            item.setKeyEquivalentModifierMask(modifiers);
+            show_beside(item, shortcut);
         }
     }
+}
+
+fn show_beside(item: &NSMenuItem, shortcut: &HotKey) {
+    let (key, modifiers) =
+        key_equivalent(shortcut).unwrap_or((String::new(), NSEventModifierFlags::empty()));
+    // Shown as in Settings, which goes by the position on a US keyboard.
+    item.setAllowsAutomaticKeyEquivalentLocalization(false);
+    item.setKeyEquivalent(&NSString::from_str(&key));
+    item.setKeyEquivalentModifierMask(modifiers);
 }
 
 /// A shortcut as menus take it; `None` for a key that menus cannot show, such as on the keypad.

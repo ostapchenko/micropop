@@ -4,13 +4,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSColor, NSFont, NSFontWeightSemibold, NSImageView,
-    NSLayoutAttribute, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSColor, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+    NSImageView, NSLayoutAttribute, NSLinkAttributeName, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
-    ns_string,
+    NSEdgeInsets, NSMutableAttributedString, NSNotification, NSObject, NSObjectProtocol, NSPoint,
+    NSRange, NSRect, NSSize, NSString, ns_string,
 };
 
 use super::{column, present};
@@ -19,9 +20,9 @@ const WIDTH: f64 = 340.0;
 const MARGIN: f64 = 24.0;
 const ICON: f64 = 80.0;
 
-/// Shown below the description, as it is what an owner should know first.
-const PRIVACY: &str = "While the microphone is on, your speech goes to Deepgram, which turns it \
-                       into text. History stays on this Mac.";
+const PURPOSE: &str = "A tiny helper that pops up over any app,\nthen gets out of your way.";
+const FEATURES: &str = "Speak, write and ask with AI, right where you work.";
+const WEBSITE: &str = "ostapchen.com";
 
 define_class!(
     // SAFETY: NSObject puts no requirements on subclasses, and Delegate does not implement Drop.
@@ -50,7 +51,7 @@ impl Delegate {
     }
 }
 
-/// The window that says what Micropop is, which version this is and who made it.
+/// The window that says what Micropop is, which version this is and where it comes from.
 pub struct AboutWindow {
     window: Retained<NSWindow>,
     // The window holds it weakly.
@@ -112,17 +113,18 @@ fn content(mtm: MainThreadMarker) -> Retained<NSView> {
     let weight = unsafe { NSFontWeightSemibold };
     name.setFont(Some(&NSFont::systemFontOfSize_weight(20.0, weight)));
     let version = text(mtm, concat!("Version ", env!("CARGO_PKG_VERSION")));
-    let purpose = text(mtm, env!("CARGO_PKG_DESCRIPTION"));
-    let privacy = text(mtm, PRIVACY);
-    let author = text(mtm, concat!("Made by ", env!("CARGO_PKG_AUTHORS")));
-    for minor in [&version, &privacy, &author] {
-        minor.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
-        minor.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    }
+    version.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    version.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let purpose = text(mtm, PURPOSE);
+    let features = text(mtm, FEATURES);
+    let website = link(mtm, WEBSITE);
 
-    let rows = column(mtm, &[&icon, &name, &version, &purpose, &privacy, &author]);
+    let rows = column(
+        mtm,
+        &[&icon, &name, &version, &purpose, &features, &website],
+    );
     rows.setAlignment(NSLayoutAttribute::CenterX);
     rows.setSpacing(12.0);
     // The name and its version belong together.
@@ -137,6 +139,28 @@ fn content(mtm: MainThreadMarker) -> Retained<NSView> {
         .constraintEqualToConstant(WIDTH)
         .setActive(true);
     Retained::into_super(rows)
+}
+
+/// A website's address, which opens it.
+fn link(mtm: MainThreadMarker, address: &str) -> Retained<NSTextField> {
+    let label = text(mtm, "");
+    let words = NSMutableAttributedString::from_nsstring(&NSString::from_str(address));
+    let url = NSString::from_str(&format!("https://{address}"));
+    let range = NSRange::new(0, words.length());
+    let centered = NSMutableParagraphStyle::new();
+    centered.setAlignment(NSTextAlignment::Center);
+    let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
+    // SAFETY: each attribute gets the type it takes, and the range is the whole text. A click
+    // would take away looks that only the label has.
+    unsafe {
+        words.addAttribute_value_range(NSLinkAttributeName, &url, range);
+        words.addAttribute_value_range(NSFontAttributeName, &font, range);
+        words.addAttribute_value_range(NSParagraphStyleAttributeName, &centered, range);
+    }
+    // Otherwise a click would not open it.
+    label.setAllowsEditingTextAttributes(true);
+    label.setAttributedStringValue(&words);
+    label
 }
 
 /// Centered text that wraps and can be selected, such as to report the version.

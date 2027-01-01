@@ -6,6 +6,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::panic,
     reason = "helpers of a test binary may fail the test, like the tests themselves"
 )]
 
@@ -15,26 +16,33 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use global_hotkey::hotkey::Modifiers;
+use micropop::login::{LoginError, OpenAtLogin};
 use micropop::secrets::ApiKey;
-use micropop::services::{Choice, OptionKind, OptionSpec};
+use micropop::services::{Choice, ModeText, OptionKind, OptionSpec};
 use micropop::settings::Settings;
-use micropop::settings_model::{Action, Answer, ServiceInfo, SettingsModel};
+use micropop::settings_model::{
+    Action, Answer, AudioAction, AudioInfo, GeneralAction, LoginAction, Pane, PromptAction,
+    SettingsModel, TestFailure, TextAction, TextInfo,
+};
 use micropop::store::StoreError;
 use micropop::ui::about_window::AboutWindow;
 use micropop::ui::settings_window::SettingsWindow;
 use objc2::rc::{Retained, Weak, autoreleasepool};
+use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSButton, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSEventType, NSPopUpButton, NSSecureTextField, NSTextField, NSTextInputClient, NSTextView,
-    NSWindow,
+    NSAccessibility, NSApplication, NSButton, NSComboBox, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSLinkAttributeName,
+    NSPopUpButton, NSScrollView, NSSecureTextField, NSSwitch, NSTableView, NSTextField,
+    NSTextInputClient, NSTextView, NSView, NSWindow,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSIndexSet, NSPoint, NSString};
 use support::{key_event, run_checks, show_unseen, views, with_window};
 
 const D: u16 = 2;
 const W: u16 = 13;
 const SPACE: u16 = 49;
+const UP: u16 = 126;
 const ESCAPE: u16 = 53;
 
 const NONE: NSEventModifierFlags = NSEventModifierFlags::empty();
@@ -45,6 +53,10 @@ const SECRET: &str = "sk-secret";
 
 const fn choice(value: &'static str, label: &'static str) -> Choice {
     Choice { value, label }
+}
+
+const fn text(label: &'static str, help: &'static str) -> ModeText {
+    ModeText { label, help }
 }
 
 /// Options no real service has, so that nothing can depend on one.
@@ -60,15 +72,27 @@ const TOPICS: OptionSpec = OptionSpec {
     label: "Topics",
     kind: OptionKind::UpTo {
         max: 2,
-        empty_label: "Anything",
+        none: text("Anything", "Topics help."),
+        together: text("Mix up to 2", "All of them."),
+        one_at_a_time: text("One at a time", "Only one."),
     },
     choices: &[
         choice("a", "Art"),
         choice("b", "Biology"),
         choice("c", "Chess"),
     ],
-    help: "Topics help.",
+    help: "",
 };
+
+const fn text_service(id: &'static str, name: &'static str, needs_key: bool) -> TextInfo {
+    TextInfo {
+        id,
+        name,
+        needs_key,
+        default_model: Some("best"),
+        help: "",
+    }
+}
 
 /// A window that is not on screen, with the settings behind it.
 struct Fixture {
@@ -80,13 +104,18 @@ struct Fixture {
 
 impl Fixture {
     fn new(mtm: MainThreadMarker, loaded: Result<Settings, StoreError>, has_key: bool) -> Self {
-        let service = |id, name, options| ServiceInfo { id, name, options };
+        let service = |id, name, options| AudioInfo { id, name, options };
         let mut model = SettingsModel::new(vec![
             service("deepgram", "First", &[TONE, TOPICS]),
             service("second", "Second", &[]),
+        ])
+        .with_text(vec![
+            text_service("claude", "Thinker", true),
+            text_service("local", "Local", false),
         ]);
         model.loaded(loaded);
         model.open();
+        model.show_pane(Pane::Audio);
         model.answer(Answer::KeyFound {
             account: "stt.deepgram".into(),
             found: Ok(has_key),
@@ -201,7 +230,11 @@ impl Fixture {
         code: u16,
         modifiers: NSEventModifierFlags,
     ) -> Retained<NSEvent> {
-        let characters = if code == SPACE { " " } else { "" };
+        let characters = match code {
+            SPACE => " ",
+            UP => "\u{f700}",
+            _ => "",
+        };
         key_event(&self.window, kind, code, characters, modifiers, false)
     }
 
@@ -223,17 +256,17 @@ impl Fixture {
 }
 
 fn pick(value: &'static str) -> Action {
-    Action::Pick {
+    Action::Audio(AudioAction::Pick {
         option: "topics",
         value,
-    }
+    })
 }
 
 fn unpick(value: &'static str) -> Action {
-    Action::Unpick {
+    Action::Audio(AudioAction::Unpick {
         option: "topics",
         value,
-    }
+    })
 }
 
 fn a_saved_key_shows_only_as_a_placeholder(mtm: MainThreadMarker) {
@@ -248,13 +281,22 @@ fn a_saved_key_shows_only_as_a_placeholder(mtm: MainThreadMarker) {
 fn typing_reports_an_edit_and_the_buttons_carry_the_key(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, false);
     settings.type_key(SECRET);
-    assert_eq!(settings.settle(), [Action::EditKey { empty: false }]);
+    assert_eq!(
+        settings.settle(),
+        [Action::Audio(AudioAction::EditKey { empty: false })]
+    );
     assert!(settings.shows("Not saved yet"));
 
     let key = ApiKey::new(SECRET);
-    assert_eq!(settings.click("Test"), [Action::TestKey(key.clone())]);
+    assert_eq!(
+        settings.click("Test"),
+        [Action::Audio(AudioAction::TestKey(key.clone()))]
+    );
     assert_eq!(settings.typed(), SECRET);
-    assert_eq!(settings.click("Save"), [Action::SaveKey(key)]);
+    assert_eq!(
+        settings.click("Save"),
+        [Action::Audio(AudioAction::SaveKey(key))]
+    );
 }
 
 fn once_saved_the_key_is_gone_from_the_field_and_undo_does_not_bring_it_back(
@@ -264,7 +306,10 @@ fn once_saved_the_key_is_gone_from_the_field_and_undo_does_not_bring_it_back(
     settings.type_key(SECRET);
     settings.settle();
     settings.click("Save");
-    settings.model.answer(Answer::KeySaved(Ok(())));
+    settings.model.answer(Answer::KeySaved {
+        account: "stt.deepgram".into(),
+        result: Ok(()),
+    });
     settings.render();
     assert_eq!(settings.typed(), "");
     assert!(settings.shows("Key saved"));
@@ -277,9 +322,15 @@ fn delete_in_an_untouched_field_offers_to_remove_the_key(mtm: MainThreadMarker) 
     let editor = settings.editor();
     // SAFETY: the command is one of the text view's own, sent as key bindings send it.
     let () = unsafe { msg_send![&*editor, doCommandBySelector: sel!(deleteBackward:)] };
-    assert_eq!(settings.settle(), [Action::EditKey { empty: true }]);
+    assert_eq!(
+        settings.settle(),
+        [Action::Audio(AudioAction::EditKey { empty: true })]
+    );
     assert!(settings.shows("Not removed yet"));
-    assert_eq!(settings.click("Save"), [Action::SaveKey(ApiKey::new(""))]);
+    assert_eq!(
+        settings.click("Save"),
+        [Action::Audio(AudioAction::SaveKey(ApiKey::new("")))]
+    );
 }
 
 fn a_late_answer_does_not_disturb_typing(mtm: MainThreadMarker) {
@@ -308,7 +359,7 @@ fn command_a_and_z_work_in_the_key_field(mtm: MainThreadMarker) {
 }
 
 fn keys_are_recorded_only_while_recording(mtm: MainThreadMarker) {
-    let mut settings = Fixture::ready(mtm, false);
+    let mut settings = on_page(mtm, DICTATION);
     // Offered, not sent: nothing uses it, and macOS beeps for unused keys here.
     assert!(!settings.offer(D, CONTROL));
     assert_eq!(settings.sent(), []);
@@ -323,8 +374,7 @@ fn keys_are_recorded_only_while_recording(mtm: MainThreadMarker) {
     let all = Modifiers::META | Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT;
     assert_eq!(settings.sent(), [press(W, all)]);
 
-    // Even with the cursor in the key field, nothing is typed there.
-    settings.editor();
+    // Some keys come as events only.
     settings.press(D, NSEventModifierFlags::Shift);
     assert_eq!(settings.sent(), [press(D, Modifiers::SHIFT)]);
 
@@ -335,7 +385,7 @@ fn keys_are_recorded_only_while_recording(mtm: MainThreadMarker) {
 }
 
 fn losing_the_keyboard_and_closing_are_reported(mtm: MainThreadMarker) {
-    let mut settings = Fixture::ready(mtm, false);
+    let mut settings = on_page(mtm, DICTATION);
     settings.click("Record");
     settings.window.resignKeyWindow();
     assert_eq!(settings.settle(), [Action::StopRecording]);
@@ -355,10 +405,10 @@ fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
             .to_string(),
         "Dry"
     );
-    let expected = Action::Pick {
+    let expected = Action::Audio(AudioAction::Pick {
         option: "tone",
         value: "warm",
-    };
+    });
     assert_eq!(settings.choose("Tone", "Warm"), [expected]);
     assert_eq!(
         settings
@@ -375,7 +425,8 @@ fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) 
     assert_eq!(settings.button("Anything").state(), NSControlStateValueOn);
     assert!(settings.shows("Topics help."));
 
-    settings.click("Choose up to 2");
+    settings.click("Mix up to 2");
+    assert!(settings.shows("All of them.") && !settings.shows("Topics help."));
     assert!(settings.shows("Nothing chosen yet, so Anything is used."));
     assert_eq!(settings.choose("Add to Topics", "Biology"), [pick("b")]);
     assert_eq!(settings.choose("Add to Topics", "Art"), [pick("a")]);
@@ -383,6 +434,18 @@ fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) 
     assert!(settings.find_button("Biology").is_some());
     assert!(settings.shows("2 of 2 chosen"));
     assert!(!settings.menu("Add to Topics").isEnabled());
+
+    let one_at_a_time = Action::Audio(AudioAction::StartPicking {
+        option: "topics",
+        one_at_a_time: true,
+    });
+    assert_eq!(settings.click("One at a time"), [one_at_a_time]);
+    assert!(settings.shows("Only one."));
+    assert_eq!(
+        settings.button("Mix up to 2").state(),
+        NSControlStateValueOff
+    );
+    assert!(settings.find_button("Art").is_some(), "still chosen");
 }
 
 fn a_choice_is_removed_with_a_click_or_the_keyboard(mtm: MainThreadMarker) {
@@ -413,9 +476,9 @@ fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
     settings.type_key(SECRET);
     settings.settle();
 
-    let sent = settings.choose("Speech to text service", "Second");
+    let sent = settings.choose("Audio provider", "Second");
 
-    assert_eq!(sent, [Action::ChooseService("second")]);
+    assert_eq!(sent, [Action::Audio(AudioAction::Choose("second"))]);
     assert!(!settings.shows("Topics help."));
     assert_eq!(settings.typed(), "", "the key was for the other service");
 }
@@ -423,10 +486,12 @@ fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
 fn unreadable_settings_lock_the_window_until_confirmed(mtm: MainThreadMarker) {
     let mut settings = Fixture::new(mtm, Err(StoreError::Settings), false);
     assert!(settings.shows("left as they are"));
-    for title in ["Record", "Anything", "Choose up to 2"] {
+    for title in ["Anything", "Mix up to 2", "One at a time"] {
         assert!(!settings.button(title).isEnabled(), "{title}");
     }
     assert!(!settings.menu("Tone").isEnabled());
+    turn_to(&mut settings, DICTATION);
+    assert!(!settings.button("Record").isEnabled());
 
     settings.click("Start Over…");
     assert!(settings.shows("cannot be brought back"));
@@ -470,7 +535,7 @@ fn a_closed_window_is_freed_with_what_it_held(mtm: MainThreadMarker) {
     assert!(window.load().is_none());
 }
 
-fn about_names_the_app_its_version_and_its_author(mtm: MainThreadMarker) {
+fn about_says_what_micropop_is_and_links_to_the_website(mtm: MainThreadMarker) {
     let closed = Rc::new(Cell::new(false));
     let (_about, window) = with_window(mtm, || {
         let closed = Rc::clone(&closed);
@@ -484,11 +549,21 @@ fn about_names_the_app_its_version_and_its_author(mtm: MainThreadMarker) {
     for expected in [
         "Micropop",
         &format!("Version {version}"),
-        env!("CARGO_PKG_DESCRIPTION"),
-        concat!("Made by ", env!("CARGO_PKG_AUTHORS")),
+        "A tiny helper that pops up over any app,\nthen gets out of your way.",
+        "Speak, write and ask with AI, right where you work.",
+        "ostapchen.com",
     ] {
         assert!(words.iter().any(|text| text == expected), "{expected}");
     }
+    let link = views::<NSTextField>(&window).pop().unwrap();
+    assert!(link.isSelectable() && link.allowsEditingTextAttributes());
+    // SAFETY: the place is within the text, and no range is asked for.
+    let url = unsafe {
+        let words = link.attributedStringValue();
+        words.attribute_atIndex_effectiveRange(NSLinkAttributeName, 0, std::ptr::null_mut())
+    };
+    let url = url.unwrap().downcast::<NSString>().unwrap();
+    assert_eq!(url.to_string(), "https://ostapchen.com");
     // macOS reads the version from here.
     let plist = include_str!("../packaging/Info.plist");
     assert!(plist.contains(&format!("<string>{version}</string>")));
@@ -498,8 +573,547 @@ fn about_names_the_app_its_version_and_its_author(mtm: MainThreadMarker) {
     assert!(closed.get());
 }
 
+/// The places of the pages in the sidebar.
+const GENERAL: usize = 0;
+const DICTATION: usize = 2;
+const CONVERSATIONS: usize = 3;
+const AUDIO: usize = 5;
+const TEXT: usize = 6;
+
+/// The window on the page at this place.
+fn on_page(mtm: MainThreadMarker, place: usize) -> Fixture {
+    let mut settings = Fixture::ready(mtm, true);
+    turn_to(&mut settings, place);
+    settings
+}
+
+/// Selects a page in the sidebar, as a click or an arrow key does.
+fn turn_to(settings: &mut Fixture, place: usize) -> Vec<Action> {
+    let sidebar = views::<NSTableView>(&settings.window).remove(0);
+    let place = NSIndexSet::indexSetWithIndex(place);
+    sidebar.selectRowIndexes_byExtendingSelection(&place, false);
+    settings.settle()
+}
+
+fn field_named<T>(settings: &Fixture, name: &str) -> Retained<T>
+where
+    T: objc2::ClassType + objc2::Message + objc2::DowncastTarget + AsRef<NSView>,
+{
+    views::<T>(&settings.window)
+        .into_iter()
+        .find(|view| {
+            let view: &NSView = (**view).as_ref();
+            view.accessibilityLabel()
+                .is_some_and(|label| label.to_string() == name)
+        })
+        .unwrap()
+}
+
+/// Types at the end of what has the keyboard in this view.
+fn type_into(settings: &Fixture, view: &NSView, text: &str) {
+    assert!(settings.window.makeFirstResponder(Some(view)));
+    let focus = settings.window.firstResponder().unwrap();
+    let editor = focus.downcast::<NSTextView>().unwrap();
+    let end = objc2_foundation::NSRange::new(editor.string().length(), 0);
+    // SAFETY: the text is a string, which this method takes.
+    unsafe { editor.insertText_replacementRange(&NSString::from_str(text), end) };
+}
+
+fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
+    let mut settings = Fixture::ready(mtm, true);
+    let sidebar = views::<NSTableView>(&settings.window).remove(0);
+    assert_eq!(sidebar.numberOfRows(), 7);
+    assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(AUDIO));
+    assert!(settings.shows("Turns what you say into text"));
+    assert_eq!(settings.sent(), [], "showing a page is not choosing it");
+
+    for (place, pane, words) in [
+        (GENERAL, Pane::General, "Keep history"),
+        (DICTATION, Pane::Dictation, "Speak instead of typing"),
+        (CONVERSATIONS, Pane::Conversations, "Refine message"),
+        (AUDIO, Pane::Audio, "Turns what you say into text"),
+        (TEXT, Pane::Text, "Writes the answers"),
+    ] {
+        assert_eq!(turn_to(&mut settings, place), [Action::ShowPane(pane)]);
+        assert!(settings.shows(words), "{words}");
+    }
+    assert!(!settings.shows("Refine message"));
+
+    settings.model.show_pane(Pane::General);
+    settings.render();
+    assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(GENERAL));
+    assert_eq!(settings.sent(), []);
+}
+
+fn headings_in_the_sidebar_are_no_pages(mtm: MainThreadMarker) {
+    let settings = Fixture::ready(mtm, true);
+    let sidebar = views::<NSTableView>(&settings.window).remove(0);
+    assert!(settings.shows("Features") && settings.shows("Providers"));
+    assert!(settings.window.makeFirstResponder(Some(&sidebar)));
+    // The arrow key passes over the heading.
+    for place in [CONVERSATIONS, DICTATION, GENERAL] {
+        settings.press(UP, NONE);
+        assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(place));
+    }
+}
+
+fn opening_micropop_can_start_a_dictation(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, DICTATION);
+    let switch = field_named::<NSSwitch>(&settings, "Start when Micropop is opened");
+    assert_eq!(switch.state(), NSControlStateValueOn);
+    // SAFETY: the sender may be anything, also nothing.
+    unsafe { switch.performClick(None) };
+    assert_eq!(settings.settle(), [Action::DictateWhenOpened(false)]);
+}
+
+fn opening_at_login_is_a_switch(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, GENERAL);
+    let switch = field_named::<NSSwitch>(&settings, "Open at login");
+    let is_on = || switch.state() == NSControlStateValueOn;
+    assert!(!switch.isEnabled(), "macOS has not told yet");
+    let told = |settings: &mut Fixture, answer| {
+        settings.model.answer(answer);
+        settings.render();
+    };
+    told(&mut settings, Answer::LoginFound(OpenAtLogin::Off));
+    assert!(switch.isEnabled() && !is_on());
+
+    // SAFETY: the sender may be anything, also nothing.
+    unsafe { switch.performClick(None) };
+    let turn = |on| Action::Login(LoginAction::Turn(on));
+    assert_eq!(settings.settle(), [turn(true)]);
+    assert!(is_on() && !switch.isEnabled());
+
+    let refused = LoginError("Not now".into());
+    told(&mut settings, Answer::LoginChanged(Err(refused)));
+    assert!(!is_on() && settings.shows("Not now."));
+    assert!(settings.find_button("Open Login Items…").is_none());
+
+    told(&mut settings, Answer::LoginFound(OpenAtLogin::Blocked));
+    let open = Action::Login(LoginAction::OpenSystemSettings);
+    assert_eq!(settings.click("Open Login Items…"), [open]);
+}
+
+fn the_general_page_changes_sounds_and_history(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, GENERAL);
+    let general = Action::General;
+    let sounds = field_named::<NSSwitch>(&settings, "Play sounds");
+    // SAFETY: the sender may be anything, also nothing.
+    unsafe { sounds.performClick(None) };
+    let on = general(GeneralAction::PlaySounds(true));
+    assert_eq!(settings.settle(), [on]);
+
+    let keep = general(GeneralAction::Keep(Some(30)));
+    assert_eq!(settings.choose("Keep history", "30 days"), [keep]);
+    assert!(settings.shows("Delete everything in History older than 30 days?"));
+    let cancel = general(GeneralAction::CancelKeep);
+    assert_eq!(settings.click("Cancel"), [cancel]);
+    let chosen = |settings: &Fixture| {
+        let menu = settings.menu("Keep history");
+        menu.titleOfSelectedItem().unwrap().to_string()
+    };
+    assert_eq!(chosen(&settings), "Forever");
+    assert!(settings.find_button("Delete Older").is_none());
+
+    settings.choose("Keep history", "30 days");
+    let confirm = general(GeneralAction::ConfirmKeep);
+    assert_eq!(settings.click("Delete Older"), [confirm]);
+    assert_eq!(chosen(&settings), "30 days");
+}
+
+fn getting_the_keyboard_is_reported(mtm: MainThreadMarker) {
+    let settings = Fixture::ready(mtm, true);
+    settings.window.becomeKeyWindow();
+    assert!(settings.sent().contains(&Action::GotKeyboard));
+}
+
+fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, CONVERSATIONS);
+    settings.click("Edit");
+    let name = field_named::<NSTextField>(&settings, "Prompt name");
+    assert_eq!(name.stringValue().to_string(), "Refine message");
+    type_into(&settings, &name, "!");
+    let renamed = PromptAction::Rename("Refine message!".into());
+    assert_eq!(settings.settle(), [Action::Prompt(renamed)]);
+    assert!(settings.shows("Refine message!"), "the title follows");
+
+    let instructions = field_named::<NSTextView>(&settings, "Prompt instructions");
+    assert!(instructions.string().to_string().starts_with("Improve"));
+    type_into(&settings, &instructions, " Thanks.");
+    let sent = settings.settle();
+    assert!(
+        matches!(&sent[..], [Action::Prompt(PromptAction::Instruct(text))]
+        if text.ends_with("latest version. Thanks."))
+    );
+
+    settings.click("Delete…");
+    settings.click("Delete This Prompt");
+    assert!(!settings.shows("Refine message"));
+    assert!(settings.find_button("All Prompts").is_none());
+}
+
+fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, CONVERSATIONS);
+    settings.click("Edit");
+    settings.click("All Prompts");
+    settings.click("Add Prompt");
+    let name = field_named::<NSTextField>(&settings, "Prompt name");
+    let instructions = field_named::<NSTextView>(&settings, "Prompt instructions");
+    assert_eq!(name.stringValue().to_string(), "New prompt");
+    assert_eq!(instructions.string().length(), 0);
+    assert_eq!(settings.sent(), [], "filling the fields is not an edit");
+}
+
+fn recording_a_prompt_s_shortcut_takes_the_keys(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, CONVERSATIONS);
+    settings.click("Edit");
+    let recording = settings.click("Record");
+    assert_eq!(recording, [Action::Prompt(PromptAction::Record)]);
+    assert!(settings.shows("Press the new shortcut"));
+    settings.press(D, CONTROL);
+    let press = Action::Press {
+        code: D,
+        modifiers: Modifiers::CONTROL,
+    };
+    assert_eq!(settings.sent(), [press]);
+}
+
+/// The Text page with these models loaded, and their menu.
+fn with_models(mtm: MainThreadMarker) -> (Fixture, Retained<NSComboBox>) {
+    let mut settings = on_page(mtm, TEXT);
+    settings.model.answer(Answer::KeyFound {
+        account: "chat.claude".into(),
+        found: Ok(true),
+    });
+    settings.model.answer(Answer::ModelsLoaded {
+        service: "claude",
+        result: Ok(["opus-5", "sonnet-5", "sonnet-4"].map(String::from).into()),
+    });
+    settings.render();
+    let menu = field_named::<NSComboBox>(&settings, "Model");
+    (settings, menu)
+}
+
+fn set_model(model: &str) -> Action {
+    Action::Text(TextAction::SetModel(model.into()))
+}
+
+/// Sends a command to the field being edited, as key bindings do.
+fn do_command(settings: &Fixture, command: Sel) {
+    let editor = settings.window.firstResponder().unwrap();
+    let editor = editor.downcast::<NSTextView>().unwrap();
+    // SAFETY: the command is one of the text view's own, which takes a sender.
+    let () = unsafe { msg_send![&*editor, doCommandBySelector: command] };
+}
+
+/// The list below the model field, which is in a window of its own.
+fn suggestions(mtm: MainThreadMarker) -> Vec<Retained<NSTableView>> {
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    let tables = windows
+        .iter()
+        .flat_map(|window| views::<NSTableView>(&window));
+    tables
+        .filter(|table| {
+            let label = table.accessibilityLabel();
+            label.is_some_and(|label| label.to_string() == "Suggestions")
+                && table.numberOfRows() > 0
+        })
+        .collect()
+}
+
+/// What is in the list, and the place of the highlighted item; nothing while it is closed.
+fn suggested(mtm: MainThreadMarker) -> (Vec<String>, isize) {
+    let Some(table) = suggestions(mtm).pop() else {
+        return (Vec::new(), -1);
+    };
+    let texts = (0..table.numberOfRows()).map(|row| {
+        let cell = table.viewAtColumn_row_makeIfNecessary(0, row, true);
+        let label = cell.unwrap().subviews().objectAtIndex(0);
+        let label = label.downcast::<NSTextField>().unwrap();
+        label.stringValue().to_string()
+    });
+    (texts.collect(), table.selectedRow())
+}
+
+fn listed(texts: &[&str], highlighted: isize) -> (Vec<String>, isize) {
+    let texts = texts.iter().map(ToString::to_string).collect();
+    (texts, highlighted)
+}
+
+fn typing_searches_the_models_and_return_takes_the_highlighted_one(mtm: MainThreadMarker) {
+    let (mut settings, field) = with_models(mtm);
+    type_into(&settings, &field, "SON");
+    assert_eq!(settings.settle(), [], "a search is no model");
+    assert_eq!(suggested(mtm), listed(&["sonnet-5", "sonnet-4"], 0));
+    assert_eq!(field.stringValue().to_string(), "SON");
+    assert!(settings.shows("2 of 3 models match"));
+
+    do_command(&settings, sel!(moveDown:));
+    do_command(&settings, sel!(moveDown:));
+    assert_eq!(suggested(mtm).1, 1, "the end stays where it is");
+    do_command(&settings, sel!(moveUp:));
+    do_command(&settings, sel!(moveDown:));
+    do_command(&settings, sel!(insertNewline:));
+    assert_eq!(settings.settle(), [set_model("sonnet-4")]);
+    assert_eq!(field.stringValue().to_string(), "sonnet-4");
+    assert!(settings.shows("3 models to pick from"));
+    assert_eq!(suggested(mtm), listed(&[], -1));
+}
+
+fn leaving_a_search_keeps_the_model_unless_the_name_is_whole_or_new(mtm: MainThreadMarker) {
+    for (typed, model) in [("son", ""), ("Opus-5", "opus-5"), ("other", "other")] {
+        let (mut settings, field) = with_models(mtm);
+        type_into(&settings, &field, typed);
+        if typed == "other" {
+            assert!(settings.shows("No model matches"));
+            assert_eq!(suggested(mtm), listed(&[], -1));
+        }
+        settings.window.makeFirstResponder(None);
+        assert_eq!(settings.settle(), [set_model(model)]);
+        assert_eq!(field.stringValue().to_string(), model);
+        assert_eq!(suggested(mtm), listed(&[], -1));
+    }
+}
+
+fn escape_brings_the_model_back_and_closing_the_window_does_not_lose_a_name(mtm: MainThreadMarker) {
+    let (mut settings, field) = with_models(mtm);
+    settings.model.act(set_model("opus-5"));
+    settings.render();
+    // All models are listed, whatever is in the field.
+    assert!(settings.window.makeFirstResponder(Some(&field)));
+    do_command(&settings, sel!(moveDown:));
+    assert_eq!(
+        suggested(mtm),
+        listed(&["opus-5", "sonnet-5", "sonnet-4"], 0)
+    );
+    type_into(&settings, &field, "x");
+    do_command(&settings, sel!(cancelOperation:));
+    assert_eq!(settings.settle(), [set_model("opus-5")]);
+    assert_eq!(field.stringValue().to_string(), "opus-5");
+
+    type_into(&settings, &field, "-new");
+    settings.window.performClose(None);
+    let sent = settings.sent();
+    assert_eq!(sent[0], set_model("opus-5-new"));
+    assert!(sent.contains(&Action::Close));
+}
+
+fn a_model_is_picked_with_the_mouse(mtm: MainThreadMarker) {
+    let (mut settings, field) = with_models(mtm);
+    let window = settings.window.clone();
+    show_unseen(&window, || {
+        let click = |window: &NSWindow, view: &NSView, x: f64, y: f64| {
+            let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+            let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                NSEventType::LeftMouseDown, point, NONE, 0.0, window.windowNumber(), None, 0, 1, 1.0,
+            );
+            view.mouseDown(&event.unwrap());
+        };
+        let button = field.bounds().size.width - 8.0;
+        click(&window, &field, button, 10.0);
+        assert_eq!(suggested(mtm).0.len(), 3);
+        let table = suggestions(mtm).remove(0);
+        let list = table.window().unwrap();
+        assert!(list.isVisible() && !list.canBecomeKeyWindow());
+        // Below the field and as wide.
+        let edge = window.convertRectToScreen(field.convertRect_toView(field.bounds(), None));
+        assert!(list.frame().max().y <= edge.min().y || list.frame().min().y >= edge.max().y);
+        assert!((list.frame().size.width - edge.size.width).abs() < 1.0);
+
+        let third = table.rectOfRow(2);
+        click(&list, &table, 20.0, third.min().y + 5.0);
+        assert_eq!(settings.settle(), [set_model("sonnet-4")]);
+        assert!(!list.isVisible());
+
+        click(&window, &field, button, 10.0);
+        assert_eq!(suggested(mtm).1, 2, "the one in use is highlighted");
+        click(&window, &field, button, 10.0);
+        assert!(!list.isVisible());
+        window.makeFirstResponder(None);
+    });
+}
+
+fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, TEXT);
+    let found = |found| Answer::KeyFound {
+        account: "chat.claude".into(),
+        found: Ok(found),
+    };
+    let fields = |settings: &Fixture| {
+        let fields = views::<NSTextField>(&settings.window);
+        let named = fields.into_iter().filter(|field| {
+            let label = field.accessibilityLabel();
+            !field.isHiddenOrHasHiddenAncestor()
+                && label.is_some_and(|label| label.to_string() == "Model")
+        });
+        named.collect::<Vec<_>>()
+    };
+    settings.model.answer(found(false));
+    settings.render();
+    assert!(settings.shows("Save your Thinker key above"));
+    assert!(!fields(&settings)[0].isEnabled());
+
+    settings.model.answer(found(true));
+    settings.render();
+    assert!(settings.shows("Loading the list of models from Thinker…"));
+    assert!(!fields(&settings)[0].isEnabled());
+
+    let failure = micropop::services::Failure {
+        kind: micropop::services::FailureKind::Connection,
+        message: "The connection to Thinker failed.".into(),
+    };
+    settings.model.answer(Answer::ModelsLoaded {
+        service: "claude",
+        result: Err(TestFailure::Service(failure)),
+    });
+    settings.render();
+    assert!(settings.shows("could not be loaded. The connection to Thinker failed."));
+    let [field] = &fields(&settings)[..] else {
+        panic!("expected one field");
+    };
+    assert!(field.isEnabled());
+    assert!(
+        field.downcast_ref::<NSComboBox>().is_none(),
+        "no empty menu"
+    );
+    type_into(&settings, field, "x");
+    settings.window.makeFirstResponder(None);
+    let typed = Action::Text(TextAction::SetModel("x".into()));
+    assert_eq!(settings.settle(), [typed]);
+
+    let again = Action::Text(TextAction::ReloadModels);
+    assert_eq!(settings.click("Try Again"), [again]);
+    assert!(settings.shows("Loading the list"));
+    settings.model.answer(Answer::ModelsLoaded {
+        service: "claude",
+        result: Ok(vec!["one".into(), "two".into()]),
+    });
+    settings.render();
+    assert!(settings.shows("2 models to pick from"));
+    assert!(fields(&settings)[0].downcast_ref::<NSComboBox>().is_some());
+    assert!(settings.find_button("Try Again").is_none());
+}
+
+fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, TEXT);
+    let fields = views::<NSSecureTextField>(&settings.window);
+    let [dictation, text] = &fields[..] else {
+        panic!("expected two key fields");
+    };
+    assert!(dictation.isHiddenOrHasHiddenAncestor());
+    type_into(&settings, text, SECRET);
+    let edited = Action::Text(TextAction::EditKey { empty: false });
+    assert_eq!(settings.settle(), [edited]);
+    let saved = Action::Text(TextAction::SaveKey(ApiKey::new(SECRET)));
+    assert_eq!(settings.click("Save"), [saved]);
+
+    settings.model.answer(Answer::KeySaved {
+        account: "chat.claude".into(),
+        result: Ok(()),
+    });
+    settings
+        .model
+        .act(Action::Text(TextAction::Choose("local")));
+    settings.render();
+    assert!(text.isHiddenOrHasHiddenAncestor(), "it needs no key");
+}
+
+fn every_page_is_accepted_on_a_screen_and_fits_its_width(mtm: MainThreadMarker) {
+    for place in [GENERAL, DICTATION, CONVERSATIONS, AUDIO, TEXT] {
+        let mut settings = on_page(mtm, place);
+        let window = settings.window.clone();
+        show_unseen(&window, || {
+            if place == CONVERSATIONS {
+                settings.click("Edit");
+                settings.click("Delete…");
+            }
+        });
+        let content = window.contentView().unwrap();
+        for button in views::<NSButton>(&window) {
+            if button.isHiddenOrHasHiddenAncestor() {
+                continue;
+            }
+            let frame = button.convertRect_toView(button.bounds(), Some(&content));
+            let title = button.title();
+            assert!(frame.min().x >= 190.0, "{title} is not under the sidebar");
+            assert!(frame.max().x <= content.frame().size.width, "{title}");
+            assert!(
+                frame.size.width + 1.0 >= button.fittingSize().width,
+                "{title}"
+            );
+        }
+    }
+}
+
+fn a_page_starts_at_its_top(mtm: MainThreadMarker) {
+    let mut settings = Fixture::ready(mtm, true);
+    let window = settings.window.clone();
+    window.layoutIfNeeded();
+    let scroll = page_of(&window);
+    let top = scroll.documentVisibleRect().origin.y;
+    let clip = scroll.contentView();
+    clip.scrollToPoint(NSPoint::new(0.0, top + 40.0));
+    settings.render();
+    assert!((scroll.documentVisibleRect().origin.y - top - 40.0).abs() < 1.0);
+    turn_to(&mut settings, CONVERSATIONS);
+    assert!((scroll.documentVisibleRect().origin.y - top).abs() < 1.0);
+}
+
+fn dictation_fits_with_every_language_chosen(mtm: MainThreadMarker) {
+    let speech = micropop::audio::all();
+    let services = speech.iter().map(|one| AudioInfo::from(&**one));
+    let mut model = SettingsModel::new(services.collect());
+    model.loaded(Ok(Settings::default()));
+    model.open();
+    model.show_pane(Pane::Audio);
+    model.answer(Answer::KeyFound {
+        account: "stt.deepgram".into(),
+        found: Ok(true),
+    });
+    for value in ["en", "uk", "de"] {
+        let option = "languages";
+        model.act(Action::Audio(AudioAction::Pick { option, value }));
+    }
+    let (settings, window) = with_window(mtm, || SettingsWindow::new(mtm, |_| {}));
+    settings.render(&model);
+    window.layoutIfNeeded();
+    let scroll = page_of(&window);
+    let page = scroll.documentView().unwrap().frame().size.height;
+    let room = scroll.frame().size.height - scroll.contentInsets().top;
+    assert!(page <= room, "{page} in {room}");
+}
+
+/// The view that scrolls the page; the sidebar has one too.
+fn page_of(window: &NSWindow) -> Retained<NSScrollView> {
+    views::<NSScrollView>(window)
+        .into_iter()
+        .find(|scroll| {
+            let page = scroll.documentView();
+            page.is_some_and(|page| page.downcast::<NSTableView>().is_err())
+        })
+        .unwrap()
+}
+
 run_checks![
-    about_names_the_app_its_version_and_its_author,
+    headings_in_the_sidebar_are_no_pages,
+    opening_micropop_can_start_a_dictation,
+    the_general_page_changes_sounds_and_history,
+    opening_at_login_is_a_switch,
+    getting_the_keyboard_is_reported,
+    dictation_fits_with_every_language_chosen,
+    the_sidebar_turns_the_pages,
+    a_prompt_is_edited_in_place,
+    another_prompt_brings_its_own_texts_into_the_editor,
+    recording_a_prompt_s_shortcut_takes_the_keys,
+    typing_searches_the_models_and_return_takes_the_highlighted_one,
+    leaving_a_search_keeps_the_model_unless_the_name_is_whole_or_new,
+    escape_brings_the_model_back_and_closing_the_window_does_not_lose_a_name,
+    a_model_is_picked_with_the_mouse,
+    the_model_row_says_what_is_going_on,
+    each_service_has_a_key_field_of_its_own,
+    every_page_is_accepted_on_a_screen_and_fits_its_width,
+    a_page_starts_at_its_top,
+    about_says_what_micropop_is_and_links_to_the_website,
     a_saved_key_shows_only_as_a_placeholder,
     typing_reports_an_edit_and_the_buttons_carry_the_key,
     once_saved_the_key_is_gone_from_the_field_and_undo_does_not_bring_it_back,

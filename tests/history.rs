@@ -14,15 +14,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use micropop::dictation::Status;
-use micropop::history_model::{Action, HistoryModel};
+use micropop::history_model::{Action, HistoryModel, Tab};
 use micropop::keyboard::key_code_for;
-use micropop::store::{Entry, Page, StoreError};
+use micropop::store::{About, Entry, EntryId, Page, StoreError};
 use micropop::ui::history_window::HistoryWindow;
 use objc2::MainThreadMarker;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2_app_kit::{
-    NSButton, NSEventModifierFlags, NSEventType, NSTableView, NSTextField, NSTextView, NSView,
-    NSWindow,
+    NSButton, NSEventModifierFlags, NSEventType, NSSegmentedControl, NSTableView, NSTextField,
+    NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSObjectProtocol, NSRange};
 use support::{key_event, run_checks, show_unseen, views, with_window};
@@ -36,11 +36,23 @@ const COMMAND: NSEventModifierFlags = NSEventModifierFlags::Command;
 
 fn entry(id: i64, status: Status, text: &str) -> Entry {
     Entry {
-        id,
+        id: EntryId::Dictation(id),
         // 1 January 2020, so that no test depends on today.
         created_ms: 1_577_880_000_000,
-        status,
+        about: About::Dictation(status),
         text: text.into(),
+    }
+}
+
+fn conversation() -> Entry {
+    Entry {
+        id: EntryId::Conversation(9),
+        created_ms: 1_577_880_000_000,
+        about: About::Conversation {
+            title: "Refine message".into(),
+            first: "hey sam".into(),
+        },
+        text: "You: hey sam\n\nAI: Hi Sam".into(),
     }
 }
 
@@ -198,9 +210,9 @@ fn entries_are_listed_and_the_selected_one_is_shown_in_full(mtm: MainThreadMarke
     assert_eq!(history.table().numberOfRows(), 3);
     let first = history.row(0);
     assert!(first[0].contains("Jan 2020"), "{}", first[0]);
-    assert_eq!(first[1..], ["Completed", "first line second line"]);
-    assert_eq!(history.row(1)[1], "Canceled");
-    assert_eq!(history.row(2)[1], "Failed");
+    assert_eq!(first[1..], ["Dictation", "first line second line"]);
+    assert_eq!(history.row(1)[1], "Dictation (canceled)");
+    assert_eq!(history.row(2)[1], "Dictation (failed)");
     assert_eq!(history.table().selectedRow(), 0);
     assert_eq!(
         history.text().string().to_string(),
@@ -215,8 +227,8 @@ fn the_arrow_keys_select_another_entry(mtm: MainThreadMarker) {
     let mut history = Fixture::new(mtm, Ok(middle_page()));
     assert!(history.window.makeFirstResponder(Some(&history.table())));
     history.press(DOWN, "\u{f701}");
-    assert!(history.sent(&[Action::Select(8)]));
-    history.model.select(8);
+    assert!(history.sent(&[Action::Select(EntryId::Dictation(8))]));
+    history.model.select(EntryId::Dictation(8));
     history.render();
     assert_eq!(history.text().string().to_string(), "eight");
 }
@@ -226,7 +238,7 @@ fn the_table_gets_the_keyboard_once_there_are_entries(mtm: MainThreadMarker) {
     history.load(Ok(middle_page()));
     assert!(history.table_has_the_keyboard());
     history.press(DOWN, "\u{f701}");
-    assert!(history.sent(&[Action::Select(8)]));
+    assert!(history.sent(&[Action::Select(EntryId::Dictation(8))]));
 
     // A later page leaves the keyboard where the owner put it.
     assert!(history.window.makeFirstResponder(Some(&history.text())));
@@ -236,7 +248,7 @@ fn the_table_gets_the_keyboard_once_there_are_entries(mtm: MainThreadMarker) {
 
 fn fewer_entries_do_not_count_as_a_choice(mtm: MainThreadMarker) {
     let mut history = Fixture::new(mtm, Ok(middle_page()));
-    history.model.select(7);
+    history.model.select(EntryId::Dictation(7));
     history.render();
     let mut page = middle_page();
     page.entries.truncate(1);
@@ -252,7 +264,10 @@ fn buttons_are_about_what_is_on_screen(mtm: MainThreadMarker) {
     for _ in 0..2 {
         history.click("Delete");
     }
-    assert!(history.sent(&[Action::Delete(9), Action::Delete(9)]));
+    assert!(history.sent(&[
+        Action::Delete(EntryId::Dictation(9)),
+        Action::Delete(EntryId::Dictation(9))
+    ]));
     for _ in 0..2 {
         history.click("Older");
     }
@@ -260,10 +275,10 @@ fn buttons_are_about_what_is_on_screen(mtm: MainThreadMarker) {
     history.click("Newer");
     assert!(history.sent(&[Action::ShowPage(0)]));
 
-    history.model.select(8);
+    history.model.select(EntryId::Dictation(8));
     history.render();
     history.click("Copy");
-    assert!(history.sent(&[Action::Copy(8)]));
+    assert!(history.sent(&[Action::Copy(EntryId::Dictation(8))]));
 }
 
 fn newer_and_older_are_disabled_where_there_is_no_page(mtm: MainThreadMarker) {
@@ -279,12 +294,12 @@ fn newer_and_older_are_disabled_where_there_is_no_page(mtm: MainThreadMarker) {
 fn command_c_copies_the_selected_text_or_else_the_whole_entry(mtm: MainThreadMarker) {
     let history = Fixture::new(mtm, Ok(middle_page()));
     history.press_command_c();
-    assert!(history.sent(&[Action::Copy(9)]));
+    assert!(history.sent(&[Action::Copy(EntryId::Dictation(9))]));
 
     let text = history.text();
     assert!(history.window.makeFirstResponder(Some(&text)));
     history.press_command_c();
-    assert!(history.sent(&[Action::Copy(9)]));
+    assert!(history.sent(&[Action::Copy(EntryId::Dictation(9))]));
 
     text.setSelectedRange(NSRange::new(6, 4));
     history.press_command_c();
@@ -309,13 +324,13 @@ fn another_entry_with_the_same_text_starts_without_a_selection(mtm: MainThreadMa
     ]);
     let mut history = Fixture::new(mtm, Ok(page));
     history.text().setSelectedRange(NSRange::new(0, 2));
-    history.model.select(1);
+    history.model.select(EntryId::Dictation(1));
     history.render();
     assert_eq!(history.text().selectedRange().length, 0);
 }
 
 fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThreadMarker) {
-    const QUESTION: &str = "Delete all dictations? This can't be undone.";
+    const QUESTION: &str = "Delete all dictations and conversations? This can't be undone.";
     let mut history = Fixture::new(mtm, Ok(middle_page()));
     assert!(!history.shows(QUESTION));
     for cancel in [(RETURN, "\r"), (ESCAPE, "\u{1b}")] {
@@ -344,7 +359,7 @@ fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThread
 
 fn an_empty_history_says_so(mtm: MainThreadMarker) {
     let history = Fixture::new(mtm, Ok(single_page(vec![])));
-    assert!(history.shows("No dictations yet. What you dictate will appear here."));
+    assert!(history.shows("Nothing here yet. Your dictations and conversations will appear here."));
     assert!(!is_visible(&history.table()));
     assert!(!is_visible(&history.button("Clear All…")));
     history.press_command_c();
@@ -451,7 +466,53 @@ fn a_closed_window_is_freed_and_keeps_no_text(mtm: MainThreadMarker) {
     assert_eq!(text.string().length(), 0);
 }
 
+fn dictations_and_conversations_share_one_list(mtm: MainThreadMarker) {
+    let page = vec![conversation(), entry(9, Status::Completed, "nine")];
+    let mut history = Fixture::new(mtm, Ok(single_page(page)));
+    let tabs = views::<NSSegmentedControl>(&history.window).remove(0);
+    assert_eq!(tabs.selectedSegment(), 0);
+    assert_eq!(history.row(0)[1..], ["Refine message", "hey sam"]);
+    assert_eq!(history.row(1)[1..], ["Dictation", "nine"]);
+    assert!(is_visible(&history.button("Open")));
+
+    history.model.select(EntryId::Dictation(9));
+    history.render();
+    assert_eq!(history.table().selectedRow(), 1);
+    assert_eq!(history.text().string().to_string(), "nine");
+    assert!(!is_visible(&history.button("Open")));
+}
+
+fn conversations_have_a_tab_with_their_prompt_and_first_message(mtm: MainThreadMarker) {
+    let mut history = Fixture::new(mtm, Ok(middle_page()));
+    assert!(!is_visible(&history.button("Open")));
+    let tabs = views::<NSSegmentedControl>(&history.window).remove(0);
+    tabs.setSelectedSegment(2);
+    // SAFETY: the action is the one the control sends itself, with itself as the sender.
+    unsafe { tabs.sendAction_to(tabs.action(), tabs.target().as_deref()) };
+    assert!(history.sent(&[Action::ShowTab(Tab::Conversations)]));
+
+    let load = history.model.show_tab(Tab::Conversations).unwrap();
+    history.render();
+    assert!(!is_visible(&history.table()), "nothing of the other part");
+    let page = single_page(vec![conversation()]);
+    history.model.loaded(load, Ok(page));
+    history.render();
+
+    assert_eq!(history.row(0)[1..], ["Refine message", "hey sam"]);
+    assert_eq!(
+        history.text().string().to_string(),
+        "You: hey sam\n\nAI: Hi Sam"
+    );
+    history.click("Open");
+    assert!(history.sent(&[Action::Open(EntryId::Conversation(9))]));
+    history.model.ask_to_clear();
+    history.render();
+    assert!(history.shows("Delete all conversations? This can't be undone."));
+}
+
 run_checks![
+    dictations_and_conversations_share_one_list,
+    conversations_have_a_tab_with_their_prompt_and_first_message,
     entries_are_listed_and_the_selected_one_is_shown_in_full,
     the_arrow_keys_select_another_entry,
     the_table_gets_the_keyboard_once_there_are_entries,

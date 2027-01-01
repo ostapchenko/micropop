@@ -1,36 +1,51 @@
 //! The Settings window. It shows a [`SettingsModel`] and reports what the owner does.
 
+mod audio;
+mod conversations;
+mod dictation;
+mod form;
+mod general;
+mod key_row;
+mod model_field;
+mod option_row;
+mod sidebar;
+mod suggestions;
+mod switch;
+mod text;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use global_hotkey::hotkey::Modifiers;
 use objc2::rc::Retained;
-use objc2::runtime::{ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::ProtocolObject;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSControl, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSEventType, NSFont, NSLayoutAttribute, NSSecureTextField, NSStackView,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTextView, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraint,
+    NSScrollView, NSScrollerStyle, NSSplitViewController, NSSplitViewItem, NSStackView, NSView,
+    NSViewController, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-    NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSEdgeInsets, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
     ns_string,
 };
 
-use super::controls::ComputedButton;
 use super::notice::NoticeView;
-use super::panel::resized_frame;
-use super::settings_controls::{ActionButton, PopUp, Send};
-use super::{GAP, column, line, name, present};
-use crate::secrets::ApiKey;
-use crate::services::{OptionKind, OptionSpec};
-use crate::settings_model::{Action, KeyView, OptionView, SettingsModel};
+use super::settings_controls::{ActionButton, Send};
+use super::{TopDown, column, line, present};
+use crate::settings_model::{Action, Pane, SettingsModel};
+use audio::AudioPage;
+use conversations::ConversationsPage;
+use dictation::DictationPage;
+use form::{PAGE_WIDTH, notice_of_width, set_width};
+use general::GeneralPage;
+use sidebar::Sidebar;
+use text::TextPage;
 
-const WIDTH: f64 = 600.0;
-const MARGIN: f64 = 20.0;
-const LABEL_WIDTH: f64 = 110.0;
-const CONTROLS_WIDTH: f64 = WIDTH - 2.0 * MARGIN - LABEL_WIDTH - GAP;
+const SIZE: NSSize = NSSize::new(SIDEBAR_WIDTH + PAGE_WIDTH + 2.0 * MARGIN, 620.0);
+const SIDEBAR_WIDTH: f64 = 190.0;
+const MARGIN: f64 = 24.0;
 
 struct WindowIvars {
     /// Whether key presses are taken as a shortcut.
@@ -71,13 +86,17 @@ impl RecorderWindow {
             recording: Cell::new(false),
             send,
         });
-        let content = NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, WIDTH));
+        let content = NSRect::new(NSPoint::ZERO, SIZE);
+        // The sidebar reaches up to the window's buttons.
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::FullSizeContentView;
         // SAFETY: this is NSWindow's designated initialiser with the argument types it takes.
         unsafe {
             msg_send![
                 super(this),
                 initWithContentRect: content,
-                styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                styleMask: style,
                 backing: NSBackingStoreType::Buffered,
                 defer: true,
             ]
@@ -110,16 +129,11 @@ fn held(flags: NSEventModifierFlags) -> Modifiers {
     .collect()
 }
 
-struct DelegateIvars {
-    key_field: Retained<NSSecureTextField>,
-    send: Send,
-}
-
 define_class!(
     // SAFETY: NSObject puts no requirements on subclasses, and Delegate does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = DelegateIvars]
+    #[ivars = Send]
     struct Delegate;
 
     // SAFETY: NSObjectProtocol has no requirements beyond what NSObject provides.
@@ -128,79 +142,72 @@ define_class!(
     // SAFETY: the method signatures match those of NSWindowDelegate.
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Action::Close);
+        fn window_will_close(&self, notification: &NSNotification) {
+            // Ends editing, so that what is typed still counts.
+            let window = notification.object();
+            if let Some(window) = window.and_then(|window| window.downcast::<NSWindow>().ok()) {
+                window.makeFirstResponder(None);
+            }
+            (self.ivars())(Action::Close);
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            (self.ivars())(Action::GotKeyboard);
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            (self.ivars().send)(Action::StopRecording);
+            (self.ivars())(Action::StopRecording);
         }
     }
-
-    // SAFETY: the method signatures match those of NSControlTextEditingDelegate.
-    unsafe impl NSControlTextEditingDelegate for Delegate {
-        #[unsafe(method(controlTextDidChange:))]
-        fn text_did_change(&self, _notification: &NSNotification) {
-            self.report_edit();
-        }
-
-        #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn do_command(&self, _control: &NSControl, _text_view: &NSTextView, command: Sel) -> bool {
-            // Deleting in an empty field changes no text, but it is how the owner clears a
-            // field that says "Saved".
-            let deletes = command == sel!(deleteBackward:) || command == sel!(deleteForward:);
-            let clears = deletes && typed_key(&self.ivars().key_field).is_empty();
-            if clears {
-                self.report_edit();
-            }
-            clears
-        }
-    }
-
-    // SAFETY: NSTextFieldDelegate has only optional methods, and none is implemented.
-    unsafe impl NSTextFieldDelegate for Delegate {}
 );
 
 impl Delegate {
-    fn new(
-        mtm: MainThreadMarker,
-        key_field: Retained<NSSecureTextField>,
-        send: Send,
-    ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DelegateIvars { key_field, send });
+    fn new(mtm: MainThreadMarker, send: Send) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(send);
         // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
         unsafe { msg_send![super(this), init] }
     }
-
-    fn report_edit(&self) {
-        let empty = typed_key(&self.ivars().key_field).is_empty();
-        (self.ivars().send)(Action::EditKey { empty });
-    }
 }
 
-fn typed_key(field: &NSSecureTextField) -> ApiKey {
-    ApiKey::new(&field.stringValue().to_string())
+/// A page of the window.
+trait Page {
+    /// What is on it.
+    fn view(&self) -> &NSView;
+
+    /// Shows the settings as they are now.
+    fn render(&self, model: &SettingsModel);
+}
+
+/// Every page there is. A feature or provider adds its own here and to the sidebar.
+fn pages(mtm: MainThreadMarker, send: &Send) -> Vec<(Pane, Box<dyn Page>)> {
+    vec![
+        (Pane::General, Box::new(GeneralPage::new(mtm, send))),
+        (Pane::Dictation, Box::new(DictationPage::new(mtm, send))),
+        (
+            Pane::Conversations,
+            Box::new(ConversationsPage::new(mtm, send)),
+        ),
+        (Pane::Audio, Box::new(AudioPage::new(mtm, send))),
+        (Pane::Text, Box::new(TextPage::new(mtm, send))),
+    ]
 }
 
 /// The Settings window.
 pub struct SettingsWindow {
     window: Retained<RecorderWindow>,
-    content: Retained<NSStackView>,
+    sidebar: Sidebar,
+    /// Scrolls the page if it is higher than the window.
+    scroll: Retained<NSScrollView>,
+    /// What the scroll view shows now: the page, and the prompt edited there.
+    shown: RefCell<Option<(Pane, Option<String>)>>,
     banner: NoticeView,
     banner_buttons: [ActionButton; 2],
     /// The row with these buttons.
     banner_choices: Retained<NSStackView>,
-    shortcut: Retained<NSTextField>,
-    record: ActionButton,
-    shortcut_notice: NoticeView,
-    service: PopUp,
-    key: KeyRow,
-    /// Holds a row for each option of the chosen service.
-    options_view: Retained<NSStackView>,
-    options: RefCell<Vec<OptionRow>>,
-    send: Send,
-    // The window and the key field hold it weakly.
+    pages: Vec<(Pane, Box<dyn Page>)>,
+    // The window holds it weakly.
     _delegate: Retained<Delegate>,
 }
 
@@ -219,92 +226,37 @@ impl SettingsWindow {
         window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
         // macOS would keep a picture of the window on disk.
         window.setRestorable(false);
+        window.setTitlebarAppearsTransparent(true);
+        // The page has its own.
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
 
-        let banner = notice(mtm);
-        banner
-            .view()
-            .widthAnchor()
-            .constraintEqualToConstant(WIDTH - 2.0 * MARGIN)
-            .setActive(true);
+        let banner = notice_of_width(mtm, PAGE_WIDTH);
         let banner_buttons = [(); 2].map(|()| ActionButton::push(mtm, &send));
         let banner_choices = line(mtm, &[banner_buttons[0].view(), banner_buttons[1].view()]);
 
-        let shortcut = NSTextField::labelWithString(ns_string!(""), mtm);
-        shortcut.setFont(Some(&NSFont::systemFontOfSize(NSFont::systemFontSize())));
-        let record = ActionButton::push(mtm, &send);
-        let shortcut_notice = notice(mtm);
-
-        let service = PopUp::choice(mtm, &send);
-        name(service.view(), "Speech to text service");
-        let key = KeyRow::new(mtm, &send);
-        let options_view = column(mtm, &[]);
-        options_view.setSpacing(12.0);
-
-        let content = column(
-            mtm,
-            &[
-                banner.view(),
-                &banner_choices,
-                &heading(mtm, "Dictation"),
-                &labelled(
-                    mtm,
-                    "Shortcut",
-                    &[
-                        &line(mtm, &[&shortcut, record.view()]),
-                        shortcut_notice.view(),
-                        &small(mtm, "A new shortcut is saved and works at once."),
-                    ],
-                ),
-                &heading(mtm, "Services"),
-                &labelled(mtm, "Speech to text", &[service.view()]),
-                &key.view(mtm),
-                &options_view,
-                &labelled(
-                    mtm,
-                    "",
-                    &[&small(
-                        mtm,
-                        "The service and its options are saved at once and used from the next \
-                         dictation. The key is saved only when you click Save.",
-                    )],
-                ),
-            ],
-        );
-        content.setSpacing(12.0);
-        content.setEdgeInsets(NSEdgeInsets {
-            top: MARGIN,
-            left: MARGIN,
-            bottom: MARGIN,
-            right: MARGIN,
-        });
-        content
-            .widthAnchor()
-            .constraintEqualToConstant(WIDTH)
-            .setActive(true);
-        window.setContentView(Some(&content));
-
-        let delegate = Delegate::new(mtm, key.field.clone(), Rc::clone(&send));
-        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // SAFETY: the field holds its delegate weakly, and `SettingsWindow` keeps both.
-        unsafe {
-            key.field
-                .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        let pages = pages(mtm, &send);
+        let sidebar = Sidebar::new(mtm, &send);
+        let stack = column(mtm, &[banner.view(), &banner_choices]);
+        for (_, page) in &pages {
+            stack.addArrangedSubview(page.view());
         }
+        let scroll = scrolled(mtm, &stack);
+        window.setContentViewController(Some(&split(mtm, sidebar.view(), &scroll)));
+        window.setContentSize(SIZE);
+        window.setInitialFirstResponder(Some(sidebar.input()));
+
+        let delegate = Delegate::new(mtm, send);
+        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
         Self {
             window,
-            content,
+            sidebar,
+            scroll,
+            shown: RefCell::new(None),
             banner,
             banner_buttons,
             banner_choices,
-            shortcut,
-            record,
-            shortcut_notice,
-            service,
-            key,
-            options_view,
-            options: RefCell::new(Vec::new()),
-            send,
+            pages,
             _delegate: delegate,
         }
     }
@@ -317,27 +269,21 @@ impl SettingsWindow {
     /// Shows the settings as they are now.
     pub fn render(&self, model: &SettingsModel) {
         self.render_banner(model);
-        self.render_shortcut(model);
+        self.sidebar.select(model.pane());
+        self.window.ivars().recording.set(model.is_recording());
+        for (pane, page) in &self.pages {
+            page.view().setHidden(model.pane() != *pane);
+            page.render(model);
+        }
 
-        self.service.set(
-            model
-                .services()
-                .iter()
-                .map(|service| (service.name, Action::ChooseService(service.id)))
-                .collect(),
-        );
-        let chosen = model.service().map(|service| service.id);
-        self.service.select(
-            model
-                .services()
-                .iter()
-                .position(|service| Some(service.id) == chosen),
-        );
-        self.service.view().setEnabled(model.can_choose_service());
-
-        self.key.render(&model.key());
-        self.render_options(model);
-        self.fit();
+        // Another page starts at its top.
+        let now = (model.pane(), model.editor().map(|editor| editor.prompt.id));
+        if self.shown.replace(Some(now.clone())) != Some(now) {
+            let clip = self.scroll.contentView();
+            let top = NSPoint::new(0.0, -self.scroll.contentInsets().top);
+            clip.scrollToPoint(top);
+            self.scroll.reflectScrolledClipView(&clip);
+        }
     }
 
     fn render_banner(&self, model: &SettingsModel) {
@@ -351,311 +297,54 @@ impl SettingsWindow {
             button.set(choices.next());
         }
     }
-
-    fn render_shortcut(&self, model: &SettingsModel) {
-        let shortcut = model.shortcut();
-        self.window.ivars().recording.set(shortcut.recording);
-        self.shortcut
-            .setStringValue(&NSString::from_str(&shortcut.text));
-        let (title, action, label) = if shortcut.recording {
-            ("Cancel", Action::StopRecording, "Cancel recording")
-        } else {
-            ("Record", Action::Record, "Record a new dictation shortcut")
-        };
-        self.record.set(Some((title, action)));
-        name(self.record.view(), label);
-        self.record.view().setEnabled(model.can_change());
-        self.shortcut_notice.set(shortcut.notice.as_ref());
-    }
-
-    fn render_options(&self, model: &SettingsModel) {
-        let views = model.options();
-        let mut rows = self.options.borrow_mut();
-        // Rows are rebuilt only for another service, so that a click keeps the focus.
-        let same = rows.len() == views.len()
-            && rows
-                .iter()
-                .zip(&views)
-                .all(|(row, view)| std::ptr::eq(row.spec, view.spec));
-        if !same {
-            for row in rows.drain(..) {
-                row.view.removeFromSuperview();
-            }
-            for view in &views {
-                let row = OptionRow::new(self.window.mtm(), view.spec, &self.send);
-                self.options_view.addArrangedSubview(&row.view);
-                rows.push(row);
-            }
-        }
-        for (row, view) in rows.iter().zip(&views) {
-            row.render(view, model.can_change());
-        }
-    }
-
-    /// Makes the window as high as its content, keeping its title bar where it is.
-    fn fit(&self) {
-        self.content.layoutSubtreeIfNeeded();
-        let size = NSSize::new(WIDTH, self.content.fittingSize().height.ceil());
-        let height = self
-            .window
-            .frameRectForContentRect(NSRect::new(NSPoint::ZERO, size))
-            .size
-            .height;
-        let current = self.window.frame();
-        let visible = self.window.screen().map(|screen| screen.visibleFrame());
-        let frame = resized_frame(current, height, visible);
-        if frame != current {
-            self.window.setFrame_display(frame, true);
-        }
-    }
 }
 
-/// The field for the API key, its buttons and what is said about it.
-struct KeyRow {
-    field: Retained<NSSecureTextField>,
-    test: ComputedButton,
-    save: ComputedButton,
-    notice: NoticeView,
-    hint: Retained<NSTextField>,
-    /// The [`KeyView::field`] shown.
-    shown: Cell<u64>,
+/// The pages, one of which is visible, in a view that scrolls if it is too high.
+fn scrolled(mtm: MainThreadMarker, pages: &NSStackView) -> Retained<NSScrollView> {
+    pages.setSpacing(12.0);
+    pages.setEdgeInsets(NSEdgeInsets {
+        top: 0.0,
+        left: MARGIN,
+        bottom: MARGIN,
+        right: MARGIN,
+    });
+    set_width(pages, PAGE_WIDTH + 2.0 * MARGIN);
+    let scroll = NSScrollView::new(mtm);
+    scroll.setDrawsBackground(false);
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    // The other style takes room from the page.
+    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
+    let page = TopDown::around(mtm, pages);
+    scroll.setDocumentView(Some(&page));
+    let clip = scroll.contentView();
+    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+        page.topAnchor().constraintEqualToAnchor(&clip.topAnchor()),
+        page.leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor()),
+    ]));
+    scroll
 }
 
-impl KeyRow {
-    fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let field = NSSecureTextField::new(mtm);
-        name(&field, "API key");
-        field
-            .widthAnchor()
-            .constraintEqualToConstant(250.0)
-            .setActive(true);
-        // The key is read from the field only when a button needs it.
-        let button = |title, action: fn(ApiKey) -> Action| {
-            let (field, send) = (field.clone(), Rc::clone(send));
-            ComputedButton::new(mtm, title, move || send(action(typed_key(&field))))
-        };
-        let test = button("Test", Action::TestKey);
-        let save = button("Save", Action::SaveKey);
-        name(test.view(), "Test API key");
-        name(save.view(), "Save API key");
-        // Return saves.
-        save.view().setKeyEquivalent(ns_string!("\r"));
-        Self {
-            field,
-            test,
-            save,
-            notice: notice(mtm),
-            hint: small(mtm, ""),
-            shown: Cell::new(0),
-        }
-    }
-
-    /// The view to put in a layout.
-    fn view(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
-        let field = line(mtm, &[&self.field, self.test.view(), self.save.view()]);
-        labelled(mtm, "API key", &[&field, self.notice.view(), &self.hint])
-    }
-
-    fn render(&self, key: &KeyView) {
-        if self.shown.replace(key.field) != key.field {
-            self.field.setStringValue(ns_string!(""));
-        }
-        self.field
-            .setPlaceholderString(Some(&NSString::from_str(key.placeholder)));
-        self.field.setEnabled(key.can_edit);
-        self.test.view().setEnabled(key.can_test);
-        self.save.view().setEnabled(key.can_save);
-        self.notice.set(key.notice.as_ref());
-        self.hint.setStringValue(&NSString::from_str(key.hint));
-    }
-}
-
-/// The controls for one option of a service.
-struct OptionRow {
-    spec: &'static OptionSpec,
-    view: Retained<NSStackView>,
-    controls: OptionControls,
-}
-
-enum OptionControls {
-    One(PopUp),
-    UpTo {
-        none: ActionButton,
-        some: ActionButton,
-        /// One for each choice that can be chips at the same time.
-        chips: Vec<ActionButton>,
-        /// The row with these buttons.
-        chip_row: Retained<NSStackView>,
-        /// The row with the menu, shown only while picking.
-        picker: Retained<NSStackView>,
-        add: PopUp,
-        count: Retained<NSTextField>,
-        max: usize,
-        empty_label: &'static str,
-    },
-}
-
-impl OptionRow {
-    fn new(mtm: MainThreadMarker, spec: &'static OptionSpec, send: &Send) -> Self {
-        let help = small(mtm, spec.help);
-        help.setHidden(spec.help.is_empty());
-        let (controls, view) = match spec.kind {
-            OptionKind::One => {
-                let menu = PopUp::choice(mtm, send);
-                name(menu.view(), spec.label);
-                let view = labelled(mtm, spec.label, &[menu.view(), &help]);
-                (OptionControls::One(menu), view)
-            }
-            OptionKind::UpTo { max, empty_label } => {
-                let none = ActionButton::radio(mtm, send);
-                let some = ActionButton::radio(mtm, send);
-                let chips: Vec<_> = (0..max)
-                    .map(|_| ActionButton::removable(mtm, send))
-                    .collect();
-                let add = PopUp::titled(mtm, "Add", send);
-                name(add.view(), &format!("Add to {}", spec.label));
-                let count = small(mtm, "");
-                let picker = line(mtm, &[add.view(), &count]);
-                let buttons: Vec<&NSView> = chips.iter().map(|button| &***button.view()).collect();
-                let chip_row = line(mtm, &buttons);
-                let view = labelled(
-                    mtm,
-                    spec.label,
-                    &[none.view(), some.view(), &chip_row, &picker, &help],
-                );
-                let controls = OptionControls::UpTo {
-                    none,
-                    some,
-                    chips,
-                    chip_row,
-                    picker,
-                    add,
-                    count,
-                    max,
-                    empty_label,
-                };
-                (controls, view)
-            }
-        };
-        Self {
-            spec,
-            view,
-            controls,
-        }
-    }
-
-    fn render(&self, view: &OptionView, enabled: bool) {
-        let option = self.spec.id;
-        let pick = |value| Action::Pick { option, value };
-        match &self.controls {
-            OptionControls::One(menu) => {
-                let choices = self.spec.choices.iter();
-                menu.set(
-                    choices
-                        .clone()
-                        .map(|choice| (choice.label, pick(choice.value)))
-                        .collect(),
-                );
-                let mut choices = choices;
-                menu.select(choices.position(|choice| view.chosen.first() == Some(choice)));
-                menu.view().setEnabled(enabled);
-            }
-            OptionControls::UpTo {
-                none,
-                some,
-                chips,
-                chip_row,
-                picker,
-                add,
-                count,
-                max,
-                empty_label,
-            } => {
-                none.set(Some((*empty_label, Action::PickNone(option))));
-                some.set(Some((
-                    &format!("Choose up to {max}"),
-                    Action::StartPicking(option),
-                )));
-                none.set_on(!view.picking);
-                some.set_on(view.picking);
-
-                chip_row.setHidden(view.chosen.is_empty());
-                let mut chosen = view.chosen.iter();
-                for button in chips {
-                    let choice = chosen.next();
-                    button.set(choice.map(|choice| {
-                        let value = choice.value;
-                        (choice.label, Action::Unpick { option, value })
-                    }));
-                    if let Some(choice) = choice {
-                        name(button.view(), &format!("Remove {}", choice.label));
-                    }
-                    button.view().setEnabled(enabled);
-                }
-
-                let left = self.spec.choices.iter();
-                add.set(
-                    left.filter(|choice| !view.chosen.contains(choice))
-                        .map(|choice| (choice.label, pick(choice.value)))
-                        .collect(),
-                );
-                let words = match view.chosen.len() {
-                    0 => format!("Nothing chosen yet, so {empty_label} is used."),
-                    full if full == *max => {
-                        format!("{full} of {max} chosen. Remove one to change.")
-                    }
-                    some => format!("{some} of {max} chosen"),
-                };
-                count.setStringValue(&NSString::from_str(&words));
-                picker.setHidden(!view.picking);
-                for control in [none.view(), some.view()] {
-                    control.setEnabled(enabled);
-                }
-                add.view().setEnabled(enabled && view.chosen.len() < *max);
-            }
-        }
-    }
-}
-
-/// A row for a message; Settings offers what can be done about it itself.
-fn notice(mtm: MainThreadMarker) -> NoticeView {
-    NoticeView::new(mtm, |_| {})
-}
-
-fn heading(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
-    let heading = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    heading.setFont(Some(&NSFont::boldSystemFontOfSize(
-        NSFont::systemFontSize() + 1.0,
-    )));
-    heading
-}
-
-/// A small explanation that wraps.
-fn small(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
-    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setFont(Some(&NSFont::systemFontOfSize(
-        NSFont::smallSystemFontSize(),
-    )));
-    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    label.setSelectable(false);
-    label
-}
-
-/// Controls below each other, with their label on the left.
-fn labelled(mtm: MainThreadMarker, label: &str, controls: &[&NSView]) -> Retained<NSStackView> {
-    let label = NSTextField::labelWithString(&NSString::from_str(label), mtm);
-    label.setAlignment(NSTextAlignment::Right);
-    label
-        .widthAnchor()
-        .constraintEqualToConstant(LABEL_WIDTH)
-        .setActive(true);
-    let controls = column(mtm, controls);
-    controls.setSpacing(6.0);
-    controls
-        .widthAnchor()
-        .constraintEqualToConstant(CONTROLS_WIDTH)
-        .setActive(true);
-    let row = line(mtm, &[&label, &controls]);
-    row.setAlignment(NSLayoutAttribute::FirstBaseline);
-    row
+/// The sidebar with the page beside it.
+fn split(
+    mtm: MainThreadMarker,
+    sidebar: &NSView,
+    page: &NSView,
+) -> Retained<NSSplitViewController> {
+    let controller = |view: &NSView| {
+        let controller = NSViewController::new(mtm);
+        controller.setView(view);
+        controller
+    };
+    let sidebar = NSSplitViewItem::sidebarWithViewController(&controller(sidebar));
+    sidebar.setMinimumThickness(SIDEBAR_WIDTH);
+    sidebar.setMaximumThickness(SIDEBAR_WIDTH);
+    sidebar.setCanCollapse(false);
+    let page_item = NSSplitViewItem::splitViewItemWithViewController(&controller(page));
+    page_item.setMinimumThickness(PAGE_WIDTH + 2.0 * MARGIN);
+    let split = NSSplitViewController::new(mtm);
+    split.addSplitViewItem(&sidebar);
+    split.addSplitViewItem(&page_item);
+    split
 }

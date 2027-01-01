@@ -18,14 +18,15 @@ use micropop::dictation::{Event, Next, State};
 use micropop::keyboard::{key_code_for, key_for};
 use micropop::level::Level;
 use micropop::microphones::{Device, Devices, MenuEvent};
+use micropop::services::{Choice, Switcher};
 use micropop::services::{Failure, FailureKind};
 use micropop::typing::{key_events, single_line};
-use micropop::ui::dictation_popup::{DictationPopup, Stage};
+use micropop::ui::dictation_popup::{DictationPopup, Menu, Stage};
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSPopUpButton,
+    NSAccessibility, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSPopUpButton,
     NSPopUpButtonWillPopUpNotification, NSTextField, NSTextInputClient, NSTextView, NSView,
     NSWindow,
 };
@@ -54,8 +55,8 @@ struct Fixture {
     window: Retained<NSWindow>,
     text: Retained<NSTextView>,
     events: Rc<RefCell<Vec<Event>>>,
-    /// What the microphone menu has sent.
-    menu: Rc<RefCell<Vec<MenuEvent>>>,
+    /// What the menus have sent.
+    menu: Rc<RefCell<Vec<Menu>>>,
     level: Level,
     commands: Rc<RefCell<Vec<Command>>>,
 }
@@ -63,7 +64,7 @@ struct Fixture {
 impl Fixture {
     fn new(mtm: MainThreadMarker) -> Self {
         let events = Rc::<RefCell<Vec<Event>>>::default();
-        let menu = Rc::<RefCell<Vec<MenuEvent>>>::default();
+        let menu = Rc::<RefCell<Vec<Menu>>>::default();
         let level = Level::default();
         let commands = Rc::<RefCell<Vec<Command>>>::default();
         let (popup, window) = with_window(mtm, || {
@@ -91,6 +92,16 @@ impl Fixture {
             level,
             commands,
         }
+    }
+
+    /// The menu `VoiceOver` calls this.
+    fn menu_named(&self, name: &str) -> Retained<NSPopUpButton> {
+        let menus = views::<NSPopUpButton>(&self.window).into_iter();
+        let mut named = menus.filter(|menu| {
+            let label = menu.accessibilityLabel();
+            label.is_some_and(|label| label.to_string() == name)
+        });
+        named.next().unwrap()
     }
 
     /// A pop-up whose dictation has finished with this text.
@@ -262,7 +273,7 @@ fn enter_on_a_focused_button_does_not_click_it(mtm: MainThreadMarker) {
 
 fn the_microphone_menu_offers_every_device_and_reports_the_choice(mtm: MainThreadMarker) {
     let popup = Fixture::new(mtm);
-    let menu = views::<NSPopUpButton>(&popup.window).remove(0);
+    let menu = popup.menu_named("Microphone");
     assert!(menu.isHidden());
     // Two of the same name, and one too long for the row.
     let devices = Devices {
@@ -296,23 +307,63 @@ fn the_microphone_menu_offers_every_device_and_reports_the_choice(mtm: MainThrea
     assert_eq!(
         popup.menu.take(),
         [
-            MenuEvent::Chosen(Some(devices.all[1].clone())),
-            MenuEvent::Chosen(None),
+            Menu::Microphone(MenuEvent::Chosen(Some(devices.all[1].clone()))),
+            Menu::Microphone(MenuEvent::Chosen(None)),
         ]
     );
     assert_eq!(popup.events(), []);
 }
 
+fn languages_are_offered_only_if_there_are_some_to_switch_between(mtm: MainThreadMarker) {
+    let popup = Fixture::new(mtm);
+    let menu = popup.menu_named("Language");
+    assert!(menu.isHidden());
+    let choice = |value, label| Choice { value, label };
+    let choices = vec![
+        choice("zh-HK", "Chinese (Cantonese)"),
+        choice("uk", "Ukrainian"),
+    ];
+    let languages = Switcher {
+        option: "languages",
+        active: choices[0],
+        choices,
+    };
+    let width = popup.window.frame().size.width;
+    popup.popup.render(&Stage::WaitingForPermission, "", None);
+    let long = Devices {
+        all: Vec::new(),
+        default: Some("Long".repeat(40)),
+    };
+    popup.popup.set_microphones(&long, None);
+    popup.popup.set_languages(Some(&languages));
+    popup.window.layoutIfNeeded();
+    assert!(!menu.isHidden());
+    assert_eq!(menu.numberOfItems(), 2);
+    assert_eq!(menu.indexOfSelectedItem(), 0);
+    assert!((popup.window.frame().size.width - width).abs() < 1.0);
+    assert!(menu.frame().size.width + 1.0 >= menu.intrinsicContentSize().width);
+    let status = views::<NSTextField>(&popup.window).remove(0);
+    assert!(status.frame().size.width + 1.0 >= status.intrinsicContentSize().width);
+
+    menu.selectItemAtIndex(1);
+    // SAFETY: the action is the one the menu sends itself, with the menu as the sender.
+    unsafe { menu.sendAction_to(menu.action(), menu.target().as_deref()) };
+    assert_eq!(popup.menu.take(), [Menu::Language("uk")]);
+
+    popup.popup.set_languages(None);
+    assert!(menu.isHidden());
+}
+
 fn opening_the_microphone_menu_is_reported(mtm: MainThreadMarker) {
     let popup = Fixture::new(mtm);
-    let menu = views::<NSPopUpButton>(&popup.window).remove(0);
+    let menu = popup.menu_named("Microphone");
     // SAFETY: the constant is an immutable string that AppKit provides.
     let name = unsafe { NSPopUpButtonWillPopUpNotification };
     // SAFETY: the menu posts this itself when it opens, with itself as the object.
     unsafe {
         NSNotificationCenter::defaultCenter().postNotificationName_object(name, Some(&menu));
     }
-    assert_eq!(popup.menu.take(), [MenuEvent::Opened]);
+    assert_eq!(popup.menu.take(), [Menu::Microphone(MenuEvent::Opened)]);
 }
 
 fn copy_carries_the_selection_or_none(mtm: MainThreadMarker) {
@@ -684,6 +735,7 @@ run_checks![
     enter_on_a_focused_button_does_not_click_it,
     the_microphone_menu_offers_every_device_and_reports_the_choice,
     opening_the_microphone_menu_is_reported,
+    languages_are_offered_only_if_there_are_some_to_switch_between,
     copy_carries_the_selection_or_none,
     command_a_selects_everything,
     shift_enter_adds_a_line_once_finished,

@@ -1,51 +1,74 @@
 //! The decisions behind the Settings window, without any interface code.
 
+mod audio;
+mod general;
 mod key;
+mod login;
+mod prompts;
+mod text;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use global_hotkey::hotkey::{HotKey, Modifiers};
 
+use crate::login::{LoginError, OpenAtLogin};
 use crate::microphones::Device;
 use crate::notice::Notice;
 use crate::secrets::{ApiKey, SecretError};
-use crate::services::{Choice, OptionKind, OptionSpec};
-use crate::settings::{OptionValues, Settings, stt_account};
+use crate::settings::{Settings, text_account};
 use crate::shortcuts::{self, DICTATION, ShortcutError};
 use crate::store::StoreError;
-use crate::stt::SttService;
-use key::Key;
+use audio::Audio;
+use login::Login;
+use prompts::Editing;
+use text::Text;
 
+pub use audio::{AudioAction, AudioInfo, OptionView};
+pub use general::{GeneralAction, GeneralView, KEEP_CHOICES};
 pub use key::{KeyView, Test, TestFailure, TestedKey};
+pub use login::{LoginAction, LoginView};
+pub use prompts::{Editor, PromptAction, PromptRow};
+pub use text::{ModelList, TextAction, TextInfo, TextView, best, found, matching, search_hint};
+
+/// A page of the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pane {
+    /// What is about the whole app.
+    #[default]
+    General,
+    /// The feature for dictating.
+    Dictation,
+    /// The feature for conversations, with its prompts.
+    Conversations,
+    /// The provider that turns speech into text.
+    Audio,
+    /// The provider that writes text.
+    Text,
+}
 
 /// The key code of Escape.
 const ESCAPE: u16 = 53;
 
-/// What Settings needs to know about a service.
-#[derive(Debug, Clone, Copy)]
-pub struct ServiceInfo {
-    /// The name it is saved under.
-    pub id: &'static str,
-    /// The name on screen.
-    pub name: &'static str,
-    /// What can be chosen.
-    pub options: &'static [OptionSpec],
-}
-
-impl From<&dyn SttService> for ServiceInfo {
-    fn from(service: &dyn SttService) -> Self {
-        Self {
-            id: service.id(),
-            name: service.name(),
-            options: service.options(),
-        }
-    }
-}
-
 /// What the owner did in the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Start recording a shortcut.
+    /// Show this part of the window.
+    ShowPane(Pane),
+    /// The window got the keyboard, perhaps after a visit to System Settings.
+    GotKeyboard,
+    /// Something else on the General page.
+    General(GeneralAction),
+    /// Something about opening at login.
+    Login(LoginAction),
+    /// Something about the prompts.
+    Prompt(PromptAction),
+    /// Something about the audio provider.
+    Audio(AudioAction),
+    /// Something about the text provider.
+    Text(TextAction),
+    /// Start a dictation when Micropop is opened, or wait in the menu bar.
+    DictateWhenOpened(bool),
+    /// Start recording the dictation shortcut.
     Record,
     /// A key went down while recording.
     Press {
@@ -56,35 +79,6 @@ pub enum Action {
     },
     /// Stop recording, on request or because the window lost the keyboard.
     StopRecording,
-    /// Use the service with this ID.
-    ChooseService(&'static str),
-    /// Pick a value of an option.
-    Pick {
-        /// The option's ID.
-        option: &'static str,
-        /// The choice's value.
-        value: &'static str,
-    },
-    /// Show what can be picked for an option, before anything is.
-    StartPicking(&'static str),
-    /// Take back one picked value.
-    Unpick {
-        /// The option's ID.
-        option: &'static str,
-        /// The choice's value.
-        value: &'static str,
-    },
-    /// Pick nothing for the option with this ID.
-    PickNone(&'static str),
-    /// The key field was changed.
-    EditKey {
-        /// Whether nothing is left in it.
-        empty: bool,
-    },
-    /// Try the key in the field, or the saved one if the field is untouched.
-    TestKey(ApiKey),
-    /// Save the key in the field.
-    SaveKey(ApiKey),
     /// Ask whether to replace settings that could not be read.
     StartOver,
     /// Replace them.
@@ -102,8 +96,18 @@ pub enum Effect {
     PauseShortcuts,
     /// Listen for the shortcuts again.
     ResumeShortcuts,
-    /// Use this combination for dictation.
-    SetShortcut(HotKey),
+    /// Use this combination for the shortcut of this name.
+    SetShortcut(String, HotKey),
+    /// Forget the shortcut of this name.
+    RemoveShortcut(String),
+    /// Ask macOS whether it opens Micropop at login.
+    FindLogin,
+    /// Have macOS open Micropop at login, or no longer.
+    ChangeLogin(bool),
+    /// Show the login items in System Settings.
+    OpenLoginItems,
+    /// Delete what is in History for longer than it is to be kept.
+    DeleteOld,
     /// Write the settings to the database.
     Store(Settings),
     /// Find out whether a key is saved.
@@ -119,13 +123,27 @@ pub enum Effect {
         key: ApiKey,
     },
     /// Ask a service whether it accepts a key.
-    TestKey {
+    TestAudioKey {
         /// Comes back with the result.
         test: Test,
         /// The service's ID.
         service: &'static str,
         /// The key to try.
         key: TestedKey,
+    },
+    /// Ask a text provider whether it accepts a key.
+    TestTextKey {
+        /// Comes back with the result.
+        test: Test,
+        /// The service's ID.
+        service: &'static str,
+        /// The key to try.
+        key: TestedKey,
+    },
+    /// Look up which models a text provider offers.
+    LoadModels {
+        /// The service's ID.
+        service: &'static str,
     },
     /// Tell the owner outside the window, which is closed.
     Warn(String),
@@ -139,7 +157,11 @@ pub enum Answer {
     /// After [`Effect::ResumeShortcuts`].
     ShortcutsResumed(Result<(), ShortcutError>),
     /// After [`Effect::SetShortcut`].
-    ShortcutSet(HotKey, Result<(), ShortcutError>),
+    ShortcutSet(String, HotKey, Result<(), ShortcutError>),
+    /// After [`Effect::FindLogin`].
+    LoginFound(OpenAtLogin),
+    /// After [`Effect::ChangeLogin`].
+    LoginChanged(Result<OpenAtLogin, LoginError>),
     /// After [`Effect::Store`].
     Stored(Result<(), StoreError>),
     /// After [`Effect::FindKey`].
@@ -150,9 +172,28 @@ pub enum Answer {
         found: Result<bool, SecretError>,
     },
     /// After [`Effect::SaveKey`].
-    KeySaved(Result<(), SecretError>),
-    /// After [`Effect::TestKey`].
-    KeyTested {
+    KeySaved {
+        /// The name the key is saved under.
+        account: String,
+        /// Whether it was saved.
+        result: Result<(), SecretError>,
+    },
+    /// After [`Effect::TestTextKey`].
+    TextKeyTested {
+        /// The test this belongs to.
+        test: Test,
+        /// Whether the key works.
+        result: Result<(), TestFailure>,
+    },
+    /// After [`Effect::LoadModels`].
+    ModelsLoaded {
+        /// The service's ID.
+        service: &'static str,
+        /// The models' IDs.
+        result: Result<Vec<String>, TestFailure>,
+    },
+    /// After [`Effect::TestAudioKey`].
+    AudioKeyTested {
         /// The test this belongs to.
         test: Test,
         /// Whether the key works.
@@ -180,17 +221,6 @@ pub struct ShortcutView {
     pub notice: Option<Notice>,
 }
 
-/// What the row of an option shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OptionView {
-    /// The option.
-    pub spec: &'static OptionSpec,
-    /// What is picked.
-    pub chosen: Vec<Choice>,
-    /// Whether the choices are offered. Only of interest where none may be picked.
-    pub picking: bool,
-}
-
 /// How far the stored settings can be trusted and replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Storage {
@@ -216,39 +246,67 @@ enum ShortcutFault {
 /// What Settings shows and what each action leads to.
 #[derive(Debug)]
 pub struct SettingsModel {
-    services: Vec<ServiceInfo>,
     /// What is in use. While the stored settings are unreadable these are the defaults.
     settings: Settings,
     storage: Storage,
     /// Why the settings in use are not the stored ones.
     not_stored: Option<String>,
     open: bool,
-    recording: bool,
-    /// What came of the last change to the shortcut.
-    shortcut_notice: Option<Notice>,
-    /// `None` while the shortcut works.
-    shortcut_fault: Option<ShortcutFault>,
-    /// Options whose choices are offered although none is picked.
-    picking: BTreeSet<&'static str>,
-    key: Key,
+    pane: Pane,
+    /// The name of the shortcut that is being recorded.
+    recording: Option<String>,
+    /// What came of the last change to a shortcut, and its name.
+    shortcut_notice: Option<(String, Notice)>,
+    /// The shortcuts that do not work.
+    shortcut_faults: BTreeMap<String, ShortcutFault>,
+    /// `None` while no prompt is edited.
+    editing: Option<Editing>,
+    audio: Audio,
+    text: Text,
+    login: Login,
+    /// How many days the owner wants to keep History, while asked whether to delete the rest.
+    shorter_keep: Option<u32>,
 }
 
 impl SettingsModel {
     /// Settings that wait for [`loaded`](Self::loaded).
     #[must_use]
-    pub fn new(services: Vec<ServiceInfo>) -> Self {
+    pub fn new(services: Vec<AudioInfo>) -> Self {
         Self {
-            services,
             settings: Settings::default(),
             storage: Storage::Loading,
             not_stored: None,
             open: false,
-            recording: false,
+            pane: Pane::default(),
+            recording: None,
             shortcut_notice: None,
-            shortcut_fault: None,
-            picking: BTreeSet::new(),
-            key: Key::default(),
+            shortcut_faults: BTreeMap::new(),
+            editing: None,
+            audio: Audio::new(services),
+            text: Text::default(),
+            login: Login::default(),
+            shorter_keep: None,
         }
+    }
+
+    /// Also offers these text providers.
+    #[must_use]
+    pub fn with_text(mut self, services: Vec<TextInfo>) -> Self {
+        self.text.services = services;
+        self
+    }
+
+    /// The part of the window that is shown.
+    #[must_use]
+    pub fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    /// Turns to this part of the window.
+    pub fn show_pane(&mut self, pane: Pane) -> Vec<Effect> {
+        self.pane = pane;
+        self.shorter_keep = None;
+        self.stop_recording()
     }
 
     /// The settings in use; `None` until loading them has succeeded or failed.
@@ -273,15 +331,41 @@ impl SettingsModel {
             Err(error) => Storage::Unreadable(error.to_string()),
         };
         if self.open {
-            self.find_key()
+            self.look_up()
         } else {
             Vec::new()
         }
     }
 
-    /// Takes in that the saved shortcut could not be set.
-    pub fn shortcut_not_set(&mut self, error: &ShortcutError) {
-        self.shortcut_fault = Some(ShortcutFault::NotSet(sentence(error)));
+    /// Takes in that the saved shortcut of this name could not be set. Returns why, as a
+    /// sentence.
+    pub fn shortcut_not_set(&mut self, name: &str, error: &ShortcutError) -> String {
+        let reason = self.explain(error);
+        self.shortcut_faults
+            .insert(name.into(), ShortcutFault::NotSet(reason.clone()));
+        reason
+    }
+
+    /// A shortcut's error as a sentence, with the names the owner knows.
+    fn explain(&self, error: &ShortcutError) -> String {
+        let known = |name: &String| {
+            let prompt = self
+                .settings
+                .prompts
+                .iter()
+                .find(|prompt| prompt.shortcut_name() == *name);
+            prompt.map_or_else(|| name.clone(), |prompt| prompt.title().to_owned())
+        };
+        let all = |names: &[String]| names.iter().map(known).collect();
+        sentence(&match error {
+            ShortcutError::InUse(name) => ShortcutError::InUse(known(name)),
+            ShortcutError::NotReleased(names) => ShortcutError::NotReleased(all(names)),
+            ShortcutError::NotResumed(names) => ShortcutError::NotResumed(all(names)),
+            ShortcutError::Unrecognized
+            | ShortcutError::NeedsModifier
+            | ShortcutError::Refused(_)
+            | ShortcutError::Unavailable(_) => error.clone(),
+        })
     }
 
     /// The window opens, or comes to the front.
@@ -290,40 +374,50 @@ impl SettingsModel {
             return Vec::new();
         }
         self.open = true;
-        // A key still being saved answers by itself.
-        if self.storage == Storage::Loading || self.key.is_saving() {
+        if self.storage == Storage::Loading {
             return Vec::new();
         }
-        self.key.start_afresh();
-        self.find_key()
+        // A key still being saved answers by itself.
+        if !self.audio.key.is_saving() {
+            self.audio.key.start_afresh();
+        }
+        if !self.text.key.is_saving() {
+            self.text.start_afresh();
+        }
+        self.look_up()
+    }
+
+    /// Finds out about both services what is not in the settings.
+    fn look_up(&mut self) -> Vec<Effect> {
+        let mut effects = if self.audio.key.is_saving() {
+            Vec::new()
+        } else {
+            self.find_key()
+        };
+        if let Some(service) = self.text_service().copied()
+            && !self.text.key.is_saving()
+        {
+            effects.extend(self.text.look_up(&service));
+        }
+        effects
     }
 
     /// Takes in what the owner did.
     pub fn act(&mut self, action: Action) -> Vec<Effect> {
         match action {
-            Action::Record => self.record(),
+            Action::ShowPane(pane) => self.show_pane(pane),
+            Action::GotKeyboard => vec![Effect::FindLogin],
+            Action::General(action) => self.act_on_general(action),
+            Action::Login(action) => self.act_on_login(action),
+            Action::Prompt(action) => self.act_on_prompts(action),
+            Action::Audio(action) => self.act_on_audio(action),
+            Action::Text(action) => self.act_on_text(action),
+            Action::DictateWhenOpened(on) => {
+                self.change(|settings| settings.dictate_when_opened = on)
+            }
+            Action::Record => self.record(DICTATION.into()),
             Action::Press { code, modifiers } => self.press(code, modifiers),
             Action::StopRecording => self.stop_recording(),
-            Action::ChooseService(id) => self.choose_service(id),
-            Action::Pick { option, value } => self.pick(option, value),
-            Action::StartPicking(option) => {
-                if self.can_change() {
-                    self.picking.insert(option);
-                }
-                Vec::new()
-            }
-            Action::Unpick { option, value } => {
-                let mut values = self.chosen(option);
-                values.retain(|chosen| *chosen != value);
-                self.set_option(option, &values)
-            }
-            Action::PickNone(option) => self.set_option(option, &[]),
-            Action::EditKey { empty } => {
-                self.key.edit(empty);
-                Vec::new()
-            }
-            Action::TestKey(key) => self.test_key(key),
-            Action::SaveKey(key) => self.save_key(key),
             Action::StartOver => {
                 if let Storage::Unreadable(reason) = &self.storage {
                     self.storage = Storage::Confirming(reason.clone());
@@ -360,38 +454,53 @@ impl SettingsModel {
     pub fn answer(&mut self, answer: Answer) -> Vec<Effect> {
         match answer {
             Answer::ShortcutsPaused(paused) => {
-                self.shortcut_notice = paused.err().map(|error| Notice::Warning(sentence(&error)));
+                let notice = paused
+                    .err()
+                    .map(|error| Notice::Warning(self.explain(&error)));
+                self.shortcut_notice = self.recording.clone().zip(notice);
                 Vec::new()
             }
-            Answer::ShortcutsResumed(Ok(())) => {
-                if let Some(ShortcutFault::NotResumed(_)) = self.shortcut_fault {
-                    self.shortcut_fault = None;
-                }
+            Answer::ShortcutsResumed(resumed) => self.shortcuts_resumed(resumed.err().as_ref()),
+            Answer::ShortcutSet(name, key, result) => self.shortcut_set(name, key, result),
+            Answer::LoginFound(now) => {
+                self.login.found(now);
                 Vec::new()
             }
-            Answer::ShortcutsResumed(Err(error)) => {
-                self.shortcut_fault = Some(ShortcutFault::NotResumed(sentence(&error)));
-                if self.open {
-                    Vec::new()
-                } else {
-                    vec![Effect::Warn(sentence(&error))]
-                }
+            Answer::LoginChanged(result) => {
+                self.login.changed(result);
+                Vec::new()
             }
-            Answer::ShortcutSet(key, result) => self.shortcut_set(key, result),
             Answer::Stored(result) => self.stored(result),
             Answer::KeyFound { account, found } => {
                 if self.account().as_ref() == Some(&account) {
-                    self.key.found(found);
+                    self.audio.key.found(found);
+                } else if let Some(service) = self.text_service().copied()
+                    && text_account(service.id) == account
+                {
+                    return self.text.key_found(&service, found);
                 }
                 Vec::new()
             }
-            Answer::KeySaved(result) => match self.key.saved(result) {
-                Some(trouble) if !self.open => vec![Effect::Warn(trouble)],
-                Some(_) | None => Vec::new(),
-            },
-            Answer::KeyTested { test, result } => {
-                let name = self.service().map_or("The service", |service| service.name);
-                self.key.tested(test, result, name);
+            Answer::KeySaved { account, result } => self.key_saved(&account, result),
+            Answer::TextKeyTested { test, result } => {
+                let name = self
+                    .text_service()
+                    .map_or("The service", |service| service.name);
+                self.text.tested(test, result, name);
+                Vec::new()
+            }
+            Answer::ModelsLoaded { service, result } => {
+                let wanted = self.text_service().map(|service| service.id);
+                if self.open && wanted == Some(service) {
+                    self.text.models_loaded(result);
+                }
+                Vec::new()
+            }
+            Answer::AudioKeyTested { test, result } => {
+                let name = self
+                    .audio_service()
+                    .map_or("The service", |service| service.name);
+                self.audio.key.tested(test, result, name);
                 Vec::new()
             }
         }
@@ -438,32 +547,64 @@ impl SettingsModel {
         Some(Banner { notice, choices })
     }
 
-    /// The shortcut's row.
+    /// Whether opening Micropop starts a dictation.
+    #[must_use]
+    pub fn dictates_when_opened(&self) -> bool {
+        self.settings.dictate_when_opened
+    }
+
+    /// Whether the next key press is recorded.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// The dictation shortcut's row.
     #[must_use]
     pub fn shortcut(&self) -> ShortcutView {
-        let saved = self.settings.shortcuts.get(DICTATION);
-        let text = if self.recording {
+        self.shortcut_view(DICTATION)
+    }
+
+    /// The row of the shortcut with this name.
+    fn shortcut_view(&self, name: &str) -> ShortcutView {
+        let recording = self.recording.as_deref() == Some(name);
+        let text = if recording {
             "Press the new shortcut".into()
         } else {
-            saved
+            self.combination(name)
                 .and_then(|text| shortcuts::parse(text).ok())
                 .map_or_else(|| "None".into(), |key| shortcuts::display(&key))
         };
         ShortcutView {
             text,
-            recording: self.recording,
-            notice: self.shortcut_problem(),
+            recording,
+            notice: self.shortcut_problem(name),
         }
     }
 
+    /// The saved combination of the shortcut with this name.
+    fn combination(&self, name: &str) -> Option<&String> {
+        if name == DICTATION {
+            return self.settings.shortcuts.get(DICTATION);
+        }
+        let prompts = &self.settings.prompts;
+        let prompt = prompts.iter().find(|one| one.shortcut_name() == name)?;
+        prompt.shortcut.as_ref()
+    }
+
     /// One notice for both, as the row has room for one.
-    fn shortcut_problem(&self) -> Option<Notice> {
+    fn shortcut_problem(&self, name: &str) -> Option<Notice> {
+        let notice = self
+            .shortcut_notice
+            .as_ref()
+            .filter(|(about, _)| about == name)
+            .map(|(_, notice)| notice);
         let Some(ShortcutFault::NotSet(fault) | ShortcutFault::NotResumed(fault)) =
-            &self.shortcut_fault
+            self.shortcut_faults.get(name)
         else {
-            return self.shortcut_notice.clone();
+            return notice.cloned();
         };
-        Some(problem(match &self.shortcut_notice {
+        Some(problem(match notice {
             Some(Notice::Error { text, .. } | Notice::Warning(text) | Notice::Info(text)) => {
                 format!("{fault} {text}")
             }
@@ -471,79 +612,20 @@ impl SettingsModel {
         }))
     }
 
-    /// The services to choose from.
-    #[must_use]
-    pub fn services(&self) -> &[ServiceInfo] {
-        &self.services
-    }
-
-    /// The chosen service; `None` if the saved one does not exist.
-    #[must_use]
-    pub fn service(&self) -> Option<&ServiceInfo> {
-        self.services
-            .iter()
-            .find(|service| service.id == self.settings.stt)
-    }
-
-    /// Whether another service can be chosen now. The key of this one may still be on its way.
-    #[must_use]
-    pub fn can_choose_service(&self) -> bool {
-        self.can_change() && !self.key.is_saving()
-    }
-
-    /// The rows of the chosen service's options.
-    #[must_use]
-    pub fn options(&self) -> Vec<OptionView> {
-        let Some(service) = self.service() else {
+    fn key_saved(&mut self, account: &str, result: Result<(), SecretError>) -> Vec<Effect> {
+        let (mut effects, trouble) = if self.account().as_deref() == Some(account) {
+            (Vec::new(), self.audio.key.saved(result))
+        } else if let Some(service) = self.text_service().copied() {
+            self.text.key_saved(&service, result, self.open)
+        } else {
             return Vec::new();
         };
-        let saved = self.saved_options(service.id);
-        service
-            .options
-            .iter()
-            .map(|spec| {
-                let chosen = spec.chosen(&saved);
-                OptionView {
-                    spec,
-                    picking: !chosen.is_empty() || self.picking.contains(spec.id),
-                    chosen,
-                }
-            })
-            .collect()
-    }
-
-    /// The key's row.
-    #[must_use]
-    pub fn key(&self) -> KeyView {
-        self.key.view(self.key_is_usable())
-    }
-
-    /// Keys are not part of the stored settings, so they work even if those are unreadable.
-    fn key_is_usable(&self) -> bool {
-        self.storage != Storage::Loading && self.service().is_some()
-    }
-
-    /// The name the chosen service's key and options are saved under.
-    fn account(&self) -> Option<String> {
-        self.service().map(|service| stt_account(service.id))
-    }
-
-    fn saved_options(&self, service: &str) -> OptionValues {
-        self.settings
-            .options
-            .get(&stt_account(service))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// The usable values of an option of the chosen service.
-    fn chosen(&self, option: &str) -> Vec<&'static str> {
-        self.options()
-            .iter()
-            .filter(|view| view.spec.id == option)
-            .flat_map(|view| &view.chosen)
-            .map(|choice| choice.value)
-            .collect()
+        if let Some(trouble) = trouble
+            && !self.open
+        {
+            effects.push(Effect::Warn(trouble));
+        }
+        effects
     }
 
     /// Changes the settings in use and has them stored, if that changes anything.
@@ -560,28 +642,55 @@ impl SettingsModel {
         }
     }
 
-    fn record(&mut self) -> Vec<Effect> {
-        if self.recording || !self.can_change() {
+    /// Starts recording the shortcut with this name.
+    fn record(&mut self, name: String) -> Vec<Effect> {
+        if self.recording.is_some() || !self.can_change() {
             return Vec::new();
         }
-        self.recording = true;
+        self.recording = Some(name);
         self.shortcut_notice = None;
         vec![Effect::PauseShortcuts]
     }
 
     fn stop_recording(&mut self) -> Vec<Effect> {
-        if !self.recording {
+        if self.recording.take().is_none() {
             return Vec::new();
         }
-        self.recording = false;
         self.shortcut_notice = None;
         vec![Effect::ResumeShortcuts]
     }
 
-    fn press(&mut self, code: u16, modifiers: Modifiers) -> Vec<Effect> {
-        if !self.recording {
+    fn shortcuts_resumed(&mut self, error: Option<&ShortcutError>) -> Vec<Effect> {
+        self.shortcut_faults
+            .retain(|_, fault| !matches!(fault, ShortcutFault::NotResumed(_)));
+        let Some(error) = error else {
             return Vec::new();
+        };
+        let reason = self.explain(error);
+        let names = match error {
+            ShortcutError::NotResumed(names) => names.clone(),
+            ShortcutError::Unrecognized
+            | ShortcutError::NeedsModifier
+            | ShortcutError::InUse(_)
+            | ShortcutError::Refused(_)
+            | ShortcutError::NotReleased(_)
+            | ShortcutError::Unavailable(_) => vec![DICTATION.into()],
+        };
+        for name in names {
+            self.shortcut_faults
+                .insert(name, ShortcutFault::NotResumed(reason.clone()));
         }
+        if self.open {
+            Vec::new()
+        } else {
+            vec![Effect::Warn(reason)]
+        }
+    }
+
+    fn press(&mut self, code: u16, modifiers: Modifiers) -> Vec<Effect> {
+        let Some(name) = self.recording.clone() else {
+            return Vec::new();
+        };
         if code == ESCAPE && modifiers.is_empty() {
             return self.stop_recording();
         }
@@ -589,119 +698,51 @@ impl SettingsModel {
             Ok(key) => {
                 let mut effects = self.stop_recording();
                 // The old one is back first, so that it stays if macOS refuses the new one.
-                effects.push(Effect::SetShortcut(key));
+                effects.push(Effect::SetShortcut(name, key));
                 effects
             }
             Err(error) => {
-                self.shortcut_notice = Some(problem(sentence(&error)));
+                self.shortcut_notice = Some((name, problem(sentence(&error))));
                 Vec::new()
             }
         }
     }
 
-    fn shortcut_set(&mut self, key: HotKey, result: Result<(), ShortcutError>) -> Vec<Effect> {
-        self.shortcut_notice = match result {
-            Ok(()) => None,
-            Err(error @ ShortcutError::NotReleased(_)) => Some(Notice::Warning(format!(
-                "The new shortcut works. {}",
-                sentence(&error)
-            ))),
-            Err(
-                error @ (ShortcutError::Unrecognized
-                | ShortcutError::NeedsModifier
-                | ShortcutError::InUse(_)
-                | ShortcutError::Refused(_)
-                | ShortcutError::NotResumed(_)
-                | ShortcutError::Unavailable(_)),
-            ) => {
-                self.shortcut_notice = Some(problem(format!(
-                    "{} The shortcut was not changed.",
-                    sentence(&error)
-                )));
-                return Vec::new();
-            }
+    fn shortcut_set(
+        &mut self,
+        name: String,
+        key: HotKey,
+        result: Result<(), ShortcutError>,
+    ) -> Vec<Effect> {
+        let reason = result.as_ref().err().map(|error| self.explain(error));
+        let (taken, notice) = match (result, reason) {
+            (Err(ShortcutError::NotReleased(_)), Some(reason)) => (
+                true,
+                Some(Notice::Warning(format!("The new shortcut works. {reason}"))),
+            ),
+            (Err(_), Some(reason)) => (
+                false,
+                Some(problem(format!("{reason} The shortcut was not changed."))),
+            ),
+            (Ok(()) | Err(_), _) => (true, None),
         };
-        self.shortcut_fault = None;
+        self.shortcut_notice = notice.map(|notice| (name.clone(), notice));
+        if !taken {
+            return Vec::new();
+        }
+        self.shortcut_faults.remove(&name);
         self.change(|settings| {
-            settings.shortcuts.insert(DICTATION.into(), key.to_string());
-        })
-    }
-
-    fn choose_service(&mut self, id: &'static str) -> Vec<Effect> {
-        if !self.can_choose_service() {
-            return Vec::new();
-        }
-        let mut effects = self.change(|settings| settings.stt = id.into());
-        if !effects.is_empty() {
-            self.picking.clear();
-            self.key.start_afresh();
-            effects.extend(self.find_key());
-        }
-        effects
-    }
-
-    fn pick(&mut self, option: &'static str, value: &'static str) -> Vec<Effect> {
-        let views = self.options();
-        let Some(view) = views.iter().find(|view| view.spec.id == option) else {
-            return Vec::new();
-        };
-        let mut values = self.chosen(option);
-        match view.spec.kind {
-            OptionKind::One => values = vec![value],
-            OptionKind::UpTo { max, .. } => {
-                if values.len() >= max || values.contains(&value) {
-                    return Vec::new();
-                }
-                values.push(value);
-            }
-        }
-        self.set_option(option, &values)
-    }
-
-    fn set_option(&mut self, option: &'static str, values: &[&str]) -> Vec<Effect> {
-        let Some(account) = self.account() else {
-            return Vec::new();
-        };
-        if values.is_empty() {
-            self.picking.remove(option);
-        }
-        self.change(|settings| {
-            let options = settings.options.entry(account).or_default();
-            if values.is_empty() {
-                options.remove(option);
-            } else {
-                let values = values.iter().map(ToString::to_string).collect();
-                options.insert(option.into(), values);
+            let combination = key.to_string();
+            if name == DICTATION {
+                settings.shortcuts.insert(name, combination);
+            } else if let Some(prompt) = settings
+                .prompts
+                .iter_mut()
+                .find(|prompt| prompt.shortcut_name() == name)
+            {
+                prompt.shortcut = Some(combination);
             }
         })
-    }
-
-    fn find_key(&self) -> Vec<Effect> {
-        self.account()
-            .map(|account| Effect::FindKey { account })
-            .into_iter()
-            .collect()
-    }
-
-    fn test_key(&mut self, typed: ApiKey) -> Vec<Effect> {
-        let Some(service) = self.service().filter(|_| self.key_is_usable()).copied() else {
-            return Vec::new();
-        };
-        let test = self.key.test(typed);
-        test.map(|(test, key)| Effect::TestKey {
-            test,
-            service: service.id,
-            key,
-        })
-        .into_iter()
-        .collect()
-    }
-
-    fn save_key(&mut self, key: ApiKey) -> Vec<Effect> {
-        match self.account().filter(|_| self.key_is_usable()) {
-            Some(account) if self.key.save(&key) => vec![Effect::SaveKey { account, key }],
-            Some(_) | None => Vec::new(),
-        }
     }
 
     fn stored(&mut self, result: Result<(), StoreError>) -> Vec<Effect> {
@@ -730,11 +771,15 @@ impl SettingsModel {
 
     fn close(&mut self) -> Vec<Effect> {
         self.open = false;
-        self.picking.clear();
+        self.audio.picking.clear();
         self.cancel_start_over();
-        let effects = self.stop_recording();
-        self.shortcut_notice = None;
-        self.key.close();
+        // Also stops recording.
+        let effects = self.edit(None);
+        self.audio.key.close();
+        self.text.key.close();
+        self.login.close();
+        self.shorter_keep = None;
+        self.pane = Pane::default();
         effects
     }
 }
@@ -755,7 +800,10 @@ fn sentence(error: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::audio::tests::{pick, with_languages};
     use super::*;
+    use crate::services::ModeText;
+    use crate::services::{Choice, OptionKind, OptionSpec};
 
     const CHOICES: &[Choice] = &[
         choice("en", "English"),
@@ -768,10 +816,16 @@ mod tests {
         label: "Languages",
         kind: OptionKind::UpTo {
             max: 3,
-            empty_label: "Automatic",
+            none: NO_TEXT,
+            together: NO_TEXT,
+            one_at_a_time: NO_TEXT,
         },
         choices: CHOICES,
         help: "Help",
+    };
+    const NO_TEXT: ModeText = ModeText {
+        label: "",
+        help: "",
     };
     const MODEL: OptionSpec = OptionSpec {
         id: "model",
@@ -783,12 +837,12 @@ mod tests {
     const M: u16 = 46;
     const D: u16 = 2;
 
-    const fn choice(value: &'static str, label: &'static str) -> Choice {
+    pub(super) const fn choice(value: &'static str, label: &'static str) -> Choice {
         Choice { value, label }
     }
 
     pub(super) fn unopened() -> SettingsModel {
-        let service = |id, name| ServiceInfo {
+        let service = |id, name| AudioInfo {
             id,
             name,
             options: &[MODEL, LANGUAGES],
@@ -804,7 +858,7 @@ mod tests {
         opened_with(Settings::default(), has_key)
     }
 
-    fn opened_with(settings: Settings, has_key: bool) -> SettingsModel {
+    pub(super) fn opened_with(settings: Settings, has_key: bool) -> SettingsModel {
         let mut model = unopened();
         model.loaded(Ok(settings));
         model.open();
@@ -826,41 +880,6 @@ mod tests {
         model.answer(Answer::KeyFound { account, found });
     }
 
-    fn with_languages(codes: &[&str]) -> Settings {
-        let codes = codes.iter().map(ToString::to_string).collect();
-        let options = OptionValues::from([("languages".into(), codes)]);
-        Settings {
-            options: [("stt.deepgram".to_owned(), options)].into(),
-            ..Settings::default()
-        }
-    }
-
-    fn pick(value: &'static str) -> Action {
-        Action::Pick {
-            option: "languages",
-            value,
-        }
-    }
-
-    fn unpick(value: &'static str) -> Action {
-        Action::Unpick {
-            option: "languages",
-            value,
-        }
-    }
-
-    /// The saved languages of a service in the settings in use.
-    fn saved_languages(model: &SettingsModel, account: &str) -> Vec<String> {
-        model
-            .current()
-            .and_then(|settings| settings.options.get(account)?.get("languages").cloned())
-            .unwrap_or_default()
-    }
-
-    fn languages(model: &SettingsModel) -> OptionView {
-        model.options().remove(1)
-    }
-
     fn press(code: u16, modifiers: Modifiers) -> Action {
         Action::Press { code, modifiers }
     }
@@ -873,7 +892,7 @@ mod tests {
         combination(&model.current().unwrap().shortcuts[DICTATION])
     }
 
-    pub(super) fn text(notice: Option<Notice>) -> String {
+    pub(super) fn said(notice: Option<Notice>) -> String {
         match notice {
             Some(Notice::Error { text, .. } | Notice::Warning(text) | Notice::Info(text)) => text,
             None => String::new(),
@@ -883,112 +902,16 @@ mod tests {
     // Options
 
     #[test]
-    fn a_fourth_language_is_refused() {
-        let mut model = opened(false);
-        for value in ["en", "uk", "de"] {
-            assert_eq!(model.act(pick(value)).len(), 1, "{value} is stored");
-        }
-
-        assert_eq!(model.act(pick("fr")), []);
-
-        assert_eq!(saved_languages(&model, "stt.deepgram"), ["en", "uk", "de"]);
-    }
-
-    #[test]
-    fn removing_the_last_language_returns_to_automatic() {
-        let mut model = opened_with(with_languages(&["en", "uk"]), false);
-        model.act(unpick("en"));
-        assert!(languages(&model).picking);
-
-        let effects = model.act(unpick("uk"));
-
-        assert!(matches!(effects.as_slice(), [Effect::Store(_)]));
-        assert!(!languages(&model).picking);
-        assert_eq!(saved_languages(&model, "stt.deepgram"), [""; 0]);
-    }
-
-    #[test]
-    fn choosing_without_picking_anything_stays_automatic() {
-        let mut model = opened(false);
-
-        assert_eq!(model.act(Action::StartPicking("languages")), []);
-        assert!(languages(&model).picking);
-        assert_eq!(model.current(), Some(&Settings::default()));
-
-        model.act(Action::Close);
-        model.open();
-        assert!(!languages(&model).picking);
-    }
-
-    #[test]
-    fn automatic_takes_back_every_language() {
-        let mut model = opened_with(with_languages(&["en", "uk"]), false);
-        model.act(Action::PickNone("languages"));
-        assert_eq!(saved_languages(&model, "stt.deepgram"), [""; 0]);
-        assert!(!languages(&model).picking);
-    }
-
-    #[test]
-    fn options_are_kept_per_service() {
-        let mut model = opened(false);
-        model.act(pick("en"));
-        model.act(Action::ChooseService("echo"));
-        assert_eq!(languages(&model).chosen, []);
-        model.act(pick("uk"));
-
-        model.act(Action::ChooseService("deepgram"));
-
-        assert_eq!(languages(&model).chosen, [choice("en", "English")]);
-        assert_eq!(saved_languages(&model, "stt.echo"), ["uk"]);
-    }
-
-    #[test]
-    fn a_single_choice_replaces_the_one_before() {
-        let mut model = opened(false);
-        assert_eq!(model.options()[0].chosen, [choice("big", "Big")]);
-        model.act(Action::Pick {
-            option: "model",
-            value: "small",
-        });
-        assert_eq!(model.options()[0].chosen, [choice("small", "Small")]);
-    }
-
-    #[test]
-    fn duplicate_and_unknown_saved_languages_are_not_shown_and_go_with_the_next_change() {
-        let mut model = opened_with(with_languages(&["en", "xx", "en"]), false);
-        assert_eq!(languages(&model).chosen, [choice("en", "English")]);
-
-        model.act(pick("uk"));
-
-        assert_eq!(saved_languages(&model, "stt.deepgram"), ["en", "uk"]);
-    }
-
-    #[test]
-    fn a_saved_service_that_does_not_exist_leaves_the_choice_open() {
-        let settings = Settings {
-            stt: "gone".into(),
-            ..Settings::default()
-        };
-        let mut model = unopened();
-        model.loaded(Ok(settings));
-        assert_eq!(model.open(), []);
-        assert!(model.service().is_none());
-        assert_eq!(model.options(), []);
-        assert!(!model.key().can_edit);
-
-        model.act(Action::ChooseService("echo"));
-
-        assert_eq!(model.current().unwrap().stt, "echo");
-    }
-
-    #[test]
     fn changes_are_stored_at_once_and_repeating_one_stores_nothing() {
         let mut model = opened(false);
         let effects = model.act(pick("en"));
         assert_eq!(effects, [Effect::Store(with_languages(&["en"]))]);
         assert_eq!(model.current(), Some(&with_languages(&["en"])));
         assert_eq!(model.act(pick("en")), []);
-        assert_eq!(model.act(Action::ChooseService("deepgram")), []);
+        assert_eq!(
+            model.act(Action::Audio(AudioAction::Choose("deepgram"))),
+            []
+        );
     }
 
     #[test]
@@ -1013,10 +936,13 @@ mod tests {
         let key = combination("ctrl+KeyD");
         assert_eq!(
             model.act(press(D, Modifiers::CONTROL)),
-            [Effect::ResumeShortcuts, Effect::SetShortcut(key)]
+            [
+                Effect::ResumeShortcuts,
+                Effect::SetShortcut(DICTATION.into(), key)
+            ]
         );
         assert!(!model.shortcut().recording);
-        let effects = model.answer(Answer::ShortcutSet(key, Ok(())));
+        let effects = model.answer(Answer::ShortcutSet(DICTATION.into(), key, Ok(())));
 
         assert!(matches!(effects.as_slice(), [Effect::Store(_)]));
         assert_eq!(saved_shortcut(&model), key);
@@ -1035,11 +961,15 @@ mod tests {
             model.act(Action::Record);
             model.act(press(D, Modifiers::CONTROL));
 
-            let effects = model.answer(Answer::ShortcutSet(combination("ctrl+KeyD"), Err(error)));
+            let effects = model.answer(Answer::ShortcutSet(
+                DICTATION.into(),
+                combination("ctrl+KeyD"),
+                Err(error),
+            ));
 
             assert_eq!(effects, []);
             assert_eq!(saved_shortcut(&model), combination("ctrl+shift+KeyM"));
-            assert!(text(model.shortcut().notice).contains("not changed"));
+            assert!(said(model.shortcut().notice).contains("not changed"));
         }
     }
 
@@ -1051,11 +981,11 @@ mod tests {
         let key = combination("ctrl+KeyD");
         let error = ShortcutError::NotReleased(vec![DICTATION.into()]);
 
-        let effects = model.answer(Answer::ShortcutSet(key, Err(error)));
+        let effects = model.answer(Answer::ShortcutSet(DICTATION.into(), key, Err(error)));
 
         assert!(matches!(effects.as_slice(), [Effect::Store(_)]));
         assert_eq!(saved_shortcut(&model), key);
-        let notice = text(model.shortcut().notice);
+        let notice = said(model.shortcut().notice);
         assert!(notice.contains("new shortcut works") && notice.contains("did not release"));
     }
 
@@ -1070,7 +1000,7 @@ mod tests {
             model.act(Action::Record);
             assert_eq!(model.act(press), []);
             assert!(model.shortcut().recording);
-            assert!(text(model.shortcut().notice).contains(reason));
+            assert!(said(model.shortcut().notice).contains(reason));
         }
     }
 
@@ -1104,12 +1034,16 @@ mod tests {
         model.act(Action::Record);
         model.act(Action::StopRecording);
         assert_eq!(model.answer(Answer::ShortcutsResumed(lost())), []);
-        assert!(text(model.shortcut().notice).contains("Could not restore"));
+        assert!(said(model.shortcut().notice).contains("Could not restore"));
 
         // A refusal of the new one must not hide that the old one is gone.
         let refused = Err(ShortcutError::Refused("taken".into()));
-        model.answer(Answer::ShortcutSet(combination("ctrl+KeyD"), refused));
-        let notice = text(model.shortcut().notice);
+        model.answer(Answer::ShortcutSet(
+            DICTATION.into(),
+            combination("ctrl+KeyD"),
+            refused,
+        ));
+        let notice = said(model.shortcut().notice);
         assert!(notice.contains("Could not restore") && notice.contains("taken"));
 
         model.act(Action::Close);
@@ -1121,8 +1055,8 @@ mod tests {
     fn a_shortcut_that_does_not_work_is_shown_until_one_does() {
         let mut model = unopened();
         model.loaded(Ok(Settings::default()));
-        model.shortcut_not_set(&ShortcutError::Refused("taken".into()));
-        let shown = |model: &SettingsModel| text(model.shortcut().notice);
+        model.shortcut_not_set(DICTATION, &ShortcutError::Refused("taken".into()));
+        let shown = |model: &SettingsModel| said(model.shortcut().notice);
 
         // Neither the window nor recording brings a shortcut back that was never set.
         for _ in 0..2 {
@@ -1136,7 +1070,11 @@ mod tests {
             model.act(Action::Close);
         }
 
-        model.answer(Answer::ShortcutSet(combination("ctrl+KeyD"), Ok(())));
+        model.answer(Answer::ShortcutSet(
+            DICTATION.into(),
+            combination("ctrl+KeyD"),
+            Ok(()),
+        ));
         assert_eq!(shown(&model), "");
     }
 
@@ -1149,7 +1087,7 @@ mod tests {
         model.answer(Answer::ShortcutsResumed(lost));
 
         model.open();
-        assert!(text(model.shortcut().notice).contains("Could not restore"));
+        assert!(said(model.shortcut().notice).contains("Could not restore"));
 
         model.act(Action::Record);
         model.act(Action::StopRecording);
@@ -1185,13 +1123,13 @@ mod tests {
     #[test]
     fn unreadable_settings_are_never_overwritten_without_a_confirmation() {
         let mut model = unreadable();
-        assert!(text(model.banner().map(|banner| banner.notice)).contains("left as they are"));
+        assert!(said(model.banner().map(|banner| banner.notice)).contains("left as they are"));
 
         for action in [
             Action::Record,
             pick("en"),
-            Action::PickNone("languages"),
-            Action::ChooseService("echo"),
+            Action::Audio(AudioAction::PickNone("languages")),
+            Action::Audio(AudioAction::Choose("echo")),
             Action::ConfirmStartOver,
             Action::StartOver,
             Action::CancelStartOver,
@@ -1230,7 +1168,7 @@ mod tests {
 
         model.answer(Answer::Stored(Err(StoreError::UnknownVersion)));
 
-        assert!(text(model.banner().map(|banner| banner.notice)).contains("different version"));
+        assert!(said(model.banner().map(|banner| banner.notice)).contains("different version"));
         assert!(matches!(
             model.act(pick("en")).as_slice(),
             [Effect::Store(_)]
@@ -1242,7 +1180,7 @@ mod tests {
         let mut model = opened(false);
         model.act(pick("en"));
         assert_eq!(model.answer(Answer::Stored(Err(StoreError::Settings))), []);
-        assert!(text(model.banner().map(|banner| banner.notice)).contains("not saved"));
+        assert!(said(model.banner().map(|banner| banner.notice)).contains("not saved"));
 
         model.act(pick("uk"));
         model.answer(Answer::Stored(Ok(())));
