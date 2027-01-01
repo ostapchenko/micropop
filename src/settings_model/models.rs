@@ -36,12 +36,11 @@ pub struct ModelsView {
     pub placeholder: String,
     /// How far the list of models is.
     pub list: ModelList,
-    /// What is expected of the owner, or going on.
+    /// What is expected of the owner, or going on, or else what to know before choosing. Empty
+    /// if nothing is needed.
     pub hint: String,
     /// What is wrong, or still missing.
     pub notice: Option<Notice>,
-    /// What to know before choosing; empty if nothing is needed.
-    pub help: &'static str,
 }
 
 /// How far the list of models is.
@@ -92,7 +91,7 @@ impl Models {
     }
 
     /// The row. Without a model, `fallback` says which one is used. `name` is the provider's on
-    /// screen, and `key` the one it needs for the list.
+    /// screen, `key` the one it needs for the list, and `help` what to know before choosing.
     pub(super) fn view(
         &self,
         provider: Provider,
@@ -100,6 +99,7 @@ impl Models {
         key: &Key,
         model: &str,
         fallback: Option<String>,
+        help: &str,
     ) -> ModelsView {
         let (list, hint, notice) = match self {
             Self::Unknown if key.is_looking() => (
@@ -119,18 +119,14 @@ impl Models {
             ),
             Self::Loaded(models) if models.is_empty() => (
                 ModelList::Unavailable,
-                "Install a model, then try again.".into(),
+                format!("Install a model, then try again. {help}"),
                 Some(Notice::Warning(format!("{name} has no models yet."))),
             ),
             Self::Loaded(models) => {
-                let count = match models.len() {
-                    1 => "1 model".to_owned(),
-                    count => format!("{count} models"),
-                };
                 let missing = model.is_empty() && fallback.is_none();
                 (
                     ModelList::Ready(models.clone()),
-                    format!("{count} to pick from. Type to search."),
+                    help.into(),
                     missing
                         .then(|| Notice::Warning(format!("Choose a model to start using {name}."))),
                 )
@@ -150,7 +146,6 @@ impl Models {
             list,
             hint,
             notice,
-            help: "",
         }
     }
 }
@@ -182,16 +177,6 @@ pub fn best(matches: &[&String], typed: &str) -> Option<usize> {
     }
     let whole = |model: &&String| model.eq_ignore_ascii_case(typed);
     Some(matches.iter().position(whole).unwrap_or(0))
-}
-
-/// What is said while the owner searches the models and this many of them match.
-#[must_use]
-pub fn search_hint(matches: usize, models: usize) -> String {
-    match matches {
-        0 => "No model matches. Press Return to use this name anyway.".into(),
-        1 => format!("1 of {models} models matches."),
-        some => format!("{some} of {models} models match."),
-    }
 }
 
 /// The model a search ends with if none was picked: the one with exactly this name, or the name

@@ -249,9 +249,8 @@ impl SettingsModel {
         let provider = Provider::Audio(service.id);
         let model = self.settings.model(&provider.account()).unwrap_or_default();
         let (models, key) = (&self.audio.models, &self.audio.key);
-        let mut view = models.view(provider, service.name, key, model, Some(fallback));
-        view.help = service.models_help;
-        Some(view)
+        let (name, help) = (service.name, service.models_help);
+        Some(models.view(provider, name, key, model, Some(fallback), help))
     }
 
     /// Takes in whether there is a key, and asks for the models with it.

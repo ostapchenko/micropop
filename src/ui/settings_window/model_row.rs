@@ -27,7 +27,6 @@ pub(super) struct ModelRow {
     retry: ActionButton,
     reload: Action,
     notice: NoticeView,
-    help: Label,
 }
 
 impl ModelRow {
@@ -41,7 +40,6 @@ impl ModelRow {
         let spinner = Spinner::new(mtm, "Loading the models");
         let retry = ActionButton::push(mtm, send);
         let notice = notice(mtm);
-        let help = hint(mtm, "");
         let model_hint = hint(mtm, "");
         model_hint.view().setHidden(false);
         let send = Rc::clone(send);
@@ -62,7 +60,6 @@ impl ModelRow {
                 ),
                 notice.view(),
                 &hint_view,
-                help.view(),
             ],
         );
         Self {
@@ -72,7 +69,6 @@ impl ModelRow {
             retry,
             reload,
             notice,
-            help,
         }
     }
 
@@ -91,7 +87,6 @@ impl ModelRow {
         self.retry
             .set((models.list == ModelList::Unavailable).then(again));
         self.notice.set(models.notice.as_ref());
-        self.help.set_or_hide(models.help);
         self.model.render(models, can_change);
     }
 }

@@ -150,8 +150,8 @@ impl AudioService for Deepgram {
     }
 
     fn models_help(&self) -> &'static str {
-        "Nova-3 knows every language below. Most of the others know only English, and none but \
-         Nova-3 Medical can mix: they use the first of your languages, or English."
+        "Suggested: nova-3, for every language below. Most others know only English. Only nova-3 \
+         and nova-3-medical mix languages; the rest use your first one, or English."
     }
 
     fn models(&self, key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {

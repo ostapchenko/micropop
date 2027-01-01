@@ -119,6 +119,9 @@ pub trait TextService: Send + Sync {
     /// The model used until another is chosen; `None` if there is no sensible one.
     fn default_model(&self) -> Option<&'static str>;
 
+    /// Which models to choose for what.
+    fn models_help(&self) -> &'static str;
+
     /// What Settings explains about it; empty if nothing.
     fn help(&self) -> &'static str;
 

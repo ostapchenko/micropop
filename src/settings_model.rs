@@ -35,7 +35,7 @@ pub use audio::{AudioAction, AudioInfo, OptionView};
 pub use general::{GeneralAction, GeneralView, KEEP_CHOICES, THEMES};
 pub use key::{KeyView, Test, TestFailure, TestedKey};
 pub use login::{LoginAction, LoginView};
-pub use models::{ModelList, ModelsView, Provider, best, found, matching, search_hint};
+pub use models::{ModelList, ModelsView, Provider, best, found, matching};
 pub use own_model::{Feature, OwnModelAction, OwnModelView};
 pub use permissions::{Permission, PermissionView};
 pub use prompts::{Editor, PromptAction, PromptRow};

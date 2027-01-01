@@ -18,6 +18,8 @@ pub struct TextInfo {
     pub needs_key: bool,
     /// The model used until another is chosen.
     pub default_model: Option<&'static str>,
+    /// What to know before choosing a model.
+    pub models_help: &'static str,
     /// An explanation; empty if none is needed.
     pub help: &'static str,
 }
@@ -40,6 +42,7 @@ impl From<&dyn TextService> for TextInfo {
             name: service.name(),
             needs_key: service.needs_key(),
             default_model: service.default_model(),
+            models_help: service.models_help(),
             help: service.help(),
         }
     }
@@ -157,10 +160,12 @@ impl Text {
         fallback: Option<String>,
         usable: bool,
     ) -> TextView {
-        let (provider, name) = (service.provider(), service.name);
+        let (provider, name, help) = (service.provider(), service.name, service.models_help);
         TextView {
             key: service.needs_key.then(|| self.key.view(usable)),
-            models: self.models.view(provider, name, &self.key, model, fallback),
+            models: self
+                .models
+                .view(provider, name, &self.key, model, fallback, help),
             help: service.help,
         }
     }
@@ -269,6 +274,7 @@ mod tests {
                 name: id,
                 needs_key,
                 default_model,
+                models_help: "Small is quick.",
                 help: "",
             },
         );
@@ -310,7 +316,7 @@ mod tests {
             ModelList::Ready(vec!["a".into(), "b".into()])
         );
         assert!(
-            text.models.hint.contains("2 models"),
+            text.models.hint == "Small is quick.",
             "{}",
             text.models.hint
         );

@@ -74,6 +74,10 @@ impl TextService for Claude {
         Some(ai::CLAUDE_MODEL)
     }
 
+    fn models_help(&self) -> &'static str {
+        ai::CLAUDE_SUGGESTED
+    }
+
     fn help(&self) -> &'static str {
         ""
     }
@@ -151,8 +155,12 @@ impl TextService for OpenAi {
         Some(ai::OPENAI_MODEL)
     }
 
+    fn models_help(&self) -> &'static str {
+        ai::OPENAI_SUGGESTED
+    }
+
     fn help(&self) -> &'static str {
-        "The list also has models that cannot answer prompts."
+        ""
     }
 
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>> {
@@ -228,6 +236,10 @@ impl TextService for Ollama {
 
     fn default_model(&self) -> Option<&'static str> {
         None
+    }
+
+    fn models_help(&self) -> &'static str {
+        ai::OLLAMA_SUGGESTED
     }
 
     fn help(&self) -> &'static str {

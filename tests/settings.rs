@@ -97,6 +97,7 @@ const fn text_service(id: &'static str, name: &'static str, needs_key: bool) -> 
         name,
         needs_key,
         default_model: Some("best"),
+        models_help: "Best is best.",
         help: "",
     }
 }
@@ -477,7 +478,6 @@ fn the_models_of_an_audio_provider_can_be_searched(mtm: MainThreadMarker) {
     settings.render();
     let model = field_named::<NSComboBox>(&settings, "Model");
     assert!(settings.shows("Loading the list of models from Second…"));
-    assert!(settings.shows("Quick is for everyone."));
 
     settings.model.answer(Answer::ModelsLoaded {
         provider: Provider::Audio("second"),
@@ -485,7 +485,7 @@ fn the_models_of_an_audio_provider_can_be_searched(mtm: MainThreadMarker) {
     });
     settings.render();
     type_into(&settings, &model, "med");
-    assert!(settings.shows("1 of 3 models matches."));
+    assert!(settings.shows("Quick is for everyone."));
     do_command(&settings, sel!(insertNewline:));
     let medical = Action::Audio(AudioAction::SetModel("quick-medical".into()));
     assert_eq!(settings.settle(), [medical]);
@@ -777,7 +777,6 @@ fn a_feature_can_have_a_model_of_its_own(mtm: MainThreadMarker) {
     });
     settings.render();
     assert_eq!(model_field(&settings), 1);
-    assert!(settings.shows("1 model to pick from. Type to search."));
     let common = own(OwnModelAction::UseCommon);
     let chosen = settings.choose("Provider and model", "Same as in Text");
     assert_eq!(chosen, [common]);
@@ -1101,7 +1100,6 @@ fn typing_searches_the_models_and_return_takes_the_highlighted_one(mtm: MainThre
     assert_eq!(settings.settle(), [], "a search is no model");
     assert_eq!(suggested(mtm), listed(&["sonnet-5", "sonnet-4"], 0));
     assert_eq!(field.stringValue().to_string(), "SON");
-    assert!(settings.shows("2 of 3 models match"));
 
     do_command(&settings, sel!(moveDown:));
     do_command(&settings, sel!(moveDown:));
@@ -1111,7 +1109,7 @@ fn typing_searches_the_models_and_return_takes_the_highlighted_one(mtm: MainThre
     do_command(&settings, sel!(insertNewline:));
     assert_eq!(settings.settle(), [set_model("sonnet-4")]);
     assert_eq!(field.stringValue().to_string(), "sonnet-4");
-    assert!(settings.shows("3 models to pick from"));
+    assert!(settings.shows("Best is best."));
     assert_eq!(suggested(mtm), listed(&[], -1));
 }
 
@@ -1250,7 +1248,7 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
         result: Ok(vec!["one".into(), "two".into()]),
     });
     settings.render();
-    assert!(settings.shows("2 models to pick from"));
+    assert!(settings.shows("Best is best."));
     assert!(fields(&settings)[0].downcast_ref::<NSComboBox>().is_some());
     assert!(settings.find_button("Try Again").is_none());
 }

@@ -217,6 +217,7 @@ mod tests {
             name,
             needs_key,
             default_model,
+            models_help: "",
             help: "",
         };
         let mut model = unopened().with_text(vec![

@@ -12,13 +12,15 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRect, NSString};
 
-use crate::settings_model::{ModelList, ModelsView, Provider, best, found, matching, search_hint};
+use crate::settings_model::{ModelList, ModelsView, Provider, best, found, matching};
 use crate::ui::components::label::Label;
 use crate::ui::components::name;
 use crate::ui::components::suggestions::Suggestions;
 
 /// The part at the right end of a combo box that is its button.
 const BUTTON_WIDTH: f64 = 24.0;
+/// Said while a search finds nothing.
+const NO_MATCH: &str = "No model matches. Press Return to use this name anyway.";
 
 define_class!(
     // SAFETY: NSComboBox puts no requirements on subclasses that only handle a click, and Combo
@@ -58,6 +60,8 @@ pub(super) struct Ivars {
     /// In place of the combo box while there is nothing to search.
     plain: Retained<NSTextField>,
     hint: Label,
+    /// What the hint says unless a search finds nothing.
+    advice: RefCell<String>,
     suggestions: Retained<Suggestions>,
     /// Every model there is to pick from.
     models: RefCell<Vec<String>>,
@@ -121,7 +125,7 @@ define_class!(
 );
 
 impl ModelField {
-    /// The field, which says in `hint` how a search goes.
+    /// The field, which says in `hint` if a search finds nothing.
     pub(super) fn new(
         mtm: MainThreadMarker,
         hint: Label,
@@ -154,6 +158,7 @@ impl ModelField {
             combo: combo.clone(),
             plain: plain.clone(),
             hint,
+            advice: RefCell::default(),
             suggestions: Suggestions::new(mtm, on_pick),
             models: RefCell::default(),
             provider: Cell::new(None),
@@ -202,6 +207,7 @@ impl ModelField {
             }
         }
         ivars.chosen.replace(shown.model.clone());
+        ivars.advice.replace(shown.hint.clone());
         if ivars.typing.get() {
             return;
         }
@@ -211,7 +217,7 @@ impl ModelField {
             }
             field.setPlaceholderString(Some(&NSString::from_str(&shown.placeholder)));
         }
-        ivars.hint.set(&shown.hint);
+        ivars.hint.set_or_hide(&shown.hint);
     }
 
     /// What is in the visible field.
@@ -233,11 +239,11 @@ impl ModelField {
             return;
         }
         let matches = matching(&models, &typed);
-        let hint = search_hint(matches.len(), models.len());
-        ivars.hint.set(&hint);
         if matches.is_empty() {
+            ivars.hint.set_or_hide(NO_MATCH);
             ivars.suggestions.close();
         } else {
+            ivars.hint.set_or_hide(&ivars.advice.borrow());
             self.open(&matches, best(&matches, &typed));
         }
     }
