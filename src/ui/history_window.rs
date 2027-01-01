@@ -8,23 +8,25 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSBorderType, NSColor,
-    NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSLayoutConstraint,
-    NSLineBreakMode, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView,
-    NSStackViewGravity, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTextField, NSTextView, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSControlTextEditingDelegate, NSEvent, NSEventType, NSLayoutConstraint,
+    NSLineBreakMode, NSStackView, NSStackViewGravity, NSTableCellView, NSTableColumn, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTextView, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
     NSRect, NSSize, NSString, NSTimeZone, ns_string,
 };
 
-use super::controls::{ComputedButton, Target};
-use super::logo;
-use super::notice::NoticeView;
-use super::text_box::selected_text;
-use super::{column, line, name, present};
+use super::components::button::{Button, Face};
+use super::components::field::TextArea;
+use super::components::label::Label;
+use super::components::layout::{add_trailing, bordered_scrolling, column, line};
+use super::components::notice::NoticeView;
+use super::components::tabs::Tabs;
+use super::components::text_box::selected_text;
+use super::components::{logo, name};
+use super::present;
 use crate::history_model::{Action, Contents, Tab, View, format_time, label, neighbors, preview};
 use crate::keyboard::is_command_key;
 use crate::notice::Notice;
@@ -37,7 +39,7 @@ const ROW_HEIGHT: f64 = 24.0;
 /// Titles and widths. The last column takes what is left.
 const COLUMNS: [(&str, f64); 3] = [("Time", 130.0), ("Status", 150.0), ("Text", 200.0)];
 
-const TABS: [(Tab, &str); 4] = [
+static TABS: [(Tab, &str); 4] = [
     (Tab::All, "All"),
     (Tab::Dictations, "Dictations"),
     (Tab::Prompts, "Prompts"),
@@ -248,6 +250,90 @@ impl Delegate {
     }
 }
 
+/// The buttons, each about what is shown when it is clicked.
+struct Buttons {
+    newer: Button,
+    older: Button,
+    clear: Button,
+    open: Button,
+    copy: Button,
+    delete: Button,
+    cancel: Button,
+    confirm: Button,
+}
+
+impl Buttons {
+    fn new(mtm: MainThreadMarker, shown: &Rc<Cell<Shown>>, send: &Send) -> Self {
+        let button = |face, label, action: fn(Shown) -> Option<Action>| {
+            let (shown, send) = (Rc::clone(shown), Rc::clone(send));
+            let button = Button::new(mtm, move || {
+                let Some(action) = action(shown.get()) else {
+                    return;
+                };
+                send(action);
+            })
+            .with(face);
+            name(button.view(), label);
+            button
+        };
+
+        let newer = button(
+            Face::new("Newer", "chevron.left"),
+            "Newer entries",
+            |shown| shown.newer.map(Action::ShowPage),
+        );
+        let older = button(
+            Face::new("Older", "chevron.right"),
+            "Older entries",
+            |shown| shown.older.map(Action::ShowPage),
+        )
+        .icon_last();
+        let clear = button(
+            Face::danger("Clear All…", "trash"),
+            "Delete all entries",
+            |_| Some(Action::AskToClear),
+        );
+        let open = button(
+            Face::new("Open", "arrow.up.forward.square"),
+            "Go on with this prompt",
+            |shown| shown.entry.map(Action::Open),
+        );
+        let copy = button(
+            Face::new("Copy", "doc.on.doc"),
+            "Copy the full text",
+            |shown| shown.entry.map(Action::Copy),
+        );
+        let delete = button(
+            Face::danger("Delete", "trash"),
+            "Delete this entry",
+            |shown| shown.entry.map(Action::Delete),
+        );
+        let cancel = button(
+            Face::new("Cancel", "xmark"),
+            "Cancel, delete nothing",
+            |_| Some(Action::CancelClear),
+        );
+        // Return cancels.
+        cancel.view().setKeyEquivalent(ns_string!("\r"));
+        let confirm = button(
+            Face::danger("Delete All", "trash"),
+            "Delete all entries now",
+            |_| Some(Action::ConfirmClear),
+        );
+
+        Self {
+            newer,
+            older,
+            clear,
+            open,
+            copy,
+            delete,
+            cancel,
+            confirm,
+        }
+    }
+}
+
 /// The History window.
 pub struct HistoryWindow {
     window: Retained<KeyWindow>,
@@ -255,25 +341,20 @@ pub struct HistoryWindow {
     unreadable: NoticeView,
     /// What went wrong with the last thing the owner did.
     notice: NoticeView,
-    tabs: Tabs,
+    tabs: Tabs<Tab>,
     question: Retained<NSStackView>,
     warning: NoticeView,
-    cancel: ComputedButton,
+    buttons: Buttons,
     /// Shown instead of the entries when there are none.
-    message: Retained<NSTextField>,
+    message: Label,
     /// The table and everything below it.
     entries: Retained<NSStackView>,
     table: Retained<NSTableView>,
-    page: Retained<NSTextField>,
-    newer: ComputedButton,
-    older: ComputedButton,
-    open: ComputedButton,
-    text: Retained<NSTextView>,
+    page: Label,
+    text: TextArea,
     shown: Rc<Cell<Shown>>,
     // The window and the table hold it weakly.
     delegate: Retained<Delegate>,
-    /// The buttons that never change, which have to stay alive to work.
-    _buttons: [ComputedButton; 4],
 }
 
 impl HistoryWindow {
@@ -285,89 +366,47 @@ impl HistoryWindow {
     pub fn new(mtm: MainThreadMarker, on_action: impl Fn(Action) + 'static) -> Self {
         let send: Send = Rc::new(on_action);
         let shown = Rc::<Cell<Shown>>::default();
-        let button = |title, label, action: fn(Shown) -> Option<Action>| {
-            let (shown, send) = (Rc::clone(&shown), Rc::clone(&send));
-            let button = ComputedButton::new(mtm, title, move || {
-                let Some(action) = action(shown.get()) else {
-                    return;
-                };
-                let event = NSApplication::sharedApplication(mtm).currentEvent();
-                let repeated = event.is_some_and(|event| is_repeat(&event));
-                // By the second click, Delete is already about the next entry.
-                if !(repeated && matches!(action, Action::Delete(_))) {
-                    send(action);
-                }
-            });
-            name(button.view(), label);
-            button
-        };
-
+        let buttons = Buttons::new(mtm, &shown, &send);
         let delegate = Delegate::new(mtm, Rc::clone(&send));
         let table = table(mtm, &delegate);
-        let table_view = NSScrollView::new(mtm);
-        table_view.setDocumentView(Some(&table));
-        table_view.setHasVerticalScroller(true);
-        let (text_view, text) = full_text(mtm);
-        for scroll in [&table_view, &text_view] {
-            scroll.setBorderType(NSBorderType::BezelBorder);
-        }
+        let table_view = bordered_scrolling(mtm, &table);
+        let text = TextArea::reading(mtm, "Full text");
 
-        let newer = button("Newer", "Newer entries", |shown| {
-            shown.newer.map(Action::ShowPage)
-        });
-        let older = button("Older", "Older entries", |shown| {
-            shown.older.map(Action::ShowPage)
-        });
-        let clear = button("Clear All…", "Delete all entries", |_| {
-            Some(Action::AskToClear)
-        });
-        let open = button("Open", "Go on with this prompt", |shown| {
-            shown.entry.map(Action::Open)
-        });
-        let copy = button("Copy", "Copy the full text", |shown| {
-            shown.entry.map(Action::Copy)
-        });
-        let delete = button("Delete", "Delete this entry", |shown| {
-            shown.entry.map(Action::Delete)
-        });
-        let cancel = button("Cancel", "Cancel, delete nothing", |_| {
-            Some(Action::CancelClear)
-        });
-        // Return cancels.
-        cancel.view().setKeyEquivalent(ns_string!("\r"));
-        let confirm = button("Delete All", "Delete all entries now", |_| {
-            Some(Action::ConfirmClear)
-        });
-
-        let page = NSTextField::labelWithString(ns_string!(""), mtm);
-        let paging = line(mtm, &[newer.view(), &page, older.view()]);
-        trailing(&paging, &[&clear]);
+        let page = Label::new(mtm, "");
+        let paging = line(
+            mtm,
+            &[buttons.newer.view(), page.view(), buttons.older.view()],
+        );
+        add_trailing(&paging, &[buttons.clear.view()]);
         // Apart, so that one is not clicked for the other.
         // Open comes and goes, and so is last, where it moves nothing.
-        let actions = line(mtm, &[copy.view(), open.view()]);
-        trailing(&actions, &[&delete]);
-        let entries = wide_column(mtm, &[&table_view, &paging, &text_view, &actions]);
-        share_height(&table_view, &text_view);
+        let actions = line(mtm, &[buttons.copy.view(), buttons.open.view()]);
+        add_trailing(&actions, &[buttons.delete.view()]);
+        let entries = wide_column(mtm, &[&table_view, &paging, text.view(), &actions]);
+        share_height(&table_view, text.view());
 
         let [unreadable, notice, warning] = [(); 3].map(|()| NoticeView::new(mtm, |_| {}));
         let question = line(mtm, &[warning.view()]);
-        trailing(&question, &[&cancel, &confirm]);
-        let message = NSTextField::labelWithString(ns_string!(""), mtm);
-        message.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        add_trailing(&question, &[buttons.cancel.view(), buttons.confirm.view()]);
+        let message = Label::minor(mtm);
 
-        let tabs = Tabs::new(mtm, &send);
+        let tabs = Tabs::new(mtm, "Part of History", &TABS, {
+            let send = Rc::clone(&send);
+            move |tab| send(Action::ShowTab(tab))
+        });
+        let head = head(mtm, &tabs);
         let problems = [unreadable.view(), notice.view()];
-        let rows: [&NSView; 5] = [tabs.view(), problems[0], problems[1], &question, &entries];
+        let rows: [&NSView; 5] = [&head, problems[0], problems[1], &question, &entries];
         let content = wide_column(mtm, &rows);
         let window = KeyWindow::new(
             mtm,
             WindowIvars {
                 shown: Rc::clone(&shown),
-                text: text.clone(),
+                text: text.text().clone(),
                 send,
             },
         );
-        set_up_window(&window, &content, &message, &delegate);
+        set_up_window(&window, &content, message.view(), &delegate);
         window.setInitialFirstResponder(Some(&table));
 
         Self {
@@ -377,18 +416,14 @@ impl HistoryWindow {
             tabs,
             question,
             warning,
-            cancel,
+            buttons,
             message,
             entries,
             table,
             page,
-            newer,
-            older,
-            open,
             text,
             shown,
             delegate,
-            _buttons: [clear, copy, delete, confirm],
         }
     }
 
@@ -418,21 +453,20 @@ impl HistoryWindow {
                 shown.entry = *selected;
                 (shown.newer, shown.older) = neighbors(page);
                 let label = format!("Page {} of {}", page.page + 1, page.pages);
-                self.page.setStringValue(&NSString::from_str(&label));
+                self.page.set(&label);
                 let empty = page.entries.is_empty();
                 (&page.entries, if empty { words.empty } else { "" }, None)
             }
         };
         self.render_entries(entries, shown.entry, view.tab());
         let is_prompting = matches!(shown.entry, Some(EntryId::Prompting(_)));
-        self.open.view().setHidden(!is_prompting);
+        self.buttons.open.view().setHidden(!is_prompting);
         self.unreadable.set(unreadable);
         self.notice.set(view.notice.as_ref());
-        self.message.setStringValue(&NSString::from_str(message));
-        self.message.setHidden(message.is_empty());
+        self.message.set_or_hide(message);
         self.entries.setHidden(shown.entry.is_none());
-        self.newer.view().setEnabled(shown.newer.is_some());
-        self.older.view().setEnabled(shown.older.is_some());
+        self.buttons.newer.view().setEnabled(shown.newer.is_some());
+        self.buttons.older.view().setEnabled(shown.older.is_some());
 
         self.question.setHidden(!shown.asks_to_clear);
         let before = self.shown.replace(shown);
@@ -441,7 +475,8 @@ impl HistoryWindow {
             self.window.makeFirstResponder(Some(&self.table));
         }
         if shown.asks_to_clear && !before.asks_to_clear {
-            self.window.makeFirstResponder(Some(self.cancel.view()));
+            self.window
+                .makeFirstResponder(Some(self.buttons.cancel.view()));
         } else if before.asks_to_clear && !shown.asks_to_clear {
             self.window.makeFirstResponder(Some(&self.table));
         }
@@ -480,67 +515,23 @@ impl HistoryWindow {
         ivars.quiet.set(false);
 
         let entry = place.and_then(|place| entries.get(place));
-        let text = NSString::from_str(entry.map_or("", |entry| &entry.text));
+        let text = entry.map_or("", |entry| &entry.text);
+        let view = self.text.text();
         // The same text again must not take away what is selected in it.
-        if self.shown.get().entry != selected || !self.text.string().isEqualToString(&text) {
-            self.text.setString(&text);
-            self.text.setSelectedRange(NSRange::new(0, 0));
-            self.text.scrollRangeToVisible(NSRange::new(0, 0));
+        if self.shown.get().entry != selected || view.string().to_string() != text {
+            self.text.set(text);
+            view.setSelectedRange(NSRange::new(0, 0));
+            view.scrollRangeToVisible(NSRange::new(0, 0));
         }
     }
 }
 
-/// The switch between the parts of History.
-struct Tabs {
-    view: Retained<NSSegmentedControl>,
-    row: Retained<NSStackView>,
-    _target: Retained<Target>,
-}
-
-impl Tabs {
-    fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let titles = TABS.map(|(_, title)| NSString::from_str(title));
-        // SAFETY: there is no target or action yet, so nothing is required of them.
-        let view = unsafe {
-            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_retained_slice(&titles),
-                NSSegmentSwitchTracking::SelectOne,
-                None,
-                None,
-                mtm,
-            )
-        };
-        name(&view, "Part of History");
-        let target = Target::of(mtm, &view, {
-            // The target belongs to this value, not to the view, so nothing refers in a circle.
-            let (view, send) = (view.clone(), Rc::clone(send));
-            move || {
-                let place = usize::try_from(view.selectedSegment()).ok();
-                if let Some((tab, _)) = place.and_then(|place| TABS.get(place)) {
-                    send(Action::ShowTab(*tab));
-                }
-            }
-        });
-        let heading = logo::caption(mtm, "History");
-        let row = line(mtm, &[&logo::tile(mtm, logo::LARGE_SIDE), &heading]);
-        row.addView_inGravity(&view, NSStackViewGravity::Center);
-        Self {
-            view,
-            row,
-            _target: target,
-        }
-    }
-
-    fn select(&self, tab: Tab) {
-        let place = TABS.iter().position(|(known, _)| *known == tab);
-        if let Some(place) = place.and_then(|place| place.try_into().ok()) {
-            self.view.setSelectedSegment(place);
-        }
-    }
-
-    fn view(&self) -> &NSView {
-        &self.row
-    }
+/// The name of the window with the switch between its parts in the middle.
+fn head(mtm: MainThreadMarker, tabs: &Tabs<Tab>) -> Retained<NSStackView> {
+    let logo = logo::tile(mtm, logo::LARGE_SIDE);
+    let head = line(mtm, &[&logo, Label::caption(mtm, "History").view()]);
+    head.addView_inGravity(tabs.view(), NSStackViewGravity::Center);
+    head
 }
 
 impl Drop for HistoryWindow {
@@ -567,15 +558,6 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
-}
-
-/// Whether an event repeats the one before it, as in a double click or while a key is held.
-fn is_repeat(event: &NSEvent) -> bool {
-    match event.r#type() {
-        NSEventType::KeyDown => event.isARepeat(),
-        NSEventType::LeftMouseDown | NSEventType::LeftMouseUp => event.clickCount() > 1,
-        _ => false,
-    }
 }
 
 fn set_up_window(window: &KeyWindow, content: &NSView, message: &NSView, delegate: &Delegate) {
@@ -627,13 +609,6 @@ fn set_up_window(window: &KeyWindow, content: &NSView, message: &NSView, delegat
     window.setContentSize(SIZE);
 }
 
-/// Puts buttons at the end of a line.
-fn trailing(line: &NSStackView, buttons: &[&ComputedButton]) {
-    for button in buttons {
-        line.addView_inGravity(button.view(), NSStackViewGravity::Trailing);
-    }
-}
-
 /// Gives the table somewhat more height than the text below it.
 fn share_height(table: &NSView, text: &NSView) {
     table
@@ -678,13 +653,14 @@ fn table(mtm: MainThreadMarker, delegate: &Delegate) -> Retained<NSTableView> {
 
 /// A table cell with one line of text.
 fn cell(mtm: MainThreadMarker, text: &str) -> Retained<NSTableCellView> {
-    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    let words = Label::new(mtm, text);
+    let label = words.view();
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     label.setTranslatesAutoresizingMaskIntoConstraints(false);
     let cell = NSTableCellView::new(mtm);
-    cell.addSubview(&label);
+    cell.addSubview(label);
     // SAFETY: the cell holds the label strongly as its subview.
-    unsafe { cell.setTextField(Some(&label)) };
+    unsafe { cell.setTextField(Some(label)) };
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
         label
             .leadingAnchor()
@@ -697,65 +673,4 @@ fn cell(mtm: MainThreadMarker, text: &str) -> Retained<NSTableCellView> {
             .constraintEqualToAnchor(&cell.centerYAnchor()),
     ]));
     cell
-}
-
-/// The read-only text of the selected entry, and the scroll view around it.
-fn full_text(mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextView>) {
-    let scroll = NSTextView::scrollableTextView(mtm);
-    let text = scroll
-        .documentView()
-        .and_then(|view| view.downcast::<NSTextView>().ok())
-        // Never needed: that is what the scroll view was made with.
-        .unwrap_or_else(|| NSTextView::new(mtm));
-    text.setEditable(false);
-    text.setRichText(false);
-    text.setFont(Some(&NSFont::systemFontOfSize(14.0)));
-    text.setTextColor(Some(&NSColor::labelColor()));
-    text.setTextContainerInset(NSSize::new(4.0, 8.0));
-    text.setAccessibilityLabel(Some(ns_string!("Full text")));
-    (scroll, text)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn click(count: isize) -> Retained<NSEvent> {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            NSEventType::LeftMouseUp,
-            NSPoint::ZERO,
-            objc2_app_kit::NSEventModifierFlags::empty(),
-            0.0,
-            0,
-            None,
-            0,
-            count,
-            1.0,
-        )
-        .unwrap()
-    }
-
-    fn space(repeat: bool) -> Retained<NSEvent> {
-        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            NSPoint::ZERO,
-            objc2_app_kit::NSEventModifierFlags::empty(),
-            0.0,
-            0,
-            None,
-            ns_string!(" "),
-            ns_string!(" "),
-            repeat,
-            49,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn a_double_click_and_a_held_key_are_repeats() {
-        assert!(!is_repeat(&click(1)));
-        assert!(is_repeat(&click(2)));
-        assert!(!is_repeat(&space(false)));
-        assert!(is_repeat(&space(true)));
-    }
 }

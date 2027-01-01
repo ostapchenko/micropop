@@ -9,25 +9,25 @@ use objc2_app_kit::{NSAnimatablePropertyContainer, NSColor, NSView, NSWorkspace}
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 
 /// Seconds between two pictures. Smooth enough for soft movement, at half the display's work.
-pub(super) const FRAME: f64 = 1.0 / 30.0;
+pub(in crate::ui) const FRAME: f64 = 1.0 / 30.0;
 
 /// From violet to pink, as red, green and blue.
 const FIRST_COLOR: [f64; 3] = [0.46, 0.40, 1.0];
 const LAST_COLOR: [f64; 3] = [0.93, 0.38, 0.80];
 
 /// The color at `place`, from 0 at the left to 1 at the right.
-pub(super) fn gradient(place: f64, opacity: f64) -> Retained<NSColor> {
+pub(in crate::ui) fn gradient(place: f64, opacity: f64) -> Retained<NSColor> {
     let mix = |part: usize| FIRST_COLOR[part] + (LAST_COLOR[part] - FIRST_COLOR[part]) * place;
     NSColor::colorWithSRGBRed_green_blue_alpha(mix(0), mix(1), mix(2), opacity)
 }
 
 /// Whether the owner has asked macOS for less motion.
-pub(super) fn is_reduced() -> bool {
+pub(in crate::ui) fn is_reduced() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// Lets a view that was just added appear softly.
-pub(super) fn fade_in(view: &NSView) {
+pub(in crate::ui) fn fade_in(view: &NSView) {
     if !is_reduced() {
         view.setAlphaValue(0.0);
         view.animator().setAlphaValue(1.0);
@@ -36,21 +36,21 @@ pub(super) fn fade_in(view: &NSView) {
 
 /// Asks for a new picture again and again while it runs, and costs nothing otherwise.
 #[derive(Default)]
-pub(super) struct Ticker {
+pub(in crate::ui) struct Ticker {
     timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 impl Ticker {
-    pub(super) fn is_running(&self) -> bool {
+    pub(in crate::ui) fn is_running(&self) -> bool {
         self.timer.borrow().is_some()
     }
 
-    pub(super) fn start(&self, mtm: MainThreadMarker, next: impl Fn() + 'static) {
+    pub(in crate::ui) fn start(&self, mtm: MainThreadMarker, next: impl Fn() + 'static) {
         self.stop();
         self.timer.replace(Some(timer(mtm, FRAME, true, next)));
     }
 
-    pub(super) fn stop(&self) {
+    pub(in crate::ui) fn stop(&self) {
         if let Some(timer) = self.timer.take() {
             timer.invalidate();
         }
@@ -65,7 +65,7 @@ impl Drop for Ticker {
 }
 
 /// Runs `then` once, after this many seconds.
-pub(super) fn after(mtm: MainThreadMarker, seconds: f64, then: impl Fn() + 'static) {
+pub(in crate::ui) fn after(mtm: MainThreadMarker, seconds: f64, then: impl Fn() + 'static) {
     timer(mtm, seconds, false, then);
 }
 
@@ -89,7 +89,7 @@ fn timer(
 
 /// The part of `whole` to show after `shown`. The further behind, the bigger the step, so that
 /// the typing is never late by much.
-pub(super) fn typed_further<'a>(shown: &str, whole: &'a str) -> &'a str {
+pub(in crate::ui) fn typed_further<'a>(shown: &str, whole: &'a str) -> &'a str {
     let Some(rest) = whole.strip_prefix(shown) else {
         return whole;
     };

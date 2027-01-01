@@ -5,11 +5,13 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSColor, NSEvent, NSFont, NSFontWeightMedium, NSTextField,
-    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSBox, NSButton, NSColor, NSEvent, NSFont, NSFontWeightMedium, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
 
+use super::color::Ink;
+use super::layout::rounded;
 use super::motion::{after, fade_in};
 
 /// Seconds after which a label goes again, as it can cover something.
@@ -21,7 +23,7 @@ const GAP: f64 = 6.0;
 
 /// Where a label goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Side {
+pub(in crate::ui) enum Side {
     /// Centered above what it is about, or below if there is no room.
     Above,
     /// To the right of the whole line that it is in, so that it covers nothing.
@@ -34,8 +36,8 @@ struct Ivars {
     /// Seconds until the label appears.
     delay: f64,
     words: RefCell<Words>,
-    /// The color of a symbol that brightens under the mouse.
-    tint: RefCell<Option<Retained<NSColor>>>,
+    /// The color of a symbol, which brightens under the mouse if it is a plain one.
+    ink: Cell<Option<Ink>>,
     inside: Cell<bool>,
     /// Counts the visits of the mouse, so that an earlier one can be told apart.
     visits: Cell<u64>,
@@ -81,7 +83,7 @@ impl Hover {
             side,
             delay,
             words: RefCell::default(),
-            tint: RefCell::new(None),
+            ink: Cell::new(None),
             inside: Cell::new(false),
             visits: Cell::new(0),
             label: RefCell::new(None),
@@ -94,7 +96,7 @@ impl Hover {
         let ivars = self.ivars();
         ivars.inside.set(true);
         ivars.visits.set(ivars.visits.get() + 1);
-        self.show_tint();
+        self.show_ink();
         self.later(ivars.delay, Self::show);
     }
 
@@ -114,7 +116,7 @@ impl Hover {
 
     fn leave(&self) {
         self.ivars().inside.set(false);
-        self.show_tint();
+        self.show_ink();
         self.remove();
     }
 
@@ -176,24 +178,20 @@ impl Hover {
         }
     }
 
-    fn show_tint(&self) {
+    fn show_ink(&self) {
         let about = self.ivars().about.load();
         let button = about.and_then(|about| about.downcast::<NSButton>().ok());
-        let tint = self.ivars().tint.borrow();
-        if let (Some(button), Some(tint)) = (button, &*tint) {
-            // Other colors mean something, and stay.
-            let plain = **tint == *NSColor::secondaryLabelColor();
-            if plain && self.ivars().inside.get() {
-                button.setContentTintColor(Some(&NSColor::labelColor()));
-            } else {
-                button.setContentTintColor(Some(tint));
-            }
+        if let (Some(button), Some(ink)) = (button, self.ivars().ink.get()) {
+            let inside = self.ivars().inside.get();
+            let bright = inside && ink == Ink::Plain;
+            let ink = if bright { Ink::Strong } else { ink };
+            button.setContentTintColor(Some(&ink.color()));
         }
     }
 }
 
 /// What a view says about itself while the mouse is over it.
-pub(super) struct Tip {
+pub(in crate::ui) struct Tip {
     about: Weak<NSView>,
     area: Retained<NSTrackingArea>,
     // The area holds it weakly.
@@ -202,7 +200,7 @@ pub(super) struct Tip {
 
 impl Tip {
     /// One without words, which shows nothing, for a label that appears after this many seconds.
-    pub(super) fn new(
+    pub(in crate::ui) fn new(
         mtm: MainThreadMarker,
         about: &Retained<NSView>,
         side: Side,
@@ -233,21 +231,21 @@ impl Tip {
     }
 
     /// Changes the words, and the key that does the same.
-    pub(super) fn set(&self, text: &str, key: &'static str) {
+    pub(in crate::ui) fn set(&self, text: &str, key: &'static str) {
         self.hover.set(Words {
             text: text.into(),
             key,
         });
     }
 
-    /// Changes the color of a symbol, which brightens under the mouse if it is a plain one.
-    pub(super) fn set_tint(&self, color: &NSColor) {
-        self.hover.ivars().tint.replace(Some(color.into()));
-        self.hover.show_tint();
+    /// Changes the color of a symbol.
+    pub(in crate::ui) fn set_ink(&self, ink: Ink) {
+        self.hover.ivars().ink.set(Some(ink));
+        self.hover.show_ink();
     }
 
     /// Takes the label away, as what it is about moves or goes.
-    pub(super) fn end(&self) {
+    pub(in crate::ui) fn end(&self) {
         self.hover.leave();
     }
 }
@@ -262,13 +260,8 @@ impl Drop for Tip {
 }
 
 fn label(mtm: MainThreadMarker, words: &Words) -> Retained<NSBox> {
-    let back = NSBox::new(mtm);
-    back.setBoxType(NSBoxType::Custom);
-    back.setTitlePosition(NSTitlePosition::NoTitle);
-    back.setBorderWidth(0.0);
-    back.setCornerRadius(RADIUS);
+    let back = rounded(mtm, RADIUS, &NSColor::colorWithWhite_alpha(0.08, 0.94));
     back.setContentViewMargins(NSSize::ZERO);
-    back.setFillColor(&NSColor::colorWithWhite_alpha(0.08, 0.94));
     let mut end = PADDING.width;
     let mut height: f64 = 0.0;
     for (text, strength) in [(words.text.as_str(), 1.0), (words.key, 0.55)] {

@@ -13,10 +13,10 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString};
 
-use super::keys::EditCommand;
+use super::color::shade;
 use super::rich_text::rich;
-use super::shade;
-use crate::prompting::Cursor;
+use crate::draft::Cursor;
+use crate::ui::keys::EditCommand;
 
 const FONT_SIZE: f64 = 15.0;
 const PLACEHOLDER_SHADE: f64 = 0.5;
@@ -109,7 +109,7 @@ impl PlainTextView {
 }
 
 /// A box for plain text that grows line by line up to a limit, then scrolls.
-pub struct TextBox {
+pub(in crate::ui) struct TextBox {
     /// `None` for a box that is always as high as its text.
     scroll: Option<Retained<NSScrollView>>,
     view: Retained<PlainTextView>,
@@ -123,7 +123,7 @@ impl TextBox {
     ///
     /// `on_edit` is called after each change the owner makes, and never for changes from code.
     #[must_use]
-    pub fn new(
+    pub(in crate::ui) fn new(
         mtm: MainThreadMarker,
         max_lines: usize,
         label: &str,
@@ -151,7 +151,11 @@ impl TextBox {
 
     /// As [`new`](Self::new), but always as high as its text, for a place that scrolls itself.
     #[must_use]
-    pub fn unlimited(mtm: MainThreadMarker, label: &str, on_edit: impl Fn() + 'static) -> Self {
+    pub(in crate::ui) fn unlimited(
+        mtm: MainThreadMarker,
+        label: &str,
+        on_edit: impl Fn() + 'static,
+    ) -> Self {
         let (view, line_height) = text_view(mtm, label, Box::new(on_edit));
         view.setVerticallyResizable(false);
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -167,12 +171,12 @@ impl TextBox {
 
     /// The text as it is now.
     #[must_use]
-    pub fn text(&self) -> String {
+    pub(in crate::ui) fn text(&self) -> String {
         self.view.string().to_string()
     }
 
     /// Replaces the text. The same text again changes nothing, not even the selection.
-    pub fn set_text(&self, text: &str) {
+    pub(in crate::ui) fn set_text(&self, text: &str) {
         let text = NSString::from_str(text);
         if self.view.string().isEqualToString(&text) {
             return;
@@ -184,7 +188,7 @@ impl TextBox {
     }
 
     /// Shows this in the box while there is no text.
-    pub fn set_placeholder(&self, words: &str) {
+    pub(in crate::ui) fn set_placeholder(&self, words: &str) {
         let words = NSString::from_str(words);
         self.view.setAccessibilityPlaceholderValue(Some(&words));
         self.view.ivars().placeholder.replace(words);
@@ -192,7 +196,7 @@ impl TextBox {
     }
 
     /// The width the text needs to have no line broken.
-    pub(super) fn natural_width(&self) -> f64 {
+    pub(in crate::ui) fn natural_width(&self) -> f64 {
         // SAFETY: the view keeps its text storage for as long as it lives.
         let storage = unsafe { self.view.textStorage() };
         // Layout rounds differently than measuring.
@@ -200,7 +204,7 @@ impl TextBox {
     }
 
     /// Shows a text that mostly grows at its end, and keeps what is selected in it.
-    pub fn follow(&self, text: &str) {
+    pub(in crate::ui) fn follow(&self, text: &str) {
         let before = self.text();
         let Some(more) = text.strip_prefix(before.as_str()) else {
             return self.set_text(text);
@@ -218,7 +222,7 @@ impl TextBox {
     }
 
     /// Shows Markdown as it is meant to look. What is selected stays, as far as it is there.
-    pub(super) fn show_markdown(&self, text: &str) {
+    pub(in crate::ui) fn show_markdown(&self, text: &str) {
         let selected = self.view.selectedRange();
         let text = rich(text, FONT_SIZE);
         // SAFETY: the view keeps its text storage for as long as it lives.
@@ -232,7 +236,7 @@ impl TextBox {
     }
 
     /// Shows a text in the one style there is, after [`show_markdown`](Self::show_markdown).
-    pub(super) fn show_source(&self, text: &str) {
+    pub(in crate::ui) fn show_source(&self, text: &str) {
         // An empty text in between takes the styles with it.
         self.set_text("");
         // SAFETY: the attributes have the types their names ask for.
@@ -246,7 +250,7 @@ impl TextBox {
 
     /// The text before, in and after the selection.
     #[must_use]
-    pub fn cursor(&self) -> Cursor {
+    pub(in crate::ui) fn cursor(&self) -> Cursor {
         let text = self.view.string();
         let selected = self.view.selectedRange();
         Cursor {
@@ -257,25 +261,25 @@ impl TextBox {
     }
 
     /// Puts the cursor at the end of the text, and brings it into view.
-    pub fn place_cursor_at_end(&self) {
+    pub(in crate::ui) fn place_cursor_at_end(&self) {
         self.place_cursor(self.view.string().length());
         self.scroll_to_cursor();
     }
 
     /// Whether the owner can change the text.
     #[must_use]
-    pub fn is_editable(&self) -> bool {
+    pub(in crate::ui) fn is_editable(&self) -> bool {
         self.view.isEditable()
     }
 
     /// Puts the cursor after this many UTF-16 units.
-    pub fn place_cursor(&self, place: usize) {
+    pub(in crate::ui) fn place_cursor(&self, place: usize) {
         let end = self.view.string().length();
         self.view.setSelectedRange(NSRange::new(place.min(end), 0));
     }
 
     /// Makes the edits so far impossible to undo.
-    pub fn forget_edits(&self) {
+    pub(in crate::ui) fn forget_edits(&self) {
         self.view.breakUndoCoalescing();
         if let Some(undo) = self.view.undoManager() {
             undo.removeAllActions();
@@ -284,36 +288,36 @@ impl TextBox {
 
     /// Whether there is no text.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(in crate::ui) fn is_empty(&self) -> bool {
         self.view.string().length() == 0
     }
 
     /// The selected text, or `None` when nothing is selected.
     #[must_use]
-    pub fn selection(&self) -> Option<String> {
+    pub(in crate::ui) fn selection(&self) -> Option<String> {
         selected_text(&self.view)
     }
 
     /// Selects all the text.
-    pub fn select_all(&self) {
+    pub(in crate::ui) fn select_all(&self) {
         // SAFETY: a missing sender is allowed.
         unsafe { self.view.selectAll(None) };
     }
 
     /// Sets whether the owner can change the text. It can be selected either way.
-    pub fn set_editable(&self, on: bool) {
+    pub(in crate::ui) fn set_editable(&self, on: bool) {
         self.view.quietly(|| self.view.setEditable(on));
     }
 
     /// Adds a line at the cursor, if the text is editable.
-    pub fn add_line(&self) {
+    pub(in crate::ui) fn add_line(&self) {
         if self.view.isEditable() {
             self.view.add_line();
         }
     }
 
     /// Carries out an editing shortcut. Read-only text can only be selected.
-    pub fn edit(&self, command: EditCommand) {
+    pub(in crate::ui) fn edit(&self, command: EditCommand) {
         let editable = self.view.isEditable();
         match command {
             EditCommand::SelectAll => self.select_all(),
@@ -337,12 +341,12 @@ impl TextBox {
 
     /// Whether an input method is in the middle of a word.
     #[must_use]
-    pub fn is_composing(&self) -> bool {
+    pub(in crate::ui) fn is_composing(&self) -> bool {
         self.view.hasMarkedText()
     }
 
     /// Ends a word an input method is in the middle of, leaving what is there of it.
-    pub fn end_composing(&self) {
+    pub(in crate::ui) fn end_composing(&self) {
         if self.is_composing() {
             self.view.quietly(|| self.view.unmarkText());
             // The input method keeps the word too, and would go on with it.
@@ -353,7 +357,7 @@ impl TextBox {
     }
 
     /// Gives the box the height its text needs. The width must have been laid out.
-    pub fn fit(&self) {
+    pub(in crate::ui) fn fit(&self) {
         if self.scroll.is_none() {
             if let Some(height) = self.exact_height() {
                 self.height.setConstant(height.max(self.line_height));
@@ -364,7 +368,7 @@ impl TextBox {
     }
 
     /// How many lines the text takes, up to the limit.
-    pub(super) fn lines(&self) -> Option<usize> {
+    pub(in crate::ui) fn lines(&self) -> Option<usize> {
         // SAFETY: the view keeps both for as long as it lives.
         let (layout, container) = unsafe { (self.view.layoutManager(), self.view.textContainer()) };
         let (layout, container) = (layout?, container?);
@@ -389,7 +393,7 @@ impl TextBox {
     }
 
     /// Makes the box this many lines high, all of which can be clicked.
-    pub(super) fn set_lines(&self, lines: usize) {
+    pub(in crate::ui) fn set_lines(&self, lines: usize) {
         let height = box_height(lines, self.line_height, self.max_lines);
         self.height.setConstant(height);
         if self.scroll.is_some() {
@@ -398,18 +402,18 @@ impl TextBox {
     }
 
     /// Brings the end of the text into view.
-    pub fn scroll_to_end(&self) {
+    pub(in crate::ui) fn scroll_to_end(&self) {
         self.view
             .scrollRangeToVisible(NSRange::new(self.view.string().length(), 0));
     }
 
     /// Brings the cursor into view.
-    pub fn scroll_to_cursor(&self) {
+    pub(in crate::ui) fn scroll_to_cursor(&self) {
         self.view.scrollRangeToVisible(self.view.selectedRange());
     }
 
     /// The view to put in a layout.
-    pub(super) fn view(&self) -> &NSView {
+    pub(in crate::ui) fn view(&self) -> &NSView {
         match &self.scroll {
             Some(scroll) => scroll,
             None => &self.view,
@@ -417,7 +421,7 @@ impl TextBox {
     }
 
     /// The view that takes the keyboard.
-    pub(super) fn input(&self) -> &NSView {
+    pub(in crate::ui) fn input(&self) -> &NSView {
         &self.view
     }
 }
@@ -472,7 +476,7 @@ fn plain_style() -> Retained<NSDictionary<NSString, AnyObject>> {
 }
 
 /// The text selected in this view, or `None` when nothing is selected.
-pub(super) fn selected_text(view: &NSTextView) -> Option<String> {
+pub(in crate::ui) fn selected_text(view: &NSTextView) -> Option<String> {
     let text = view.string();
     // Holding Option selects a block, which is one range per line.
     let parts: Vec<String> = view

@@ -1,37 +1,33 @@
 //! A switch with its title.
 
-use std::rc::Rc;
-
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSControlStateValueOff, NSControlStateValueOn, NSStackView, NSSwitch};
 
-use super::form::{entry, label};
-use crate::settings_model::Action;
-use crate::ui::controls::Target;
-use crate::ui::name;
-use crate::ui::settings_controls::Send;
+use super::card::entry;
+use super::label::Label;
+use super::name;
+use super::target::Target;
 
-/// A switch that sends an action when the owner turns it.
-pub(super) struct Switch {
+/// A switch that says when the owner turns it.
+pub(in crate::ui) struct Switch {
     title: &'static str,
     view: Retained<NSSwitch>,
     _target: Retained<Target>,
 }
 
 impl Switch {
-    pub(super) fn new(
+    pub(in crate::ui) fn new(
         mtm: MainThreadMarker,
-        send: &Send,
         title: &'static str,
-        action: fn(bool) -> Action,
+        on_turn: impl Fn(bool) + 'static,
     ) -> Self {
         let view = NSSwitch::new(mtm);
         name(&view, title);
         let target = Target::of(mtm, &view, {
             // The target belongs to this value, not to the view, so nothing refers in a circle.
-            let (view, send) = (view.clone(), Rc::clone(send));
-            move || send(action(view.state() == NSControlStateValueOn))
+            let view = view.clone();
+            move || on_turn(view.state() == NSControlStateValueOn)
         });
         Self {
             title,
@@ -41,11 +37,11 @@ impl Switch {
     }
 
     /// The switch with its title, for a card.
-    pub(super) fn entry(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
-        entry(mtm, &label(mtm, self.title), &[&self.view])
+    pub(in crate::ui) fn entry(&self, mtm: MainThreadMarker) -> Retained<NSStackView> {
+        entry(mtm, Label::new(mtm, self.title).view(), &[&self.view])
     }
 
-    pub(super) fn set(&self, on: bool, enabled: bool) {
+    pub(in crate::ui) fn set(&self, on: bool, enabled: bool) {
         let state = if on {
             NSControlStateValueOn
         } else {

@@ -11,20 +11,20 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSColor, NSControlTextEditingDelegate, NSEvent, NSEventMask,
-    NSLayoutConstraint, NSLineBreakMode, NSPanel, NSScrollView, NSScrollerStyle, NSTableCellView,
-    NSTableColumn, NSTableRowView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewStyle, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowDidResignKeyNotification,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSLayoutConstraint, NSLineBreakMode, NSPanel, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowDidResignKeyNotification, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSNotificationCenter, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, ns_string,
 };
 
-use super::form::label;
-use crate::ui::name;
-use crate::ui::panel::rounded_mask;
+use super::label::Label;
+use super::layout::scrolling;
+use super::name;
+use super::panel::rounded_mask;
 
 const ROW_HEIGHT: f64 = 24.0;
 /// How many rows are shown before the list scrolls.
@@ -119,7 +119,7 @@ fn highlight(table: &NSTableView, row: usize) {
     table.selectRowIndexes_byExtendingSelection(&index, false);
 }
 
-pub(super) struct Ivars {
+pub(in crate::ui) struct Ivars {
     panel: Retained<NSPanel>,
     table: Retained<MenuTable>,
     items: RefCell<Vec<String>>,
@@ -136,7 +136,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[ivars = Ivars]
     /// The list. While it is closed it holds nothing.
-    pub(super) struct Suggestions;
+    pub(in crate::ui) struct Suggestions;
 
     impl Suggestions {
         #[unsafe(method(windowResigned:))]
@@ -187,7 +187,10 @@ define_class!(
 
 impl Suggestions {
     /// A closed list, which says the place of what was clicked.
-    pub(super) fn new(mtm: MainThreadMarker, on_pick: impl Fn(usize) + 'static) -> Retained<Self> {
+    pub(in crate::ui) fn new(
+        mtm: MainThreadMarker,
+        on_pick: impl Fn(usize) + 'static,
+    ) -> Retained<Self> {
         let table = MenuTable::new(mtm, on_pick);
         let column =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("item"));
@@ -235,7 +238,7 @@ impl Suggestions {
 
     /// Opens the list with these items below a view, or changes what an open one holds.
     /// `on_leave` runs when something else in the app is clicked.
-    pub(super) fn open(
+    pub(in crate::ui) fn open(
         &self,
         anchor: &NSView,
         items: Vec<String>,
@@ -296,7 +299,7 @@ impl Suggestions {
     }
 
     /// Closes the list and lets go of what it held.
-    pub(super) fn close(&self) {
+    pub(in crate::ui) fn close(&self) {
         let ivars = self.ivars();
         if ivars.anchor.take().is_none() {
             return;
@@ -315,22 +318,22 @@ impl Suggestions {
         ivars.table.reloadData();
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    pub(in crate::ui) fn is_open(&self) -> bool {
         self.ivars().anchor.borrow().is_some()
     }
 
     /// The item at this place.
-    pub(super) fn item(&self, place: usize) -> Option<String> {
+    pub(in crate::ui) fn item(&self, place: usize) -> Option<String> {
         self.ivars().items.borrow().get(place).cloned()
     }
 
     /// The place of the highlighted item.
-    pub(super) fn highlighted(&self) -> Option<usize> {
+    pub(in crate::ui) fn highlighted(&self) -> Option<usize> {
         usize::try_from(self.ivars().table.selectedRow()).ok()
     }
 
     /// Highlights the next item, or the one before. The ends stay where they are.
-    pub(super) fn step(&self, down: bool) {
+    pub(in crate::ui) fn step(&self, down: bool) {
         let last = self.ivars().items.borrow().len().saturating_sub(1);
         self.show_row(match self.highlighted() {
             None => 0,
@@ -385,12 +388,7 @@ fn panel(mtm: MainThreadMarker, table: &NSTableView) -> Retained<NSPanel> {
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
 
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDrawsBackground(false);
-    scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
-    scroll.setDocumentView(Some(table));
+    let scroll = scrolling(mtm, table);
     scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
 
     let background = NSVisualEffectView::new(mtm);
@@ -417,13 +415,14 @@ fn panel(mtm: MainThreadMarker, table: &NSTableView) -> Retained<NSPanel> {
 }
 
 fn cell(mtm: MainThreadMarker, text: &str) -> Retained<NSTableCellView> {
-    let words = label(mtm, text);
+    let label = Label::new(mtm, text);
+    let words = label.view();
     words.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
     words.setTranslatesAutoresizingMaskIntoConstraints(false);
     let cell = NSTableCellView::new(mtm);
-    cell.addSubview(&words);
+    cell.addSubview(words);
     // SAFETY: the cell holds the label strongly as its subview.
-    unsafe { cell.setTextField(Some(&words)) };
+    unsafe { cell.setTextField(Some(words)) };
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
         words
             .leadingAnchor()

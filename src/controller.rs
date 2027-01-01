@@ -190,8 +190,6 @@ pub(crate) struct Controller<P: Platform> {
     voice: VoiceFlow,
     settings: SettingsModel,
     history: HistoryModel,
-    /// Whether the About window is open.
-    about: bool,
     /// `None` until they are looked up.
     devices: Option<Devices>,
     open: Option<Open<P::Speech>>,
@@ -239,7 +237,6 @@ impl<P: Platform> Controller<P> {
                 .with_text(text_infos)
                 .with_voices(voice_infos),
             history: HistoryModel::default(),
-            about: false,
             devices: None,
             open: None,
             sessions: 0,
@@ -463,23 +460,9 @@ impl<P: Platform> Controller<P> {
         }
     }
 
-    /// Opens the About window, or brings it to the front.
-    pub(crate) fn open_about(&mut self, now: Instant) {
-        self.about = true;
-        self.close_wordless_popup(now);
-        self.platform.show_about();
-    }
-
-    /// Takes in that the About window was closed.
-    pub(crate) fn about_closed(&mut self) {
-        self.about = false;
-        self.platform.close_about();
-        self.window_closed();
-    }
-
     /// Whether a window other than the pop-up is open.
     fn has_window(&self) -> bool {
-        self.settings.is_open() || self.history.is_open() || self.about
+        self.settings.is_open() || self.history.is_open()
     }
 
     /// A pop-up that has ended without words has nothing to lose, and would cover a window.

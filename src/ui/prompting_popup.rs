@@ -7,33 +7,32 @@ use std::time::Instant;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSButton, NSCellImagePosition, NSColor, NSFont, NSFontWeightMedium, NSImageSymbolConfiguration,
-    NSLayoutAttribute, NSLayoutConstraint, NSScrollView, NSScrollerStyle, NSStackView,
-    NSStackViewGravity, NSTextField, NSView,
+    NSButton, NSLayoutAttribute, NSLayoutConstraint, NSScrollView, NSStackView, NSView,
 };
-use objc2_foundation::{
-    NSArray, NSEdgeInsets, NSInteger, NSPoint, NSRect, NSSize, NSString, ns_string,
-};
+use objc2_foundation::{NSArray, NSInteger, NSPoint, NSRect, NSSize};
 
-use super::controls::{ComputedButton, IconButton, listen_button, rounded, small_label};
+use super::components::button::{Button, Face, IconButton, listen_button};
+use super::components::color::{Ink, shade};
+use super::components::label::Label;
+use super::components::layout::{
+    TopDown, add_trailing, column, fill, full_rows, line, rounded, scrolling, set_height, set_width,
+};
+use super::components::logo;
+use super::components::motion::{Ticker, after, fade_in, is_reduced, typed_further};
+use super::components::notice::NoticeView;
+use super::components::panel::Panel;
+use super::components::text_box::TextBox;
+use super::components::tip::Side;
+use super::components::voice_bar::VoiceBar;
+use super::components::waiting::Waiting;
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
-use super::listening::{microphone_button, motion, status};
-use super::logo;
 use super::menu_bar::Command;
-use super::motion::{Ticker, after, fade_in, is_reduced, typed_further};
-use super::notice::NoticeView;
-use super::panel::Panel;
-use super::text_box::TextBox;
-use super::tip::Side;
-use super::waiting::Waiting;
-use super::waveform::{Motion, Waveform};
-use super::{TopDown, column, line, shade, symbol};
 use crate::level::Level;
 use crate::notice::{Notice, NoticeAction};
 use crate::prompting::{Cursor, Event, Prompting, Selected};
 use crate::text::Role;
 
-pub use super::listening::Listening;
+pub use super::components::voice_bar::Listening;
 
 const WIDTH: f64 = 560.0;
 const MARGIN: f64 = 16.0;
@@ -58,6 +57,8 @@ const BOX_SHADE: f64 = 0.06;
 const BOX_PADDING: f64 = 12.0;
 const BUTTON: f64 = 28.0;
 const LINE: f64 = 18.0;
+/// The size of the symbol that sends.
+const SEND_SYMBOL: f64 = 17.0;
 /// Seconds for which a click on Copy is confirmed.
 const CONFIRMED: f64 = 1.2;
 
@@ -180,7 +181,7 @@ struct Row {
     insert: IconButton,
     listen: IconButton,
     edit: IconButton,
-    incomplete: Retained<NSTextField>,
+    incomplete: Label,
     /// Whether it is the answer that can be edited and inserted.
     editable: Cell<bool>,
     /// Whether it is being edited, and so shows its Markdown.
@@ -210,8 +211,7 @@ struct Parts {
     this: Weak<Self>,
     panel: Panel,
     content: Retained<NSStackView>,
-    title: Retained<NSTextField>,
-    status: Retained<NSTextField>,
+    title: Label,
     transcript: Retained<NSScrollView>,
     transcript_height: Retained<NSLayoutConstraint>,
     page: Retained<TopDown>,
@@ -222,12 +222,11 @@ struct Parts {
     /// The last of the messages: the answer on its way.
     waiting: Waiting,
     draft: TextBox,
-    microphone: IconButton,
     send: IconButton,
     notice: NoticeView,
-    waveform: Waveform,
-    retry: ComputedButton,
-    hint: Retained<NSTextField>,
+    voice: VoiceBar,
+    retry: Button,
+    hint: Label,
     on_event: Box<dyn Fn(Event)>,
     on_command: Box<dyn Fn(Command)>,
     /// The [`Prompting::draft_changes`] shown; 0 for none.
@@ -253,17 +252,8 @@ impl Parts {
         on_action: impl Fn(NoticeAction) + 'static,
         on_command: Box<dyn Fn(Command)>,
     ) -> Self {
-        let title = NSTextField::labelWithString(ns_string!(""), mtm);
-        // SAFETY: the constant is a number that AppKit provides.
-        let weight = unsafe { NSFontWeightMedium };
-        title.setFont(Some(&NSFont::systemFontOfSize_weight(
-            NSFont::smallSystemFontSize(),
-            weight,
-        )));
-        title.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let status = small_label(mtm);
-        let title_row = line(mtm, &[&logo::tile(mtm, logo::SIDE), &title]);
-        title_row.addView_inGravity(&status, NSStackViewGravity::Trailing);
+        let title = Label::small_title(mtm);
+        let title_row = line(mtm, &[&logo::tile(mtm, logo::SIDE), title.view()]);
 
         let messages = column(mtm, &[]);
         messages.setSpacing(18.0);
@@ -282,27 +272,26 @@ impl Parts {
             let this = this.clone();
             IconButton::new(mtm, Side::Above, move || with(&this, act))
         };
-        let microphone = icon(|parts| {
-            parts.report(Event::Microphone(parts.draft.cursor()));
-        });
-        let send = icon(Self::send_or_stop);
-        let input_row = input_box(mtm, draft.view(), [microphone.view(), send.view()]);
+        let send = icon(Self::send_or_stop).sized(BUTTON, LINE, SEND_SYMBOL);
+        let input_row = input_box(mtm, draft.view(), send.view());
 
         let notice = NoticeView::new(mtm, on_action);
-        let waveform = Waveform::new(mtm, level);
-        let retry = ComputedButton::new(mtm, "Try Again", {
+        let voice = VoiceBar::new(mtm, level, {
+            let this = this.clone();
+            move || {
+                with(&this, |parts| {
+                    parts.report(Event::Microphone(parts.draft.cursor()));
+                });
+            }
+        });
+        let retry = Button::new(mtm, {
             let this = this.clone();
             move || with(&this, |parts| parts.report(Event::Retry))
-        });
-        retry
-            .view()
-            .setImage(symbol("arrow.clockwise", "").as_deref());
-        retry
-            .view()
-            .setImagePosition(NSCellImagePosition::ImageLeading);
-        let hint = small_label(mtm);
-        let bottom_row = line(mtm, &[waveform.view(), retry.view()]);
-        bottom_row.addView_inGravity(&hint, NSStackViewGravity::Trailing);
+        })
+        .with(Face::new("Try Again", "arrow.clockwise"));
+        let hint = Label::small(mtm);
+        let bottom_row = line(mtm, &[voice.view(), retry.view()]);
+        add_trailing(&bottom_row, &[hint.view()]);
 
         let content = full_rows(
             mtm,
@@ -313,6 +302,8 @@ impl Parts {
                 notice.view(),
                 &bottom_row,
             ],
+            WIDTH,
+            MARGIN,
         );
         let panel = Panel::for_reading(mtm, &content, {
             let this = this.clone();
@@ -325,7 +316,6 @@ impl Parts {
             panel,
             content,
             title,
-            status,
             transcript,
             transcript_height,
             page,
@@ -334,10 +324,9 @@ impl Parts {
             typist: Ticker::default(),
             waiting,
             draft,
-            microphone,
             send,
             notice,
-            waveform,
+            voice,
             retry,
             hint,
             on_event,
@@ -375,17 +364,16 @@ impl Parts {
         }
         self.draft.set_text("");
         self.draft_shown.set(0);
-        self.waveform.set(Motion::Hidden);
+        self.voice.rest();
         self.waiting.set(false);
         self.typist.stop();
-        self.microphone.end_tip();
         self.send.end_tip();
     }
 
     fn render(&self, scene: &Scene<'_>, notice: Option<&Notice>) {
         let prompting = scene.prompting;
         let at_end = self.is_at_end();
-        self.title.setStringValue(&NSString::from_str(scene.title));
+        self.title.set(scene.title);
         let grown = self.render_messages(prompting);
         self.render_draft(prompting, scene.listening);
         self.notice.set(notice);
@@ -395,9 +383,7 @@ impl Parts {
             answering: prompting.is_answering(),
             has_answer: prompting.latest_answer().is_some(),
         });
-        self.status
-            .setStringValue(&NSString::from_str(status(scene.listening)));
-        self.waveform.set(motion(scene.listening));
+        self.voice.set(scene.listening);
         self.retry.view().setHidden(!prompting.can_retry());
         self.show_choices();
         self.fit(at_end || grown);
@@ -511,16 +497,15 @@ impl Parts {
             move || with(&this, |parts| parts.report(Event::Listen(place)))
         });
         listen_button(&listen, false);
-        let plain = NSColor::secondaryLabelColor();
-        copy.set(COPY.0, COPY.1, "", &plain);
-        insert.set("text.insert", "Insert into the app", "↩", &plain);
+        copy.set(COPY.0, COPY.1, "", Ink::Plain);
+        insert.set("text.insert", "Insert into the app", "↩", Ink::Plain);
         let edit = IconButton::new(mtm, Side::AfterLine, {
             let this = self.this.clone();
             move || with(&this, |parts| parts.toggle_editing(place))
         });
         edit_button(&edit, false);
-        let incomplete = small_label(mtm);
-        incomplete.setStringValue(ns_string!("Incomplete"));
+        let incomplete = Label::small(mtm);
+        incomplete.set("Incomplete");
         let actions = line(
             mtm,
             &[
@@ -528,15 +513,12 @@ impl Parts {
                 listen.view(),
                 edit.view(),
                 insert.view(),
-                &incomplete,
+                incomplete.view(),
             ],
         );
         actions.setSpacing(12.0);
         for button in [copy.view(), listen.view(), edit.view(), insert.view()] {
-            button
-                .heightAnchor()
-                .constraintEqualToConstant(LINE)
-                .setActive(true);
+            set_height(button, LINE);
         }
 
         let view = match role {
@@ -574,11 +556,11 @@ impl Parts {
         else {
             return;
         };
-        copy.set("checkmark", "Copied", "", &NSColor::labelColor());
+        copy.set("checkmark", "Copied", "", Ink::Strong);
         let copy = Rc::downgrade(&copy);
         after(self.mtm, CONFIRMED, move || {
             if let Some(copy) = copy.upgrade() {
-                copy.set(COPY.0, COPY.1, "", &NSColor::secondaryLabelColor());
+                copy.set(COPY.0, COPY.1, "", Ink::Plain);
             }
         });
     }
@@ -594,27 +576,21 @@ impl Parts {
         }
         // While listening, the box belongs to the microphone.
         self.draft.set_editable(listening == Listening::Off);
-        microphone_button(&self.microphone, listening);
     }
 
     /// Shows the hint and the round button that fit what can be done now.
     fn show_choices(&self) {
         let blank = self.draft.text().trim().is_empty();
         let situation = self.situation.get();
-        self.hint
-            .setStringValue(&NSString::from_str(hint(situation, blank)));
+        self.hint.set(hint(situation, blank));
         let (image, label, key, works) = if situation.answering {
             ("stop.circle.fill", "Stop", "esc", !situation.listening)
         } else {
             let works = !blank && !situation.listening;
             ("arrow.up.circle.fill", "Send", "↩", works)
         };
-        let color = if works {
-            NSColor::labelColor()
-        } else {
-            NSColor::tertiaryLabelColor()
-        };
-        self.send.set(image, label, key, &color);
+        let ink = if works { Ink::Strong } else { Ink::Faint };
+        self.send.set(image, label, key, ink);
         self.send.view().setEnabled(works);
     }
 
@@ -847,7 +823,7 @@ impl Row {
         self.actions.setHidden(wanted.coming);
         self.insert.view().setHidden(!wanted.editable);
         self.edit.view().setHidden(!wanted.editable);
-        self.incomplete.setHidden(wanted.complete);
+        self.incomplete.view().setHidden(wanted.complete);
     }
 }
 
@@ -855,9 +831,9 @@ fn edit_button(button: &IconButton, editing: bool) {
     let (image, label) = if editing {
         ("checkmark", "Done editing")
     } else {
-        ("pencil", "Edit this answer")
+        ("square.and.pencil", "Edit this answer")
     };
-    button.set(image, label, "", &NSColor::secondaryLabelColor());
+    button.set(image, label, "", Ink::Plain);
 }
 
 /// The symbol and name of the Copy button.
@@ -865,9 +841,7 @@ const COPY: (&str, &str) = ("doc.on.doc", "Copy this answer");
 
 /// The owner's message: on a soft shade, at the right.
 fn bubble(mtm: MainThreadMarker, text: &NSView) -> Retained<NSView> {
-    let back = rounded(mtm, BUBBLE_RADIUS);
-    back.setBorderWidth(0.0);
-    back.setFillColor(&shade(BUBBLE_SHADE));
+    let back = rounded(mtm, BUBBLE_RADIUS, &shade(BUBBLE_SHADE));
     let bubble = framed(mtm, &back, text, BUBBLE_PADDING);
     let row = NSView::new(mtm);
     bubble.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -893,37 +867,15 @@ fn answer(mtm: MainThreadMarker, text: &NSView, actions: &NSView) -> Retained<NS
 }
 
 /// The text box with its buttons, in one frame.
-fn input_box(mtm: MainThreadMarker, draft: &NSView, buttons: [&NSButton; 2]) -> Retained<NSView> {
+fn input_box(mtm: MainThreadMarker, draft: &NSView, button: &NSButton) -> Retained<NSView> {
     let inner = INNER_WIDTH - 2.0 * BOX_PADDING;
-    let room = (BUTTON + 2.0) * 2.0;
-    draft
-        .widthAnchor()
-        .constraintEqualToConstant(inner - room)
-        .setActive(true);
+    set_width(draft, inner - BUTTON - 2.0);
     let row = line(mtm, &[draft]);
     row.setSpacing(2.0);
     row.setAlignment(NSLayoutAttribute::Bottom);
-    for button in buttons {
-        // As high as a line, so that it is level with the last one.
-        button
-            .heightAnchor()
-            .constraintEqualToConstant(LINE)
-            .setActive(true);
-        button.setSymbolConfiguration(Some(
-            &NSImageSymbolConfiguration::configurationWithPointSize_weight(17.0, 0.0),
-        ));
-        button
-            .widthAnchor()
-            .constraintEqualToConstant(BUTTON)
-            .setActive(true);
-        row.addView_inGravity(button, NSStackViewGravity::Trailing);
-    }
-    row.widthAnchor()
-        .constraintEqualToConstant(inner)
-        .setActive(true);
-    let back = rounded(mtm, BUBBLE_RADIUS);
-    back.setBorderWidth(0.0);
-    back.setFillColor(&shade(BOX_SHADE));
+    add_trailing(&row, &[button]);
+    set_width(&row, inner);
+    let back = rounded(mtm, BUBBLE_RADIUS, &shade(BOX_SHADE));
     framed(mtm, &back, &row, NSSize::new(BOX_PADDING, 9.0))
 }
 
@@ -935,20 +887,8 @@ fn framed(
     padding: NSSize,
 ) -> Retained<NSView> {
     let frame = NSView::new(mtm);
-    for (view, x, y) in [(back, 0.0, 0.0), (content, padding.width, padding.height)] {
-        view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        frame.addSubview(view);
-        NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
-            view.topAnchor()
-                .constraintEqualToAnchor_constant(&frame.topAnchor(), y),
-            view.bottomAnchor()
-                .constraintEqualToAnchor_constant(&frame.bottomAnchor(), -y),
-            view.leadingAnchor()
-                .constraintEqualToAnchor_constant(&frame.leadingAnchor(), x),
-            view.trailingAnchor()
-                .constraintEqualToAnchor_constant(&frame.trailingAnchor(), -x),
-        ]));
-    }
+    fill(&frame, back, 0.0, 0.0);
+    fill(&frame, content, padding.width, padding.height);
     frame
 }
 
@@ -958,36 +898,12 @@ fn with(parts: &Weak<Parts>, f: impl FnOnce(&Parts)) {
     }
 }
 
-/// Full-width rows below each other, with a margin around them.
-fn full_rows(mtm: MainThreadMarker, rows: &[&NSView]) -> Retained<NSStackView> {
-    let content = column(mtm, rows);
-    content.setSpacing(10.0);
-    content.setEdgeInsets(NSEdgeInsets {
-        top: MARGIN,
-        left: MARGIN,
-        bottom: MARGIN,
-        right: MARGIN,
-    });
-    for row in rows {
-        row.widthAnchor()
-            .constraintEqualToConstant(INNER_WIDTH)
-            .setActive(true);
-    }
-    content
-}
-
 /// The messages in a view that scrolls once they are higher than the returned constraint says.
 fn scrolled(
     mtm: MainThreadMarker,
     page: &TopDown,
 ) -> (Retained<NSScrollView>, Retained<NSLayoutConstraint>) {
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDrawsBackground(false);
-    scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    // The other style takes room from the text.
-    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
-    scroll.setDocumentView(Some(page));
+    let scroll = scrolling(mtm, page);
     let clip = scroll.contentView();
     let height = scroll.heightAnchor().constraintEqualToConstant(0.0);
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[

@@ -79,7 +79,6 @@ impl App {
             }
             Command::Settings => self.open_settings(),
             Command::History => self.open_history(),
-            Command::About => self.controller.open_about(Instant::now()),
             Command::Quit => quit(),
         }
     }

@@ -1,15 +1,18 @@
 //! The controls for an option of a provider.
 
+use std::rc::Rc;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSStackView, NSTextField, NSView};
-use objc2_foundation::NSString;
+use objc2_app_kit::NSStackView;
 
-use super::form::{entry, hint, label, row, small};
-use crate::services::{Mode, ModeText, OptionKind, OptionSpec};
+use super::controls::{Send, menu};
+use crate::services::{Choice, Mode, ModeText, OptionKind, OptionSpec};
 use crate::settings_model::{Action, AudioAction, OptionView};
-use crate::ui::settings_controls::{ActionButton, PopUp, Send};
-use crate::ui::{line, name};
+use crate::ui::components::card::{entry, hint, row};
+use crate::ui::components::chips::Chips;
+use crate::ui::components::label::Label;
+use crate::ui::components::picker::Picker;
 
 /// The controls for one option of a service.
 pub(super) struct OptionRow {
@@ -19,19 +22,15 @@ pub(super) struct OptionRow {
 }
 
 enum OptionControls {
-    One(PopUp),
+    One(Picker<Action>),
     UpTo {
-        /// One for each way to use the choices, with what is said about it.
-        modes: Vec<(ActionButton, ModeText)>,
-        help: Retained<NSTextField>,
-        /// One for each choice that can be chips at the same time.
-        chips: Vec<ActionButton>,
-        /// The row with these buttons.
-        chip_row: Retained<NSStackView>,
-        /// The row with the menu, shown only while picking.
-        picker: Retained<NSStackView>,
-        add: PopUp,
-        count: Retained<NSTextField>,
+        /// The ways to use the choices.
+        mode: Picker<Mode>,
+        /// What is said about each of them.
+        texts: [(Mode, ModeText); 3],
+        help: Label,
+        /// Shown only while picking.
+        chips: Box<Chips<&'static str>>,
         max: usize,
     },
 }
@@ -41,10 +40,9 @@ impl OptionRow {
         let help = hint(mtm, spec.help);
         let (controls, view) = match spec.kind {
             OptionKind::One => {
-                let menu = PopUp::choice(mtm, send);
-                name(menu.view(), spec.label);
-                let choice = entry(mtm, &label(mtm, spec.label), &[menu.view()]);
-                let view = row(mtm, &[&choice, &help]);
+                let menu = menu(mtm, send, spec.label);
+                let choice = entry(mtm, Label::new(mtm, spec.label).view(), &[menu.view()]);
+                let view = row(mtm, &[&choice, help.view()]);
                 (OptionControls::One(menu), view)
             }
             OptionKind::UpTo {
@@ -53,37 +51,30 @@ impl OptionRow {
                 together,
                 one_at_a_time,
             } => {
-                let modes = [none, together, one_at_a_time]
-                    .map(|text| (ActionButton::radio(mtm, send), text));
-                let chips: Vec<_> = (0..max)
-                    .map(|_| ActionButton::removable(mtm, send))
-                    .collect();
-                let add = PopUp::titled(mtm, "Add", send);
-                name(add.view(), &format!("Add to {}", spec.label));
-                let count = small(mtm, "");
-                let picker = line(mtm, &[add.view(), &count]);
-                let buttons: Vec<&NSView> = chips.iter().map(|button| &***button.view()).collect();
-                let chip_row = line(mtm, &buttons);
-                let view = row(
+                let option = spec.id;
+                let mode = Picker::new(mtm, spec.label, {
+                    let send = Rc::clone(send);
+                    move |mode| send(Action::Audio(start(option, mode)))
+                });
+                let adds = Rc::clone(send);
+                let removes = Rc::clone(send);
+                let chips = Chips::new(
                     mtm,
-                    &[
-                        &label(mtm, spec.label),
-                        modes[0].0.view(),
-                        modes[1].0.view(),
-                        modes[2].0.view(),
-                        &chip_row,
-                        &picker,
-                        &help,
-                    ],
+                    &format!("Add to {}", spec.label),
+                    move |value| adds(Action::Audio(AudioAction::Pick { option, value })),
+                    move |value| removes(Action::Audio(AudioAction::Unpick { option, value })),
                 );
+                let way = entry(mtm, Label::new(mtm, spec.label).view(), &[mode.view()]);
+                let view = row(mtm, &[&way, help.view(), chips.view()]);
                 let controls = OptionControls::UpTo {
-                    modes: modes.into(),
+                    mode,
+                    texts: [
+                        (Mode::None, none),
+                        (Mode::Together, together),
+                        (Mode::OneAtATime, one_at_a_time),
+                    ],
                     help,
-                    chips,
-                    chip_row,
-                    picker,
-                    add,
-                    count,
+                    chips: Box::new(chips),
                     max,
                 };
                 (controls, view)
@@ -102,10 +93,10 @@ impl OptionRow {
         match &self.controls {
             OptionControls::One(menu) => {
                 let choices = self.spec.choices.iter();
-                menu.set(
+                menu.offer(
                     choices
                         .clone()
-                        .map(|choice| (choice.label, pick(choice.value)))
+                        .map(|choice| (choice.label.to_owned(), pick(choice.value)))
                         .collect(),
                 );
                 let mut choices = choices;
@@ -113,73 +104,43 @@ impl OptionRow {
                 menu.view().setEnabled(enabled);
             }
             OptionControls::UpTo {
-                modes,
+                mode,
+                texts,
                 help,
                 chips,
-                chip_row,
-                picker,
-                add,
-                count,
                 max,
             } => {
-                let start = |one_at_a_time| {
-                    Action::Audio(AudioAction::StartPicking {
-                        option,
-                        one_at_a_time,
-                    })
-                };
-                let ways = [
-                    (Mode::None, Action::Audio(AudioAction::PickNone(option))),
-                    (Mode::Together, start(false)),
-                    (Mode::OneAtATime, start(true)),
-                ];
-                for ((button, text), (mode, action)) in modes.iter().zip(ways) {
-                    button.set(Some((text.label, action)));
-                    button.set_on(view.mode == mode);
-                    button.view().setEnabled(enabled);
-                    if view.mode == mode {
-                        help.setStringValue(&NSString::from_str(text.help));
-                        help.setHidden(text.help.is_empty());
-                    }
-                }
+                let ways = texts
+                    .iter()
+                    .map(|(way, text)| (text.label.to_owned(), *way));
+                mode.set(ways.collect(), &view.mode);
+                mode.view().setEnabled(enabled);
+                let used = texts.iter().find(|(way, _)| *way == view.mode);
+                help.set_or_hide(used.map_or("", |(_, text)| text.help));
 
-                chip_row.setHidden(view.chosen.is_empty());
-                let mut chosen = view.chosen.iter();
-                for button in chips {
-                    let choice = chosen.next();
-                    button.set(choice.map(|choice| {
-                        let value = choice.value;
-                        (
-                            choice.label,
-                            Action::Audio(AudioAction::Unpick { option, value }),
-                        )
-                    }));
-                    if let Some(choice) = choice {
-                        name(button.view(), &format!("Remove {}", choice.label));
-                    }
-                    button.view().setEnabled(enabled);
-                }
-
-                let left = self.spec.choices.iter();
-                add.set(
-                    left.filter(|choice| !view.chosen.contains(choice))
-                        .map(|choice| (choice.label, pick(choice.value)))
-                        .collect(),
+                let titled = |choice: &Choice| (choice.label.to_owned(), choice.value);
+                let none = texts[0].1.label;
+                chips.view().setHidden(view.mode == Mode::None);
+                chips.set(
+                    view.chosen.iter().map(titled).collect(),
+                    enabled,
+                    &format!("Nothing chosen yet, so {none} is used."),
                 );
-                let words = match view.chosen.len() {
-                    0 => {
-                        let none = modes.first().map_or("", |(_, text)| text.label);
-                        format!("Nothing chosen yet, so {none} is used.")
-                    }
-                    full if full == *max => {
-                        format!("{full} of {max} chosen. Remove one to change.")
-                    }
-                    some => format!("{some} of {max} chosen"),
-                };
-                count.setStringValue(&NSString::from_str(&words));
-                picker.setHidden(view.mode == Mode::None);
-                add.view().setEnabled(enabled && view.chosen.len() < *max);
+                let left = self.spec.choices.iter();
+                let left = left.filter(|choice| !view.chosen.contains(choice));
+                chips.offer(left.map(titled).collect(), enabled, *max);
             }
         }
+    }
+}
+
+/// What choosing a way to use the choices of an option does.
+fn start(option: &'static str, mode: Mode) -> AudioAction {
+    match mode {
+        Mode::None => AudioAction::PickNone(option),
+        Mode::Together | Mode::OneAtATime => AudioAction::StartPicking {
+            option,
+            one_at_a_time: mode == Mode::OneAtATime,
+        },
     }
 }

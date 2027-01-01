@@ -511,6 +511,35 @@ fn spoken_words_appear_at_the_cursor_and_typing_waits(mtm: MainThreadMarker) {
     assert_eq!(popup.sent(), []);
 }
 
+fn the_voice_bar_fits_beside_the_hint(mtm: MainThreadMarker) {
+    let popup = Fixture::new(mtm, vec![], "");
+    for (listening, words) in [
+        (
+            Listening::WaitingForPermission,
+            "Waiting for microphone permission",
+        ),
+        (Listening::On, "Listening"),
+    ] {
+        let scene = Scene {
+            title: "Refine message",
+            prompting: &popup.talk,
+            listening,
+        };
+        popup.popup.render(&scene, None);
+        let label = |text: &str| {
+            let mut labels = views::<NSTextField>(&popup.window).into_iter();
+            let label = labels.find(|label| label.stringValue().to_string() == text);
+            label.unwrap()
+        };
+        let (words, hint) = (label(words), label("Enter stop · Esc stop"));
+        for label in [&words, &hint] {
+            assert!(label.frame().size.width >= label.intrinsicContentSize().width);
+        }
+        let end = words.convertRect_toView(words.bounds(), None).max().x;
+        assert!(end <= hint.convertRect_toView(hint.bounds(), None).origin.x);
+    }
+}
+
 fn an_incomplete_answer_is_marked_and_offers_another_try(mtm: MainThreadMarker) {
     let mut popup = Fixture::new(mtm, vec![message(Role::User, "one")], "");
     assert_eq!(popup.titles(), ["Try Again"]);
@@ -700,6 +729,7 @@ run_checks![
     an_answer_is_typed_out_and_can_be_used_once_all_of_it_is_there,
     copy_says_where_the_selection_is,
     spoken_words_appear_at_the_cursor_and_typing_waits,
+    the_voice_bar_fits_beside_the_hint,
     an_incomplete_answer_is_marked_and_offers_another_try,
     a_long_exchange_scrolls_to_its_end_within_the_screen,
     the_messages_get_all_the_height_they_need,

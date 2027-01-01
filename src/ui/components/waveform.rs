@@ -11,7 +11,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use super::motion::{FRAME, Ticker, gradient, is_reduced};
 use crate::level::Level;
 
-const BARS: u32 = 40;
+const BARS: u32 = 30;
 const BAR_WIDTH: f64 = 3.0;
 const GAP: f64 = 3.0;
 /// As high as the buttons that take its place, so that the pop-up keeps its size.
@@ -133,7 +133,7 @@ impl WaveView {
 
 /// What the wave does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Motion {
+pub(in crate::ui) enum Motion {
     /// It is not shown.
     Hidden,
     /// It waits for the microphone.
@@ -143,14 +143,14 @@ pub(super) enum Motion {
 }
 
 /// The wave, which costs nothing unless it moves.
-pub(super) struct Waveform {
+pub(in crate::ui) struct Waveform {
     view: Retained<WaveView>,
     ticker: Ticker,
 }
 
 impl Waveform {
     /// A hidden wave that shows this level.
-    pub(super) fn new(mtm: MainThreadMarker, level: Level) -> Self {
+    pub(in crate::ui) fn new(mtm: MainThreadMarker, level: Level) -> Self {
         let view = WaveView::new(mtm, level);
         view.widthAnchor()
             .constraintEqualToConstant(WIDTH)
@@ -165,7 +165,7 @@ impl Waveform {
         }
     }
 
-    pub(super) fn set(&self, motion: Motion) {
+    pub(in crate::ui) fn set(&self, motion: Motion) {
         self.view.setHidden(motion == Motion::Hidden);
         if motion != Motion::Moving {
             self.stop();
@@ -188,7 +188,7 @@ impl Waveform {
     }
 
     /// The view to put in a layout.
-    pub(super) fn view(&self) -> &NSView {
+    pub(in crate::ui) fn view(&self) -> &NSView {
         &self.view
     }
 }

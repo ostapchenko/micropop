@@ -2,24 +2,25 @@
 
 use std::rc::Rc;
 
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSControlSize, NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSView,
-};
+use objc2::{MainThreadMarker, Message as _};
+use objc2_app_kit::{NSStackView, NSView};
 
-use super::form::{Card, entry, hint, label, notice, row};
+use super::controls::{ActionButton, Send, menu};
 use super::model_field::ModelField;
 use crate::settings_model::{Action, Feature, ModelList, OwnModelAction, SettingsModel, TextView};
-use crate::ui::name;
-use crate::ui::notice::NoticeView;
-use crate::ui::settings_controls::{ActionButton, PopUp, Send};
+use crate::ui::components::button::Face;
+use crate::ui::components::card::{Card, entry, hint, notice, row};
+use crate::ui::components::label::Label;
+use crate::ui::components::notice::NoticeView;
+use crate::ui::components::picker::Picker;
+use crate::ui::components::spinner::Spinner;
 
 /// The model of a provider, with how far the list of them is.
 pub(super) struct ModelRow {
     view: Retained<NSStackView>,
     model: Retained<ModelField>,
-    spinner: Retained<NSProgressIndicator>,
+    spinner: Spinner,
     retry: ActionButton,
     reload: Action,
     notice: NoticeView,
@@ -33,28 +34,25 @@ impl ModelRow {
         choose: impl Fn(String) -> Action + 'static,
         reload: Action,
     ) -> Self {
-        let spinner = NSProgressIndicator::new(mtm);
-        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
-        spinner.setControlSize(NSControlSize::Small);
-        spinner.setDisplayedWhenStopped(false);
-        name(&spinner, "Loading the models");
+        let spinner = Spinner::new(mtm, "Loading the models");
         let retry = ActionButton::push(mtm, send);
         let notice = notice(mtm);
         let model_hint = hint(mtm, "");
-        model_hint.setHidden(false);
+        model_hint.view().setHidden(false);
         let send = Rc::clone(send);
-        let model = ModelField::new(mtm, model_hint.clone(), move |id| send(choose(id)));
+        let hint_view = model_hint.view().retain();
+        let model = ModelField::new(mtm, model_hint, move |id| send(choose(id)));
         let [combo, plain] = model.views();
         let view = row(
             mtm,
             &[
                 &entry(
                     mtm,
-                    &label(mtm, "Model"),
-                    &[&spinner, combo, plain, retry.view()],
+                    Label::new(mtm, "Model").view(),
+                    &[spinner.view(), combo, plain, retry.view()],
                 ),
                 notice.view(),
-                &model_hint,
+                &hint_view,
             ],
         );
         Self {
@@ -72,15 +70,13 @@ impl ModelRow {
     }
 
     pub(super) fn render(&self, service: &str, text: &TextView, can_change: bool) {
-        // SAFETY: a missing sender is allowed.
-        unsafe {
-            if text.list == ModelList::Loading {
-                self.spinner.startAnimation(None);
-            } else {
-                self.spinner.stopAnimation(None);
-            }
-        }
-        let again = || ("Try Again", self.reload.clone());
+        self.spinner.set(text.list == ModelList::Loading);
+        let again = || {
+            (
+                Face::new("Try Again", "arrow.clockwise"),
+                self.reload.clone(),
+            )
+        };
         self.retry
             .set((text.list == ModelList::Unavailable).then(again));
         self.notice.set(text.notice.as_ref());
@@ -92,14 +88,13 @@ impl ModelRow {
 pub(super) struct OwnModelCard {
     card: Card,
     feature: Feature,
-    provider: PopUp,
+    provider: Picker<Action>,
     model: ModelRow,
 }
 
 impl OwnModelCard {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send, feature: Feature) -> Self {
-        let provider = PopUp::choice(mtm, send);
-        name(provider.view(), "Provider and model");
+        let provider = menu(mtm, send, "Provider and model");
         let model = ModelRow::new(
             mtm,
             send,
@@ -108,7 +103,11 @@ impl OwnModelCard {
         );
         let provider_row = row(
             mtm,
-            &[&entry(mtm, &label(mtm, "Provider"), &[provider.view()])],
+            &[&entry(
+                mtm,
+                Label::new(mtm, "Provider").view(),
+                &[provider.view()],
+            )],
         );
         let card = Card::new(mtm, &[&provider_row, model.view()]);
         Self {
@@ -128,9 +127,13 @@ impl OwnModelCard {
         let services = model.text_services();
         let own = services
             .iter()
-            .map(|one| (one.name, choose(OwnModelAction::Choose(one.id))));
-        let common = ("Same as in Text", choose(OwnModelAction::UseCommon));
-        self.provider.set([common].into_iter().chain(own).collect());
+            .map(|one| (one.name.to_owned(), choose(OwnModelAction::Choose(one.id))));
+        let common = (
+            "Same as in Text".to_owned(),
+            choose(OwnModelAction::UseCommon),
+        );
+        self.provider
+            .offer([common].into_iter().chain(own).collect());
         let shown = model.own_model(self.feature);
         let place = shown
             .provider

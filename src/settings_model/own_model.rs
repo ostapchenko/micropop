@@ -155,7 +155,7 @@ impl SettingsModel {
         match self.pane {
             Pane::Prompts => self.look_up_own(Feature::Prompts),
             Pane::Translation => self.look_up_own(Feature::Translation),
-            Pane::General | Pane::Dictation | Pane::Audio | Pane::Text => Vec::new(),
+            Pane::General | Pane::Dictation | Pane::Audio | Pane::Text | Pane::About => Vec::new(),
         }
     }
 

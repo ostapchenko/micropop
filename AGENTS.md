@@ -17,6 +17,7 @@ This is a small native macOS menu bar app in Rust, built on AppKit through `objc
 - `src/settings_model/` — The decisions behind Settings. Its pages are in `src/ui/settings_window/`.
 - `src/store.rs` — Opens the SQLite database through Diesel and runs `migrations/`. In `src/store/`, `schema.rs` and `models/` follow the tables, `history.rs` and `settings.rs` read and write them, `entries.rs` saves what is still going on, and `worker.rs` is the only thread that uses the database.
 - `src/ui/` — Windows, pop-ups and the menu. They show what they are given and report what the owner does.
+- `src/ui/components/` — The parts they are made of: buttons, fields, labels, cards, menus, the sortable list, the `VoiceBar` at the lower left of everything that listens. Apart from tables and the model search, only these touch the controls, fonts and colors of AppKit.
 - `tests/` — Providers against local fake servers, and windows with real AppKit objects.
 
 ## Commands
@@ -35,6 +36,7 @@ Run `make lint` and `make test` before calling a change done.
 - Read the locked version's source first. Never guess the APIs of `objc2`, AppKit or Diesel. The `objc2` bindings in the Cargo registry say what exists and what is `unsafe`.
 - Match sibling files. Add a provider, feature or Settings page beside the others. A page also goes into `pages` in `src/ui/settings_window.rs` and into `sidebar.rs`.
 - Follow SOLID without extra layers. Each file has one job, and a feature never names a provider. Build nothing that is not needed yet.
+- Build windows from `src/ui/components/`. If a part is missing, add it there, without naming a feature, and never make an `NSButton`, `NSTextField` or `NSColor` in a window.
 - Fixed values that are shared or may change go into `src/config/`, also a provider's address and default model. View sizes and protocol details stay beside their code.
 - What the owner can choose goes into `Settings` with a default. `src/store/settings.rs` saves it as one key and a plain text, never JSON.
 - History tables start with `history_`. A new kind of entry gets a table of its own beside `history_entries`. Query with Diesel, and write SQL only in migrations and for `PRAGMA`.
@@ -47,6 +49,8 @@ Run `make lint` and `make test` before calling a change done.
 - Only shortcuts that open a feature are global. All other keys work only inside Micropop.
 - Insert by typing, with line breaks as spaces. Use the clipboard only when the user copies or pastes.
 - Design is minimal and native, in light and dark, with the logo at the top left. Add no package for looks.
+- Buttons have a symbol. Symbols have no color (`Ink`), and only what deletes something is red (`Face::danger`).
+- Titles and names are on the left. What can be done about them is on the right, and what deletes something is last.
 - Every control shows its state: loading, empty, failed or missing a key. Say what to do next, in short and plain words.
 - Use one name for a thing everywhere: on screen, in the code and in the README.
 - The README is for users. Keep it short, and leave out what the app already shows and how it is released.

@@ -5,16 +5,17 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSStackView, NSTextField, NSView};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSStackView, NSView};
 
 use super::Page;
-use super::form::{Card, entry, hint, label, page, row, section, title};
+use super::controls::{Send, menu};
 use super::key_row::{KeyActions, KeyRow};
 use super::option_row::OptionRow;
 use crate::settings_model::{Action, AudioAction, SettingsModel};
-use crate::ui::settings_controls::{PopUp, Send};
-use crate::ui::{column, name};
+use crate::ui::components::card::{Card, entry, hint, page, row, section};
+use crate::ui::components::label::Label;
+use crate::ui::components::layout::column;
+use crate::ui::components::picker::Picker;
 
 const KEY_ACTIONS: KeyActions = KeyActions {
     edit: |empty| Action::Audio(AudioAction::EditKey { empty }),
@@ -25,45 +26,47 @@ const KEY_ACTIONS: KeyActions = KeyActions {
 /// The controls for the audio provider, its key and its options, and for the voice provider.
 pub(super) struct AudioPage {
     view: Retained<NSStackView>,
-    provider: PopUp,
+    provider: Picker<Action>,
     key: KeyRow,
     /// Holds a row for each option of the chosen provider.
     options_view: Retained<NSStackView>,
     options: RefCell<Vec<OptionRow>>,
-    voice: PopUp,
-    voice_help: Retained<NSTextField>,
+    voice: Picker<Action>,
+    voice_help: Label,
     send: Send,
 }
 
 impl AudioPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let provider = PopUp::choice(mtm, send);
-        name(provider.view(), "Audio provider");
+        let provider = menu(mtm, send, "Audio provider");
         let key = KeyRow::new(mtm, send, KEY_ACTIONS);
         let options_view = column(mtm, &[]);
         options_view.setSpacing(0.0);
         let provider_row = row(
             mtm,
-            &[&entry(mtm, &label(mtm, "Provider"), &[provider.view()])],
+            &[&entry(
+                mtm,
+                Label::new(mtm, "Provider").view(),
+                &[provider.view()],
+            )],
         );
         let card = Card::new(mtm, &[&provider_row, key.view(), &options_view]);
-        let voice = PopUp::choice(mtm, send);
-        name(voice.view(), "Voice provider");
+        let voice = menu(mtm, send, "Voice provider");
         let voice_help = hint(mtm, "");
         let voice_card = Card::new(
             mtm,
             &[&row(
                 mtm,
                 &[
-                    &entry(mtm, &label(mtm, "Provider"), &[voice.view()]),
-                    &voice_help,
+                    &entry(mtm, Label::new(mtm, "Provider").view(), &[voice.view()]),
+                    voice_help.view(),
                 ],
             )],
         );
         let view = page(
             mtm,
             &[
-                &title(mtm, "Audio"),
+                Label::title(mtm, "Audio").view(),
                 &section(
                     mtm,
                     "Speech to Text",
@@ -93,10 +96,10 @@ impl AudioPage {
 
     fn render_voice(&self, model: &SettingsModel) {
         let voices = model.voices();
-        self.voice.set(
+        self.voice.offer(
             voices
                 .iter()
-                .map(|voice| (voice.name, Action::ChooseVoice(voice.id)))
+                .map(|voice| (voice.name.to_owned(), Action::ChooseVoice(voice.id)))
                 .collect(),
         );
         let chosen = model.voice();
@@ -105,8 +108,7 @@ impl AudioPage {
         self.voice.select(place);
         self.voice.view().setEnabled(model.can_change());
         let help = chosen.map_or("", |voice| voice.help);
-        self.voice_help.setStringValue(&NSString::from_str(help));
-        self.voice_help.setHidden(help.is_empty());
+        self.voice_help.set_or_hide(help);
     }
 
     fn render_options(&self, model: &SettingsModel) {
@@ -141,10 +143,15 @@ impl Page for AudioPage {
 
     fn render(&self, model: &SettingsModel) {
         let providers = model.audio_services();
-        self.provider.set(
+        self.provider.offer(
             providers
                 .iter()
-                .map(|one| (one.name, Action::Audio(AudioAction::Choose(one.id))))
+                .map(|one| {
+                    (
+                        one.name.to_owned(),
+                        Action::Audio(AudioAction::Choose(one.id)),
+                    )
+                })
                 .collect(),
         );
         let chosen = model.audio_service().map(|one| one.id);

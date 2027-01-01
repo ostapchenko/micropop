@@ -2,16 +2,16 @@
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSStackView, NSTextField, NSView};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSStackView, NSView};
 
 use super::Page;
-use super::form::{Card, entry, hint, label, page, row, section, title};
+use super::controls::{Send, menu};
 use super::key_row::{KeyActions, KeyRow};
 use super::model_row::ModelRow;
 use crate::settings_model::{Action, SettingsModel, TextAction};
-use crate::ui::name;
-use crate::ui::settings_controls::{PopUp, Send};
+use crate::ui::components::card::{Card, entry, hint, page, row, section};
+use crate::ui::components::label::Label;
+use crate::ui::components::picker::Picker;
 
 const KEY_ACTIONS: KeyActions = KeyActions {
     edit: |empty| Action::Text(TextAction::EditKey { empty }),
@@ -22,16 +22,15 @@ const KEY_ACTIONS: KeyActions = KeyActions {
 /// The controls for the text provider, its key and its model.
 pub(super) struct TextPage {
     view: Retained<NSStackView>,
-    service: PopUp,
-    help: Retained<NSTextField>,
+    service: Picker<Action>,
+    help: Label,
     key: KeyRow,
     model: ModelRow,
 }
 
 impl TextPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let service = PopUp::choice(mtm, send);
-        name(service.view(), "Text provider");
+        let service = menu(mtm, send, "Text provider");
         let help = hint(mtm, "");
         let key = KeyRow::new(mtm, send, KEY_ACTIONS);
         let model = ModelRow::new(
@@ -44,15 +43,15 @@ impl TextPage {
         let service_row = row(
             mtm,
             &[
-                &entry(mtm, &label(mtm, "Provider"), &[service.view()]),
-                &help,
+                &entry(mtm, Label::new(mtm, "Provider").view(), &[service.view()]),
+                help.view(),
             ],
         );
         let card = Card::new(mtm, &[&service_row, key.view(), model.view()]);
         let view = page(
             mtm,
             &[
-                &title(mtm, "Text"),
+                Label::title(mtm, "Text").view(),
                 &section(
                     mtm,
                     "",
@@ -80,12 +79,12 @@ impl Page for TextPage {
 
     fn render(&self, model: &SettingsModel) {
         let services = model.text_services();
-        self.service.set(
+        self.service.offer(
             services
                 .iter()
                 .map(|service| {
                     let choose = TextAction::Choose(service.id);
-                    (service.name, Action::Text(choose))
+                    (service.name.to_owned(), Action::Text(choose))
                 })
                 .collect(),
         );
@@ -103,8 +102,7 @@ impl Page for TextPage {
             self.key.render(key);
         }
         let help = text.as_ref().map_or("", |text| text.help);
-        self.help.setStringValue(&NSString::from_str(help));
-        self.help.setHidden(help.is_empty());
+        self.help.set_or_hide(help);
         if let Some(text) = &text {
             let service = chosen.unwrap_or_default();
             self.model.render(service, text, model.can_change());

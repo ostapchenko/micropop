@@ -657,10 +657,29 @@ fn every_hint_fits_beside_the_wave(mtm: MainThreadMarker) {
         // SAFETY: the superview is alive as long as the window, which the fixture holds.
         let row = unsafe { hint.superview() }.unwrap();
         assert!(hint.frame().size.width >= hint.intrinsicContentSize().width);
-        // The wave is 237 wide. A label reaches 2 points past its text on each side.
+        // A label reaches 2 points past its text on each side.
         let (left, right) = (hint.frame().origin.x, hint.frame().max().x);
-        assert!(left >= 237.0 && right <= row.frame().size.width + 2.0);
+        let bar = row.subviews().objectAtIndex(0).frame().max().x;
+        assert!(bar > 0.0 && left >= bar && right <= row.frame().size.width + 2.0);
     }
+}
+
+fn the_microphone_beside_the_wave_finishes_the_dictation(mtm: MainThreadMarker) {
+    let popup = Fixture::new(mtm);
+    let microphone = || {
+        let mut buttons = views::<NSButton>(&popup.window).into_iter();
+        buttons.find(|button| {
+            let label = button.accessibilityLabel().map(|label| label.to_string());
+            label.as_deref() == Some("Stop dictating") && !button.isHiddenOrHasHiddenAncestor()
+        })
+    };
+    let render = |state| popup.popup.render(&Stage::Running(state), "hello", None);
+    render(State::Listening);
+    // SAFETY: the sender may be anything, also nothing.
+    unsafe { microphone().unwrap().performClick(None) };
+    assert_eq!(popup.events(), [Event::Enter { repeat: false }]);
+    render(State::Finished);
+    assert!(microphone().is_none());
 }
 
 fn the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks(mtm: MainThreadMarker) {
@@ -757,6 +776,7 @@ run_checks![
     command_comma_h_and_q_run_commands,
     the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks,
     every_hint_fits_beside_the_wave,
+    the_microphone_beside_the_wave_finishes_the_dictation,
     the_wave_moves_only_while_listening,
     every_typed_character_arrives_whatever_the_layout,
     typed_line_breaks_arrive_as_spaces,

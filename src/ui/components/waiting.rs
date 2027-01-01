@@ -83,13 +83,13 @@ impl DotsView {
 }
 
 /// The dots, which move only while they are shown.
-pub(super) struct Waiting {
+pub(in crate::ui) struct Waiting {
     view: Retained<DotsView>,
     ticker: Ticker,
 }
 
 impl Waiting {
-    pub(super) fn new(mtm: MainThreadMarker) -> Self {
+    pub(in crate::ui) fn new(mtm: MainThreadMarker) -> Self {
         let view = DotsView::new(mtm);
         for (side, length) in [(view.widthAnchor(), WIDTH), (view.heightAnchor(), HEIGHT)] {
             side.constraintEqualToConstant(length).setActive(true);
@@ -102,7 +102,7 @@ impl Waiting {
         }
     }
 
-    pub(super) fn set(&self, waiting: bool) {
+    pub(in crate::ui) fn set(&self, waiting: bool) {
         if !waiting {
             self.ticker.stop();
         } else if !self.ticker.is_running() {
@@ -117,7 +117,7 @@ impl Waiting {
     }
 
     /// The view to put in a layout.
-    pub(super) fn view(&self) -> &NSView {
+    pub(in crate::ui) fn view(&self) -> &NSView {
         &self.view
     }
 }

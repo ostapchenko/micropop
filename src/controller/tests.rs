@@ -98,8 +98,6 @@ pub(super) enum Call {
     ShowHistory,
     RenderHistory,
     CloseHistory,
-    ShowAbout,
-    CloseAbout,
     ShowSettings,
     RenderSettings,
     CloseSettings,
@@ -687,14 +685,6 @@ impl Archive for FakePlatform {
 }
 
 impl Platform for FakePlatform {
-    fn show_about(&mut self) {
-        self.log(Call::ShowAbout);
-    }
-
-    fn close_about(&mut self) {
-        self.log(Call::CloseAbout);
-    }
-
     fn after(&mut self, delay: Duration, _session: Session, timer: Timer) {
         self.log(Call::After(delay, timer));
     }
@@ -1991,28 +1981,6 @@ fn a_character_that_cannot_be_typed_brings_the_pop_up_back() {
         [Call::Type('h'), Call::Render, Call::BringBack]
     );
     assert!(rig.notice_text().contains("could not be typed"));
-}
-
-#[test]
-fn closing_about_returns_the_keyboard_to_the_previous_app() {
-    let mut rig = Rig::idle();
-    rig.controller.open_about(rig.now);
-    assert_eq!(rig.calls(), [Call::ShowAbout]);
-    rig.controller.platform.active = true;
-
-    rig.controller.about_closed();
-
-    assert_eq!(rig.calls(), [Call::CloseAbout, Call::HideApp]);
-}
-
-#[test]
-fn about_does_not_disturb_a_dictation() {
-    let mut rig = Rig::listening();
-    rig.controller.open_about(rig.now);
-    rig.controller.platform.active = true;
-    rig.controller.about_closed();
-    assert_eq!(rig.calls(), [Call::ShowAbout, Call::CloseAbout]);
-    assert!(rig.is_open());
 }
 
 fn shortcut(rig: &mut Rig) {

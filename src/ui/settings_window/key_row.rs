@@ -3,22 +3,21 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::runtime::{ProtocolObject, Sel};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSControl, NSControlTextEditingDelegate, NSSecureTextField, NSStackView, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSView,
-};
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_app_kit::{NSStackView, NSStackViewDistribution};
+use objc2_foundation::ns_string;
 
-use super::form::{entry, hint, label, notice, row};
+use super::controls::Send;
 use crate::secrets::ApiKey;
 use crate::settings_model::{Action, KeyView};
-use crate::ui::controls::ComputedButton;
-use crate::ui::name;
-use crate::ui::notice::NoticeView;
-use crate::ui::settings_controls::Send;
+use crate::ui::components::button::{Button, Face};
+use crate::ui::components::card::{FIELD_WIDTH, entry, hint, notice, row};
+use crate::ui::components::field::TextField;
+use crate::ui::components::label::Label;
+use crate::ui::components::layout::{line, set_width};
+use crate::ui::components::name;
+use crate::ui::components::notice::NoticeView;
 
 /// What the row leads to, which depends on whose key it is.
 #[derive(Clone, Copy)]
@@ -31,115 +30,52 @@ pub(super) struct KeyActions {
     pub(super) save: fn(ApiKey) -> Action,
 }
 
-struct DelegateIvars {
-    edit: fn(bool) -> Action,
-    send: Send,
-}
-
-define_class!(
-    // SAFETY: NSObject puts no requirements on subclasses, and KeyDelegate does not implement
-    // Drop.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = DelegateIvars]
-    struct KeyDelegate;
-
-    // SAFETY: NSObjectProtocol has no requirements beyond what NSObject provides.
-    unsafe impl NSObjectProtocol for KeyDelegate {}
-
-    // SAFETY: the method signatures match those of NSControlTextEditingDelegate.
-    unsafe impl NSControlTextEditingDelegate for KeyDelegate {
-        #[unsafe(method(controlTextDidChange:))]
-        fn text_did_change(&self, notification: &NSNotification) {
-            let field = notification.object();
-            if let Some(field) = field.and_then(|field| field.downcast().ok()) {
-                self.report_edit(&field);
-            }
-        }
-
-        #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn do_command(&self, control: &NSControl, _text_view: &NSTextView, command: Sel) -> bool {
-            // Deleting in an empty field changes no text, but it is how the owner clears a
-            // field that says "Saved".
-            let deletes = command == sel!(deleteBackward:) || command == sel!(deleteForward:);
-            let field = control
-                .downcast_ref::<NSSecureTextField>()
-                .filter(|field| deletes && typed_key(field).is_empty());
-            if let Some(field) = field {
-                self.report_edit(field);
-            }
-            field.is_some()
-        }
-    }
-
-    // SAFETY: NSTextFieldDelegate has only optional methods, and none is implemented.
-    unsafe impl NSTextFieldDelegate for KeyDelegate {}
-);
-
-impl KeyDelegate {
-    fn new(mtm: MainThreadMarker, edit: fn(bool) -> Action, send: Send) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(DelegateIvars { edit, send });
-        // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
-        unsafe { msg_send![super(this), init] }
-    }
-
-    fn report_edit(&self, field: &NSSecureTextField) {
-        let empty = typed_key(field).is_empty();
-        (self.ivars().send)((self.ivars().edit)(empty));
-    }
-}
-
-fn typed_key(field: &NSSecureTextField) -> ApiKey {
-    ApiKey::new(&field.stringValue().to_string())
-}
-
 /// The field for the API key, its buttons and what is said about it.
 pub(super) struct KeyRow {
     view: Retained<NSStackView>,
-    field: Retained<NSSecureTextField>,
-    test: ComputedButton,
-    save: ComputedButton,
+    field: TextField,
+    test: Button,
+    save: Button,
     notice: NoticeView,
-    hint: Retained<NSTextField>,
+    hint: Label,
     /// The [`KeyView::field`] shown.
     shown: Cell<u64>,
-    // The field holds it weakly.
-    _delegate: Retained<KeyDelegate>,
 }
 
 impl KeyRow {
     /// A row for the key of the provider that `actions` are about.
     pub(super) fn new(mtm: MainThreadMarker, send: &Send, actions: KeyActions) -> Self {
-        let field = NSSecureTextField::new(mtm);
-        name(&field, "API key");
-        field
-            .widthAnchor()
-            .constraintEqualToConstant(210.0)
-            .setActive(true);
+        let field = TextField::secret(mtm, "API key", {
+            let send = Rc::clone(send);
+            move |typed| send((actions.edit)(ApiKey::new(&typed).is_empty()))
+        });
         // The key is read from the field only when a button needs it.
-        let button = |title, action: fn(ApiKey) -> Action| {
-            let (field, send) = (field.clone(), Rc::clone(send));
-            ComputedButton::new(mtm, title, move || send(action(typed_key(&field))))
+        let button = |face, action: fn(ApiKey) -> Action| {
+            let (field, send) = (field.view().clone(), Rc::clone(send));
+            Button::new(mtm, move || {
+                send(action(ApiKey::new(&field.stringValue().to_string())));
+            })
+            .with(face)
         };
-        let test = button("Test", actions.test);
-        let save = button("Save", actions.save);
+        let test = button(Face::new("Test", "bolt"), actions.test);
+        let save = button(Face::new("Save", "checkmark"), actions.save);
         name(test.view(), "Test API key");
         name(save.view(), "Save API key");
         // Return saves.
         save.view().setKeyEquivalent(ns_string!("\r"));
-        let delegate = KeyDelegate::new(mtm, actions.edit, Rc::clone(send));
-        // SAFETY: the field holds its delegate weakly, and `KeyRow` keeps it.
-        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
         let notice = notice(mtm);
         let hint = hint(mtm, "");
-        hint.setHidden(false);
-        let controls: [&NSView; 3] = [&field, test.view(), save.view()];
+        hint.view().setHidden(false);
+        // The field takes what the buttons leave.
+        let controls = line(mtm, &[field.view(), test.view(), save.view()]);
+        controls.setDistribution(NSStackViewDistribution::Fill);
+        set_width(&controls, FIELD_WIDTH);
         let view = row(
             mtm,
             &[
-                &entry(mtm, &label(mtm, "API key"), &controls),
+                &entry(mtm, Label::new(mtm, "API key").view(), &[&controls]),
                 notice.view(),
-                &hint,
+                hint.view(),
             ],
         );
         Self {
@@ -150,7 +86,6 @@ impl KeyRow {
             notice,
             hint,
             shown: Cell::new(0),
-            _delegate: delegate,
         }
     }
 
@@ -160,14 +95,13 @@ impl KeyRow {
 
     pub(super) fn render(&self, key: &KeyView) {
         if self.shown.replace(key.field) != key.field {
-            self.field.setStringValue(ns_string!(""));
+            self.field.set("");
         }
-        self.field
-            .setPlaceholderString(Some(&NSString::from_str(key.placeholder)));
-        self.field.setEnabled(key.can_edit);
+        self.field.set_placeholder(key.placeholder);
+        self.field.view().setEnabled(key.can_edit);
         self.test.view().setEnabled(key.can_test);
         self.save.view().setEnabled(key.can_save);
         self.notice.set(key.notice.as_ref());
-        self.hint.setStringValue(&NSString::from_str(key.hint));
+        self.hint.set(key.hint);
     }
 }

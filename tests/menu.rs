@@ -57,7 +57,6 @@ fn the_prompts_are_listed_between_the_features_and_the_rest(mtm: MainThreadMarke
         "History",
         "Settings…",
         "-",
-        "About Micropop",
         "Quit Micropop",
     ];
     assert_eq!(titles(&menu), expected);
@@ -87,7 +86,7 @@ fn shortcuts_are_shown_beside_what_they_open(mtm: MainThreadMarker) {
         .iter()
         .map(|item| item.keyEquivalent().to_string())
         .collect::<Vec<_>>();
-    assert_eq!(keys, ["m", "", "", "", "e", "q", "", "h", ",", "", "", "q"]);
+    assert_eq!(keys, ["m", "", "", "", "e", "q", "", "h", ",", "", "q"]);
 }
 
 run_checks![

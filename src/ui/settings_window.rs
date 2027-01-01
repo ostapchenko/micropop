@@ -1,8 +1,9 @@
 //! The Settings window. It shows a [`SettingsModel`] and reports what the owner does.
 
+mod about;
 mod audio;
+mod controls;
 mod dictation;
-mod form;
 mod general;
 mod key_row;
 mod model_field;
@@ -12,8 +13,6 @@ mod permission_row;
 mod prompts;
 mod shortcut_row;
 mod sidebar;
-mod suggestions;
-mod switch;
 mod text;
 mod translation;
 
@@ -26,8 +25,8 @@ use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraint,
-    NSScrollView, NSScrollerStyle, NSSplitViewController, NSSplitViewItem, NSStackView, NSView,
-    NSViewController, NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
+    NSScrollView, NSSplitViewController, NSSplitViewItem, NSStackView, NSView, NSViewController,
+    NSWindow, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_foundation::{
@@ -35,13 +34,16 @@ use objc2_foundation::{
     ns_string,
 };
 
-use super::notice::NoticeView;
-use super::settings_controls::{ActionButton, Send};
-use super::{TopDown, column, line, present};
+use super::components::button::Face;
+use super::components::card::{PAGE_WIDTH, actions, notice_of_width};
+use super::components::layout::{TopDown, around, column, scrolling, set_width};
+use super::components::notice::NoticeView;
+use super::present;
 use crate::settings_model::{Action, Pane, SettingsModel};
+use about::AboutPage;
 use audio::AudioPage;
+use controls::{ActionButton, Send};
 use dictation::DictationPage;
-use form::{PAGE_WIDTH, notice_of_width, set_width};
 use general::GeneralPage;
 use prompts::PromptsPage;
 use sidebar::Sidebar;
@@ -194,6 +196,7 @@ fn pages(mtm: MainThreadMarker, send: &Send) -> Vec<(Pane, Box<dyn Page>)> {
         (Pane::Translation, Box::new(TranslationPage::new(mtm, send))),
         (Pane::Audio, Box::new(AudioPage::new(mtm, send))),
         (Pane::Text, Box::new(TextPage::new(mtm, send))),
+        (Pane::About, Box::new(AboutPage::new(mtm))),
     ]
 }
 
@@ -235,7 +238,11 @@ impl SettingsWindow {
 
         let banner = notice_of_width(mtm, PAGE_WIDTH);
         let banner_buttons = [(); 2].map(|()| ActionButton::push(mtm, &send));
-        let banner_choices = line(mtm, &[banner_buttons[0].view(), banner_buttons[1].view()]);
+        let banner_choices = actions(
+            mtm,
+            PAGE_WIDTH,
+            &[banner_buttons[0].view(), banner_buttons[1].view()],
+        );
 
         let pages = pages(mtm, &send);
         let sidebar = Sidebar::new(mtm, &send);
@@ -297,8 +304,20 @@ impl SettingsWindow {
         self.banner_choices.setHidden(choices.is_empty());
         let mut choices = choices.into_iter();
         for button in &self.banner_buttons {
-            button.set(choices.next());
+            button.set(
+                choices
+                    .next()
+                    .map(|(title, action)| (banner_face(title, &action), action)),
+            );
         }
+    }
+}
+
+/// How a button of the banner looks.
+fn banner_face(title: &'static str, action: &Action) -> Face<'static> {
+    match action {
+        Action::StartOver | Action::ConfirmStartOver => Face::danger(title, "trash"),
+        _ => Face::new(title, "xmark"),
     }
 }
 
@@ -307,19 +326,11 @@ fn scrolled(mtm: MainThreadMarker, pages: &NSStackView) -> Retained<NSScrollView
     pages.setSpacing(12.0);
     pages.setEdgeInsets(NSEdgeInsets {
         top: 0.0,
-        left: MARGIN,
-        bottom: MARGIN,
-        right: MARGIN,
+        ..around(MARGIN)
     });
     set_width(pages, PAGE_WIDTH + 2.0 * MARGIN);
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDrawsBackground(false);
-    scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    // The other style takes room from the page.
-    scroll.setScrollerStyle(NSScrollerStyle::Overlay);
     let page = TopDown::around(mtm, pages);
-    scroll.setDocumentView(Some(&page));
+    let scroll = scrolling(mtm, &page);
     let clip = scroll.contentView();
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
         page.topAnchor().constraintEqualToAnchor(&clip.topAnchor()),

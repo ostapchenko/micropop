@@ -12,7 +12,7 @@
 
 mod support;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use global_hotkey::hotkey::Modifiers;
@@ -27,16 +27,15 @@ use micropop::settings_model::{
 };
 use micropop::speech::microphone::MicAccess;
 use micropop::store::StoreError;
-use micropop::ui::about_window::AboutWindow;
 use micropop::ui::settings_window::SettingsWindow;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSButton, NSComboBox, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSLinkAttributeName,
-    NSPopUpButton, NSScrollView, NSSecureTextField, NSSwitch, NSTableView, NSTextField,
-    NSTextInputClient, NSTextView, NSView, NSWindow,
+    NSAccessibility, NSApplication, NSButton, NSComboBox, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSEventType, NSImageView, NSLinkAttributeName, NSPopUpButton,
+    NSScrollView, NSSecureTextField, NSSwitch, NSTableView, NSTextField, NSTextInputClient,
+    NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{NSIndexSet, NSPoint, NSString};
 use support::{key_event, run_checks, show_unseen, views, with_window};
@@ -208,6 +207,13 @@ impl Fixture {
     fn click(&mut self, title: &str) -> Vec<Action> {
         // SAFETY: the sender may be anything, also nothing.
         unsafe { self.button(title).performClick(None) };
+        self.settle()
+    }
+
+    /// Clicks the button that is only a symbol and that `VoiceOver` calls this.
+    fn click_icon(&mut self, name: &str) -> Vec<Action> {
+        // SAFETY: the sender may be anything, also nothing.
+        unsafe { field_named::<NSButton>(self, name).performClick(None) };
         self.settle()
     }
 
@@ -438,31 +444,34 @@ fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
     );
 }
 
+/// What the menu of this name shows as chosen.
+fn chosen(settings: &Fixture, menu: &str) -> String {
+    let title = settings.menu(menu).titleOfSelectedItem();
+    title.unwrap().to_string()
+}
+
 fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, false);
-    assert_eq!(settings.button("Anything").state(), NSControlStateValueOn);
+    assert_eq!(chosen(&settings, "Topics"), "Anything");
     assert!(settings.shows("Topics help."));
 
-    settings.click("Mix up to 2");
+    settings.choose("Topics", "Mix up to 2");
     assert!(settings.shows("All of them.") && !settings.shows("Topics help."));
     assert!(settings.shows("Nothing chosen yet, so Anything is used."));
     assert_eq!(settings.choose("Add to Topics", "Biology"), [pick("b")]);
     assert_eq!(settings.choose("Add to Topics", "Art"), [pick("a")]);
 
     assert!(settings.find_button("Biology").is_some());
-    assert!(settings.shows("2 of 2 chosen"));
+    assert!(settings.shows("2 of 2"));
     assert!(!settings.menu("Add to Topics").isEnabled());
 
     let one_at_a_time = Action::Audio(AudioAction::StartPicking {
         option: "topics",
         one_at_a_time: true,
     });
-    assert_eq!(settings.click("One at a time"), [one_at_a_time]);
+    let sent = settings.choose("Topics", "One at a time");
+    assert_eq!(sent, [one_at_a_time]);
     assert!(settings.shows("Only one."));
-    assert_eq!(
-        settings.button("Mix up to 2").state(),
-        NSControlStateValueOff
-    );
     assert!(settings.find_button("Art").is_some(), "still chosen");
 }
 
@@ -486,7 +495,7 @@ fn a_choice_is_removed_with_a_click_or_the_keyboard(mtm: MainThreadMarker) {
         .window
         .sendEvent(&settings.event(NSEventType::KeyUp, SPACE, NONE));
     assert_eq!(settings.settle(), [unpick("b")]);
-    assert_eq!(settings.button("Anything").state(), NSControlStateValueOn);
+    assert_eq!(chosen(&settings, "Topics"), "Anything");
 }
 
 fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
@@ -504,10 +513,9 @@ fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
 fn unreadable_settings_lock_the_window_until_confirmed(mtm: MainThreadMarker) {
     let mut settings = Fixture::new(mtm, Err(StoreError::UnknownVersion), false);
     assert!(settings.shows("left as they are"));
-    for title in ["Anything", "Mix up to 2", "One at a time"] {
-        assert!(!settings.button(title).isEnabled(), "{title}");
+    for menu in ["Topics", "Tone"] {
+        assert!(!settings.menu(menu).isEnabled(), "{menu}");
     }
-    assert!(!settings.menu("Tone").isEnabled());
     turn_to(&mut settings, DICTATION);
     assert!(!settings.button("Record").isEnabled());
 
@@ -554,26 +562,20 @@ fn a_closed_window_is_freed_with_what_it_held(mtm: MainThreadMarker) {
 }
 
 fn about_says_what_micropop_is_and_links_to_the_website(mtm: MainThreadMarker) {
-    let closed = Rc::new(Cell::new(false));
-    let (_about, window) = with_window(mtm, || {
-        let closed = Rc::clone(&closed);
-        AboutWindow::new(mtm, move || closed.set(true))
-    });
-    let words: Vec<_> = views::<NSTextField>(&window)
-        .iter()
-        .map(|label| label.stringValue().to_string())
-        .collect();
+    let settings = on_page(mtm, ABOUT);
     let version = env!("CARGO_PKG_VERSION");
     for expected in [
         "Micropop",
         &format!("Version {version}"),
-        "A tiny helper that pops up over any app,\nthen gets out of your way.",
+        "A tiny helper that pops up over any app, then gets out of your way.",
         "Speak, write and ask with AI, right where you work.",
-        "ostapchen.com",
     ] {
-        assert!(words.iter().any(|text| text == expected), "{expected}");
+        assert!(settings.shows(expected), "{expected}");
     }
-    let link = views::<NSTextField>(&window).pop().unwrap();
+    let link = views::<NSTextField>(&settings.window)
+        .into_iter()
+        .find(|label| label.stringValue().to_string() == "ostapchen.com")
+        .unwrap();
     assert!(link.isSelectable() && link.allowsEditingTextAttributes());
     // SAFETY: the place is within the text, and no range is asked for.
     let url = unsafe {
@@ -585,10 +587,6 @@ fn about_says_what_micropop_is_and_links_to_the_website(mtm: MainThreadMarker) {
     // macOS reads the version from here.
     let plist = include_str!("../packaging/Info.plist");
     assert!(plist.contains(&format!("<string>{version}</string>")));
-
-    show_unseen(&window, || {});
-    window.close();
-    assert!(closed.get());
 }
 
 /// The places of the pages in the sidebar.
@@ -598,6 +596,7 @@ const PROMPTS: usize = 4;
 const TRANSLATION: usize = 5;
 const AUDIO: usize = 7;
 const TEXT: usize = 8;
+const ABOUT: usize = 10;
 
 /// The window on the page at this place.
 fn on_page(mtm: MainThreadMarker, place: usize) -> Fixture {
@@ -644,7 +643,7 @@ fn type_into(settings: &Fixture, view: &NSView, text: &str) {
 fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, true);
     let sidebar = views::<NSTableView>(&settings.window).remove(0);
-    assert_eq!(sidebar.numberOfRows(), 9);
+    assert_eq!(sidebar.numberOfRows(), 11);
     assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(AUDIO));
     assert!(settings.shows("Turns what you say into text"));
     assert_eq!(settings.sent(), [], "showing a page is not choosing it");
@@ -656,6 +655,7 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
         (TRANSLATION, Pane::Translation, "Translate while typing"),
         (AUDIO, Pane::Audio, "Turns what you say into text"),
         (TEXT, Pane::Text, "Writes the answers"),
+        (ABOUT, Pane::About, "A tiny helper"),
     ] {
         assert_eq!(turn_to(&mut settings, place), [Action::ShowPane(pane)]);
         assert!(settings.shows(words), "{words}");
@@ -671,7 +671,7 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
 fn the_translation_page_changes_languages_and_how_to_translate(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, TRANSLATION);
     let page = Action::Translation;
-    assert!(settings.shows("2 of 10. At least two are needed."));
+    assert!(settings.shows("2 of 10") && settings.shows("At least two are needed."));
     assert!(!settings.button("English").isEnabled());
     let add = page(TranslationAction::Add("de"));
     assert_eq!(settings.choose("Add a language", "German"), [add]);
@@ -819,17 +819,13 @@ fn the_general_page_changes_the_theme_sounds_and_history(mtm: MainThreadMarker) 
     assert!(settings.shows("Delete everything in History older than 30 days?"));
     let cancel = general(GeneralAction::CancelKeep);
     assert_eq!(settings.click("Cancel"), [cancel]);
-    let chosen = |settings: &Fixture| {
-        let menu = settings.menu("Keep history");
-        menu.titleOfSelectedItem().unwrap().to_string()
-    };
-    assert_eq!(chosen(&settings), "Forever");
+    assert_eq!(chosen(&settings, "Keep history"), "Forever");
     assert!(settings.find_button("Delete Older").is_none());
 
     settings.choose("Keep history", "30 days");
     let confirm = general(GeneralAction::ConfirmKeep);
     assert_eq!(settings.click("Delete Older"), [confirm]);
-    assert_eq!(chosen(&settings), "30 days");
+    assert_eq!(chosen(&settings, "Keep history"), "30 days");
 }
 
 fn getting_the_keyboard_is_reported(mtm: MainThreadMarker) {
@@ -840,7 +836,7 @@ fn getting_the_keyboard_is_reported(mtm: MainThreadMarker) {
 
 fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
-    settings.click("Edit");
+    settings.click_icon("Edit Refine message");
     let name = field_named::<NSTextField>(&settings, "Prompt name");
     assert_eq!(name.stringValue().to_string(), "Refine message");
     type_into(&settings, &name, "!");
@@ -865,7 +861,7 @@ fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
 
 fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
-    settings.click("Edit");
+    settings.click_icon("Edit Refine message");
     settings.click("All Prompts");
     settings.click("Add Prompt");
     let name = field_named::<NSTextField>(&settings, "Prompt name");
@@ -875,9 +871,76 @@ fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
     assert_eq!(settings.sent(), [], "filling the fields is not an edit");
 }
 
+/// The names of the prompts from top to bottom, as they are seen.
+fn listed_prompts(settings: &Fixture) -> Vec<String> {
+    settings.window.layoutIfNeeded();
+    let handles = views::<NSImageView>(&settings.window).into_iter();
+    let mut named: Vec<_> = handles
+        .filter_map(|handle| {
+            let label = handle.accessibilityLabel()?.to_string();
+            let title = label.strip_prefix("Reorder ")?.to_owned();
+            let frame = handle.convertRect_toView(handle.bounds(), None);
+            Some((frame.min().y, title))
+        })
+        .collect();
+    named.sort_by(|one, other| other.0.total_cmp(&one.0));
+    named.into_iter().map(|(_, title)| title).collect()
+}
+
+fn mouse(window: &NSWindow, kind: NSEventType, point: NSPoint) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind, point, NONE, 0.0, window.windowNumber(), None, 0, 1, 1.0,
+    )
+    .unwrap()
+}
+
+fn prompts_are_dragged_into_another_order(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, PROMPTS);
+    settings.window.layoutIfNeeded();
+    assert_eq!(
+        listed_prompts(&settings),
+        ["Refine message", "Quick question"]
+    );
+
+    // The name is as good to drag by as the symbol.
+    let label = views::<NSTextField>(&settings.window)
+        .into_iter()
+        .find(|label| label.stringValue().to_string() == "Refine message")
+        .unwrap();
+    let from = label.convertRect_toView(label.bounds(), None).min();
+    let content = settings.window.contentView().unwrap();
+    // The view around it is as large as the window.
+    let row = content.hitTest(from).unwrap();
+    let drag = |settings: &mut Fixture, down: f64| {
+        let to = NSPoint::new(from.x, from.y - down);
+        row.mouseDown(&mouse(&settings.window, NSEventType::LeftMouseDown, from));
+        row.mouseDragged(&mouse(&settings.window, NSEventType::LeftMouseDragged, to));
+        row.mouseUp(&mouse(&settings.window, NSEventType::LeftMouseUp, to));
+        settings.settle()
+    };
+    assert_eq!(drag(&mut settings, 5.0), [], "it falls back");
+    let id = settings.model.prompts()[0].id.clone();
+    let moved = Action::Prompt(PromptAction::Move { id, to: 1 });
+    assert_eq!(drag(&mut settings, 500.0), [moved]);
+    assert_eq!(
+        listed_prompts(&settings),
+        ["Quick question", "Refine message"]
+    );
+}
+
+fn a_prompt_is_deleted_from_the_list_after_a_question(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, PROMPTS);
+    settings.click_icon("Delete Refine message");
+    settings.click("Keep It");
+    assert_eq!(listed_prompts(&settings).len(), 2);
+    settings.click_icon("Delete Refine message");
+    settings.click("Delete This Prompt");
+    assert_eq!(listed_prompts(&settings), ["Quick question"]);
+}
+
 fn recording_a_prompt_s_shortcut_takes_the_keys(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
-    settings.click("Edit");
+    settings.click_icon("Edit Refine message");
     let recording = settings.click("Record");
     assert_eq!(recording, [Action::Prompt(PromptAction::Record)]);
     assert!(settings.shows("Press the new shortcut"));
@@ -1129,13 +1192,40 @@ fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
     assert!(text.isHiddenOrHasHiddenAncestor(), "it needs no key");
 }
 
+fn names_and_text_fields_are_in_line(mtm: MainThreadMarker) {
+    let left = |view: &NSView| view.convertRect_toView(view.bounds(), None).origin.x;
+    let mut settings = on_page(mtm, TEXT);
+    settings.window.layoutIfNeeded();
+    let key = left(&field_named::<NSSecureTextField>(&settings, "API key"));
+    let model = left(&field_named::<NSTextField>(&settings, "Model"));
+    assert!((key - model).abs() < 0.5, "{key} and {model}");
+
+    let sidebar = views::<NSTableView>(&settings.window).remove(0);
+    let names = |place: usize| {
+        let cell = sidebar.viewAtColumn_row_makeIfNecessary(0, place.cast_signed(), true);
+        let mut labels = cell.unwrap().subviews().into_iter();
+        left(
+            &labels
+                .find_map(|view| view.downcast::<NSTextField>().ok())
+                .unwrap(),
+        )
+    };
+    assert!((names(0) - names(GENERAL)).abs() < 0.5, "the logo's name");
+
+    turn_to(&mut settings, PROMPTS);
+    settings.click_icon("Edit Refine message");
+    settings.window.layoutIfNeeded();
+    let name = left(&field_named::<NSTextField>(&settings, "Prompt name"));
+    assert!((key - name).abs() < 0.5, "{key} and {name}");
+}
+
 fn every_page_is_accepted_on_a_screen_and_fits_its_width(mtm: MainThreadMarker) {
-    for place in [GENERAL, DICTATION, PROMPTS, AUDIO, TEXT] {
+    for place in [GENERAL, DICTATION, PROMPTS, AUDIO, TEXT, ABOUT] {
         let mut settings = on_page(mtm, place);
         let window = settings.window.clone();
         show_unseen(&window, || {
             if place == PROMPTS {
-                settings.click("Edit");
+                settings.click_icon("Edit Refine message");
                 settings.click("Delete…");
             }
         });
@@ -1222,12 +1312,15 @@ run_checks![
     a_prompt_is_edited_in_place,
     another_prompt_brings_its_own_texts_into_the_editor,
     recording_a_prompt_s_shortcut_takes_the_keys,
+    prompts_are_dragged_into_another_order,
+    a_prompt_is_deleted_from_the_list_after_a_question,
     typing_searches_the_models_and_return_takes_the_highlighted_one,
     leaving_a_search_keeps_the_model_unless_the_name_is_whole_or_new,
     escape_brings_the_model_back_and_closing_the_window_does_not_lose_a_name,
     a_model_is_picked_with_the_mouse,
     the_model_row_says_what_is_going_on,
     each_service_has_a_key_field_of_its_own,
+    names_and_text_fields_are_in_line,
     every_page_is_accepted_on_a_screen_and_fits_its_width,
     a_page_starts_at_its_top,
     about_says_what_micropop_is_and_links_to_the_website,

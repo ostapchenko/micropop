@@ -1,19 +1,20 @@
 //! The row that shows a message.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSButton, NSColor, NSImageView, NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView,
-    NSTextField, NSView,
-};
-use objc2_foundation::{NSArray, NSObject, NSString, ns_string};
+use objc2_app_kit::{NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView, NSView};
+use objc2_foundation::NSArray;
 
-use super::symbol;
+use super::button::{Button, Face};
+use super::color::Ink;
+use super::icon::Icon;
+use super::label::Label;
 use crate::notice::{Notice, NoticeAction};
 
-/// What a notice shows. The symbols differ in shape, so color is never the only sign.
+/// What a notice shows. The symbols differ in shape, as they have no color.
 #[derive(Debug, PartialEq, Eq)]
 struct Look<'a> {
     symbol: &'static str,
@@ -44,84 +45,41 @@ fn title(action: NoticeAction) -> &'static str {
     }
 }
 
-fn color(notice: &Notice) -> Retained<NSColor> {
-    match notice {
-        Notice::Error { .. } => NSColor::systemRedColor(),
-        Notice::Warning(_) => NSColor::systemOrangeColor(),
-        Notice::Info(_) => NSColor::systemBlueColor(),
-    }
-}
-
-struct TargetIvars {
-    action: Cell<Option<NoticeAction>>,
-    on_action: Box<dyn Fn(NoticeAction)>,
-}
-
-define_class!(
-    // SAFETY: NSObject puts no requirements on subclasses, and ActionTarget does not implement Drop.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = TargetIvars]
-    struct ActionTarget;
-
-    impl ActionTarget {
-        #[unsafe(method(act:))]
-        fn act(&self, _sender: &NSButton) {
-            if let Some(action) = self.ivars().action.get() {
-                (self.ivars().on_action)(action);
-            }
-        }
-    }
-);
-
-impl ActionTarget {
-    fn new(mtm: MainThreadMarker, on_action: Box<dyn Fn(NoticeAction)>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TargetIvars {
-            action: Cell::new(None),
-            on_action,
-        });
-        // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
 /// A row with a symbol, the message and sometimes a button; hidden without a notice.
-pub(super) struct NoticeView {
+pub(in crate::ui) struct NoticeView {
     row: Retained<NSStackView>,
-    icon: Retained<NSImageView>,
-    label: Retained<NSTextField>,
-    button: Retained<NSButton>,
-    // The button holds its target weakly.
-    target: Retained<ActionTarget>,
+    icon: Icon,
+    label: Label,
+    button: Button,
+    /// What a click on the button is for.
+    action: Rc<Cell<Option<NoticeAction>>>,
     shown: RefCell<Option<Notice>>,
 }
 
 impl NoticeView {
     /// An empty row; clicks on its button go to `on_action`.
-    pub(super) fn new(mtm: MainThreadMarker, on_action: impl Fn(NoticeAction) + 'static) -> Self {
-        let icon = NSImageView::new(mtm);
-        let label = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        let target = ActionTarget::new(mtm, Box::new(on_action));
-        // SAFETY: the target implements `act:` with a sender, and `NoticeView` keeps it alive.
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                ns_string!(""),
-                Some(&target),
-                Some(sel!(act:)),
-                mtm,
-            )
-        };
-        // The message gives way and wraps; the symbol and button keep their size.
-        label.setContentCompressionResistancePriority_forOrientation(
-            250.0,
-            NSLayoutConstraintOrientation::Horizontal,
-        );
-        label.setContentHuggingPriority_forOrientation(
+    pub(in crate::ui) fn new(
+        mtm: MainThreadMarker,
+        on_action: impl Fn(NoticeAction) + 'static,
+    ) -> Self {
+        let icon = Icon::new(mtm, Ink::Strong);
+        let action = Rc::<Cell<Option<NoticeAction>>>::default();
+        let button = Button::new(mtm, {
+            let action = Rc::clone(&action);
+            move || {
+                if let Some(action) = action.get() {
+                    on_action(action);
+                }
+            }
+        });
+        // The message wraps; the symbol and button keep their size.
+        let label = Label::wrapping(mtm, "").gives_way();
+        label.view().setContentHuggingPriority_forOrientation(
             1.0,
             NSLayoutConstraintOrientation::Horizontal,
         );
 
-        let views: [&NSView; 3] = [&icon, &label, &button];
+        let views: [&NSView; 3] = [icon.view(), label.view(), button.view()];
         let row = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), mtm);
         row.setAlignment(NSLayoutAttribute::FirstBaseline);
         row.setHidden(true);
@@ -130,13 +88,13 @@ impl NoticeView {
             icon,
             label,
             button,
-            target,
+            action,
             shown: RefCell::new(None),
         }
     }
 
     /// Shows this notice, or none.
-    pub(super) fn set(&self, notice: Option<&Notice>) {
+    pub(in crate::ui) fn set(&self, notice: Option<&Notice>) {
         if self.shown.borrow().as_ref() == notice {
             return;
         }
@@ -145,22 +103,17 @@ impl NoticeView {
         let Some(notice) = notice else { return };
 
         let look = look(notice);
-        self.icon
-            .setImage(symbol(look.symbol, look.kind).as_deref());
-        self.icon.setContentTintColor(Some(&color(notice)));
-        self.label.setStringValue(&NSString::from_str(look.text));
-        self.button.setHidden(look.button.is_none());
-        self.target
-            .ivars()
-            .action
-            .set(look.button.map(|(_, action)| action));
+        self.icon.set(look.symbol, look.kind);
+        self.label.set(look.text);
+        self.button.view().setHidden(look.button.is_none());
+        self.action.set(look.button.map(|(_, action)| action));
         if let Some((title, _)) = look.button {
-            self.button.setTitle(&NSString::from_str(title));
+            self.button.set(Face::new(title, "gearshape"));
         }
     }
 
     /// The view to put in a layout.
-    pub(super) fn view(&self) -> &NSView {
+    pub(in crate::ui) fn view(&self) -> &NSView {
         &self.row
     }
 }

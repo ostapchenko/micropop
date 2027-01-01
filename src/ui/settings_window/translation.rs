@@ -1,24 +1,25 @@
 //! The page about translating.
 
+use std::rc::Rc;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSStackView, NSTextField, NSView};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSStackView, NSView};
 
 use super::Page;
-use super::form::{Card, entry, hint, label, page, row, section, small, title};
+use super::controls::{Send, menu, switch};
 use super::model_row::OwnModelCard;
 use super::shortcut_row::ShortcutRow;
-use super::switch::Switch;
 use crate::config::behavior::MOST_LANGUAGES;
+use crate::services::Choice;
 use crate::settings_model::{
     Action, Feature, SettingsModel, TONES, TranslationAction, TranslationView,
 };
-use crate::ui::settings_controls::{ActionButton, PopUp, Send};
-use crate::ui::{column, line, name};
-
-/// How many languages fit beside each other.
-const IN_LINE: usize = 3;
+use crate::ui::components::card::{Card, entry, hint, page, row, section};
+use crate::ui::components::chips::Chips;
+use crate::ui::components::label::Label;
+use crate::ui::components::picker::Picker;
+use crate::ui::components::switch::Switch;
 
 /// The controls for the shortcut, the languages, how to translate, and the model.
 pub(super) struct TranslationPage {
@@ -27,7 +28,7 @@ pub(super) struct TranslationPage {
     takes_selection: Switch,
     languages: Languages,
     while_typing: Switch,
-    tone: PopUp,
+    tone: Picker<Action>,
     model: OwnModelCard,
 }
 
@@ -40,7 +41,7 @@ impl TranslationPage {
             "Record a new translation shortcut",
             "Opens a translation in any app.",
         );
-        let takes_selection = Switch::new(mtm, send, "Start with selected text", |on| {
+        let takes_selection = switch(mtm, send, "Start with selected text", |on| {
             Action::Translation(TranslationAction::TakeSelection(on))
         });
         let opening = Card::new(
@@ -51,22 +52,22 @@ impl TranslationPage {
                     mtm,
                     &[
                         &takes_selection.entry(mtm),
-                        &hint(
+                        hint(
                             mtm,
                             "What is selected in the app in front is filled in, and sent at once \
                              if you translate while typing. Some apps don't share their \
                              selection.",
-                        ),
+                        )
+                        .view(),
                     ],
                 ),
             ],
         );
         let languages = Languages::new(mtm, send);
-        let while_typing = Switch::new(mtm, send, "Translate while typing", |on| {
+        let while_typing = switch(mtm, send, "Translate while typing", |on| {
             Action::Translation(TranslationAction::WhileTyping(on))
         });
-        let tone = PopUp::choice(mtm, send);
-        name(tone.view(), "Tone");
+        let tone = menu(mtm, send, "Tone");
         let translating = Card::new(
             mtm,
             &[
@@ -74,22 +75,24 @@ impl TranslationPage {
                     mtm,
                     &[
                         &while_typing.entry(mtm),
-                        &hint(
+                        hint(
                             mtm,
                             "Sends the text whenever you pause. Turned off, only Enter sends it, \
                              which costs less.",
-                        ),
+                        )
+                        .view(),
                     ],
                 ),
                 &row(
                     mtm,
                     &[
-                        &entry(mtm, &label(mtm, "Tone"), &[tone.view()]),
-                        &hint(
+                        &entry(mtm, Label::new(mtm, "Tone").view(), &[tone.view()]),
+                        hint(
                             mtm,
                             "For languages that address people differently, such as tú and usted in \
                              Spanish.",
-                        ),
+                        )
+                        .view(),
                     ],
                 ),
             ],
@@ -98,7 +101,7 @@ impl TranslationPage {
         let view = page(
             mtm,
             &[
-                &title(mtm, "Translation"),
+                Label::title(mtm, "Translation").view(),
                 &section(mtm, "", opening.view(), ""),
                 &section(mtm, "Languages", languages.card.view(), ""),
                 &section(mtm, "Translating", translating.view(), ""),
@@ -134,12 +137,12 @@ impl Page for TranslationPage {
         self.takes_selection.set(shown.takes_selection, can_change);
         self.languages.render(&shown, can_change);
         self.while_typing.set(shown.while_typing, can_change);
-        self.tone.set(
+        self.tone.offer(
             TONES
                 .iter()
                 .map(|(tone, title)| {
                     let set = TranslationAction::SetTone(*tone);
-                    (*title, Action::Translation(set))
+                    (title.to_string(), Action::Translation(set))
                 })
                 .collect(),
         );
@@ -152,85 +155,40 @@ impl Page for TranslationPage {
 /// The languages to translate between.
 struct Languages {
     card: Card,
-    /// One for each language there can be.
-    chips: Vec<ActionButton>,
-    /// The chips in lines.
-    lines: Vec<Retained<NSStackView>>,
-    add: PopUp,
-    count: Retained<NSTextField>,
+    chips: Chips<&'static str>,
+    hint: Label,
 }
 
 impl Languages {
     fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let chips: Vec<_> = (0..MOST_LANGUAGES)
-            .map(|_| ActionButton::removable(mtm, send))
-            .collect();
-        let lines: Vec<_> = chips
-            .chunks(IN_LINE)
-            .map(|chips| {
-                let buttons: Vec<&NSView> = chips.iter().map(|chip| &***chip.view()).collect();
-                line(mtm, &buttons)
-            })
-            .collect();
-        let rows: Vec<&NSView> = lines.iter().map(|line| &***line).collect();
-        let add = PopUp::titled(mtm, "Add", send);
-        name(add.view(), "Add a language");
-        let count = small(mtm, "");
-        let card = Card::new(
+        let (adds, removes) = (Rc::clone(send), Rc::clone(send));
+        let chips = Chips::new(
             mtm,
-            &[&row(
-                mtm,
-                &[
-                    &column(mtm, &rows),
-                    &line(mtm, &[add.view(), &count]),
-                    &hint(mtm, "Offered on both sides, in this order."),
-                ],
-            )],
+            "Add a language",
+            move |value| adds(Action::Translation(TranslationAction::Add(value))),
+            move |value| removes(Action::Translation(TranslationAction::Remove(value))),
         );
-        Self {
-            card,
-            chips,
-            lines,
-            add,
-            count,
-        }
+        let hint = hint(mtm, "");
+        let card = Card::new(mtm, &[&row(mtm, &[chips.view(), hint.view()])]);
+        Self { card, chips, hint }
     }
 
     fn render(&self, shown: &TranslationView, can_change: bool) {
-        let mut languages = shown.languages.iter();
-        for chip in &self.chips {
-            let language = languages.next();
-            chip.set(language.map(|language| {
-                let remove = TranslationAction::Remove(language.value);
-                (language.label, Action::Translation(remove))
-            }));
-            if let Some(language) = language {
-                name(chip.view(), &format!("Remove {}", language.label));
-            }
-            chip.view().setEnabled(can_change && shown.can_remove);
-        }
-        let count = shown.languages.len();
-        for (place, line) in self.lines.iter().enumerate() {
-            line.setHidden(place * IN_LINE >= count);
-        }
-        self.add.set(
-            shown
-                .more
-                .iter()
-                .map(|language| {
-                    let add = TranslationAction::Add(language.value);
-                    (language.label, Action::Translation(add))
-                })
-                .collect(),
+        let titled = |language: &Choice| (language.label.to_owned(), language.value);
+        self.chips.set(
+            shown.languages.iter().map(titled).collect(),
+            can_change && shown.can_remove,
+            "",
         );
-        self.add
-            .view()
-            .setEnabled(can_change && !shown.more.is_empty());
-        let words = if shown.can_remove {
-            format!("{count} of {MOST_LANGUAGES}")
+        self.chips.offer(
+            shown.more.iter().map(titled).collect(),
+            can_change,
+            MOST_LANGUAGES,
+        );
+        self.hint.set_or_hide(if shown.can_remove {
+            "Offered on both sides, in this order."
         } else {
-            format!("{count} of {MOST_LANGUAGES}. At least two are needed.")
-        };
-        self.count.setStringValue(&NSString::from_str(&words));
+            "Offered on both sides, in this order. At least two are needed."
+        });
     }
 }

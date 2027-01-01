@@ -3,27 +3,26 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSBox, NSButton, NSColor, NSFont, NSFontWeightMedium, NSImageView, NSLayoutConstraint,
-    NSStackView, NSStackViewGravity, NSTextField, NSView, NSWindowOrderingMode,
-};
-use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSPoint, NSString, ns_string};
+use objc2_app_kit::{NSBox, NSLayoutConstraint, NSStackView, NSView, NSWindowOrderingMode};
+use objc2_foundation::{NSArray, NSPoint};
 
-use super::controls::{IconButton, listen_button, rounded};
+use super::components::button::{Button, Face, IconButton, listen_button};
+use super::components::color::{Ink, shade};
+use super::components::icon::Icon;
+use super::components::label::Label;
+use super::components::layout::{add_trailing, full_rows, line, rounded};
+use super::components::logo;
+use super::components::notice::NoticeView;
+use super::components::panel::Panel;
+use super::components::text_box::TextBox;
+use super::components::tip::Side;
+use super::components::voice_bar::{self, Listening, VoiceBar};
 use super::keys::{KeyAction, KeyPress, edit_command, key_action};
 use super::language_menu::LanguageMenu;
-use super::logo;
 use super::menu_bar::Command;
 use super::microphone_menu::MicrophoneMenu;
-use super::notice::NoticeView;
-use super::panel::Panel;
-use super::text_box::TextBox;
-use super::tip::Side;
-use super::waveform::{Motion, Waveform};
-use super::{column, line, shade, symbol};
 use crate::dictation::{Event, Next, State};
 use crate::level::Level;
 use crate::microphones::{Device, Devices, MenuEvent};
@@ -56,6 +55,17 @@ impl Stage {
         match self {
             Self::Starting | Self::WaitingForPermission => &State::Listening,
             Self::Running(state) => state,
+        }
+    }
+
+    /// What the microphone is doing.
+    fn listening(&self) -> Listening {
+        match self {
+            Self::Starting => Listening::Starting,
+            Self::WaitingForPermission => Listening::WaitingForPermission,
+            Self::Running(State::Listening) => Listening::On,
+            Self::Running(State::Finishing { .. }) => Listening::Finishing,
+            Self::Running(State::Finished | State::Failed(_) | State::Closed) => Listening::Off,
         }
     }
 }
@@ -127,7 +137,7 @@ impl DictationPopup {
         self.parts.text_box.end_composing();
         self.parts.listen.end_tip();
         self.parts.panel.hide();
-        self.parts.waveform.set(Motion::Hidden);
+        self.parts.voice.rest();
         self.parts.text_box.set_text("");
         self.parts.shown.replace(None);
     }
@@ -171,8 +181,8 @@ impl DictationPopup {
 
 struct Parts {
     panel: Panel,
-    status_icon: Retained<NSImageView>,
-    status_label: Retained<NSTextField>,
+    status_icon: Icon,
+    status_label: Label,
     languages: LanguageMenu,
     microphones: MicrophoneMenu,
     text_box: TextBox,
@@ -180,12 +190,10 @@ struct Parts {
     field: Retained<NSBox>,
     notice: NoticeView,
     /// Where the buttons are once there is something to insert.
-    waveform: Waveform,
-    buttons: [Retained<NSButton>; 2],
+    voice: VoiceBar,
+    buttons: [Button; 2],
     listen: IconButton,
-    hint: Retained<NSTextField>,
-    // The buttons hold their target weakly.
-    _target: Retained<ButtonTarget>,
+    hint: Label,
     on_event: Box<dyn Fn(Event)>,
     on_command: Box<dyn Fn(Command)>,
     /// The stage rendered last; `None` until the first render after opening.
@@ -202,27 +210,20 @@ impl Parts {
         on_menu: impl Fn(Menu) + 'static,
         on_command: Box<dyn Fn(Command)>,
     ) -> Self {
-        let status_icon = NSImageView::new(mtm);
-        let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
-        // SAFETY: the constant is a number that AppKit provides.
-        let weight = unsafe { NSFontWeightMedium };
-        status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
-            NSFont::systemFontSize(),
-            weight,
-        )));
+        let status_icon = Icon::new(mtm, Ink::Strong);
+        let status_label = Label::status(mtm);
         let logo = logo::tile(mtm, logo::SIDE);
-        let status_row = line(mtm, &[&logo, &status_icon, &status_label]);
+        let status_row = line(mtm, &[&logo, status_icon.view(), status_label.view()]);
         // The icon belongs to the words, and not to the logo.
         status_row.setCustomSpacing_afterView(12.0, &logo);
-        status_row.setCustomSpacing_afterView(5.0, &status_icon);
+        status_row.setCustomSpacing_afterView(5.0, status_icon.view());
         let on_menu = Rc::new(on_menu);
         let languages = LanguageMenu::new(mtm, {
             let on_menu = Rc::clone(&on_menu);
             move |value| on_menu(Menu::Language(value))
         });
         let microphones = MicrophoneMenu::new(mtm, move |event| on_menu(Menu::Microphone(event)));
-        status_row.addView_inGravity(languages.view(), NSStackViewGravity::Trailing);
-        status_row.addView_inGravity(microphones.view(), NSStackViewGravity::Trailing);
+        add_trailing(&status_row, &[languages.view(), microphones.view()]);
 
         let text_box = TextBox::new(mtm, MAX_LINES, "Dictated text", {
             let this = this.clone();
@@ -234,31 +235,32 @@ impl Parts {
         });
         let notice = NoticeView::new(mtm, on_action);
 
-        let target = ButtonTarget::new(mtm, this.clone());
-        let insert = button(mtm, "Insert", &target, sel!(insert:));
-        // Only looks like the default button: a real one would answer Enter itself.
-        insert.setBezelColor(Some(&NSColor::controlAccentColor()));
-        let copy = button(mtm, "Copy", &target, sel!(copyText:));
-        let hint = NSTextField::labelWithString(ns_string!(""), mtm);
-        hint.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
-        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let waveform = Waveform::new(mtm, level);
-        let listen = IconButton::new(mtm, Side::Above, {
+        let on_click = |act: fn(&Self)| {
             let this = this.clone();
             move || {
                 if let Some(parts) = this.upgrade() {
-                    (parts.on_event)(Event::Listen);
+                    act(&parts);
                 }
             }
-        });
+        };
+        let insert = Button::new(mtm, on_click(|parts| parts.report(Event::InsertButton)))
+            .with(Face::new("Insert", "text.insert"))
+            .prominent();
+        let copy = Button::new(mtm, on_click(Self::copy)).with(Face::new("Copy", "doc.on.doc"));
+        let hint = Label::small(mtm);
+        let finish = on_click(|parts| parts.report(Event::Enter { repeat: false }));
+        let voice = VoiceBar::new(mtm, level, finish).without_words();
+        let listen = on_click(|parts| parts.report(Event::Listen));
+        let listen = IconButton::new(mtm, Side::Above, listen);
         listen_button(&listen, false);
-        let bottom_row = line(mtm, &[waveform.view(), &insert, &copy, listen.view()]);
-        bottom_row.addView_inGravity(&hint, NSStackViewGravity::Trailing);
+        let bottom_row = line(
+            mtm,
+            &[voice.view(), insert.view(), copy.view(), listen.view()],
+        );
+        add_trailing(&bottom_row, &[hint.view()]);
 
         let rows = [&status_row, text_box.view(), notice.view(), &bottom_row];
-        let content = full_rows(mtm, &rows);
+        let content = full_rows(mtm, &rows, WIDTH, MARGIN);
         let field = field_behind(mtm, text_box.view(), &content);
         let panel = Panel::new(mtm, &content, {
             let this = this.clone();
@@ -274,11 +276,10 @@ impl Parts {
             text_box,
             field,
             notice,
-            waveform,
+            voice,
             buttons: [insert, copy],
             listen,
             hint,
-            _target: target,
             on_event,
             on_command,
             shown: RefCell::new(None),
@@ -292,7 +293,9 @@ impl Parts {
         );
         if self.shown.borrow().as_ref() != Some(stage) {
             self.show_status(stage);
-            self.waveform.set(motion(stage));
+            let listening = stage.listening();
+            self.voice.set(listening);
+            self.voice.view().setHidden(listening == Listening::Off);
             self.shown.replace(Some(stage.clone()));
         }
         self.notice.set(notice);
@@ -323,11 +326,14 @@ impl Parts {
     }
 
     fn show_status(&self, stage: &Stage) {
-        let (name, color) = status_symbol(stage);
         let words = status(stage);
-        self.status_icon.setImage(symbol(name, words).as_deref());
-        self.status_icon.setContentTintColor(Some(&color));
-        self.status_label.setStringValue(&NSString::from_str(words));
+        let icon = status_symbol(stage);
+        // While it listens, the microphone beside the wave says it.
+        self.status_icon.view().setHidden(icon.is_none());
+        if let Some(name) = icon {
+            self.status_icon.set(name, words);
+        }
+        self.status_label.set(words);
     }
 
     /// Shows the hint and buttons that fit the state and whether there is text.
@@ -337,10 +343,9 @@ impl Parts {
             return;
         };
         let empty = self.text_box.is_empty();
-        self.hint
-            .setStringValue(&NSString::from_str(hint(state, empty)));
+        self.hint.set(hint(state, empty));
         for button in &self.buttons {
-            button.setHidden(!has_buttons(state, empty));
+            button.view().setHidden(!has_buttons(state, empty));
         }
         let readable = !empty && has_buttons(state, empty);
         self.listen.view().setHidden(!readable);
@@ -352,6 +357,10 @@ impl Parts {
         self.panel.fit();
         self.text_box.scroll_to_cursor();
         (self.on_event)(Event::Edited(self.text_box.text()));
+    }
+
+    fn report(&self, event: Event) {
+        (self.on_event)(event);
     }
 
     /// Acts on a key press, and says whether it did.
@@ -381,73 +390,9 @@ impl Parts {
     }
 }
 
-define_class!(
-    // SAFETY: NSObject puts no requirements on subclasses, and ButtonTarget does not implement Drop.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = Weak<Parts>]
-    struct ButtonTarget;
-
-    impl ButtonTarget {
-        #[unsafe(method(insert:))]
-        fn insert(&self, _sender: &NSButton) {
-            if let Some(parts) = self.ivars().upgrade() {
-                (parts.on_event)(Event::InsertButton);
-            }
-        }
-
-        #[unsafe(method(copyText:))]
-        fn copy_text(&self, _sender: &NSButton) {
-            if let Some(parts) = self.ivars().upgrade() {
-                parts.copy();
-            }
-        }
-    }
-);
-
-impl ButtonTarget {
-    fn new(mtm: MainThreadMarker, parts: Weak<Parts>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(parts);
-        // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
-        unsafe { msg_send![super(this), init] }
-    }
-}
-
-fn button(
-    mtm: MainThreadMarker,
-    title: &str,
-    target: &ButtonTarget,
-    action: Sel,
-) -> Retained<NSButton> {
-    let title = NSString::from_str(title);
-    // SAFETY: `target` implements the actions passed here, each taking the sender, and `Parts`
-    // keeps it as long as the buttons.
-    unsafe { NSButton::buttonWithTitle_target_action(&title, Some(target), Some(action), mtm) }
-}
-
-/// Full-width rows below each other, with a margin around them.
-fn full_rows(mtm: MainThreadMarker, rows: &[&NSView]) -> Retained<NSStackView> {
-    let column = column(mtm, rows);
-    column.setSpacing(10.0);
-    column.setEdgeInsets(NSEdgeInsets {
-        top: MARGIN,
-        left: MARGIN,
-        bottom: MARGIN,
-        right: MARGIN,
-    });
-    for row in rows {
-        row.widthAnchor()
-            .constraintEqualToConstant(WIDTH - 2.0 * MARGIN)
-            .setActive(true);
-    }
-    column
-}
-
 /// A hidden field around the text. It takes no room, so that showing it moves nothing.
 fn field_behind(mtm: MainThreadMarker, text: &NSView, content: &NSStackView) -> Retained<NSBox> {
-    let field = rounded(mtm, FIELD_RADIUS);
-    field.setBorderWidth(0.0);
-    field.setFillColor(&shade(FIELD_SHADE));
+    let field = rounded(mtm, FIELD_RADIUS, &shade(FIELD_SHADE));
     field.setHidden(true);
     field.setTranslatesAutoresizingMaskIntoConstraints(false);
     content.addSubview_positioned_relativeTo(&field, NSWindowOrderingMode::Below, None);
@@ -503,40 +448,22 @@ fn hint(state: &State, empty: bool) -> &'static str {
     }
 }
 
-/// The wave moves only while the microphone is on.
-fn motion(stage: &Stage) -> Motion {
-    match stage {
-        Stage::Starting | Stage::WaitingForPermission | Stage::Running(State::Finishing { .. }) => {
-            Motion::Resting
-        }
-        Stage::Running(State::Listening) => Motion::Moving,
-        Stage::Running(State::Finished | State::Failed(_) | State::Closed) => Motion::Hidden,
-    }
-}
-
 /// The words of the status row.
 fn status(stage: &Stage) -> &'static str {
     match stage {
-        Stage::Starting => "Starting…",
-        Stage::WaitingForPermission => "Waiting for microphone permission",
-        Stage::Running(State::Listening) => "Listening",
-        Stage::Running(State::Finishing { .. }) => "Finishing…",
         Stage::Running(State::Finished) => "Ready to edit or insert",
         Stage::Running(State::Failed(_)) => "Failed",
         Stage::Running(State::Closed) => "Closed",
+        live => voice_bar::status(live.listening()),
     }
 }
 
-/// The symbol of the status row and its color.
-fn status_symbol(stage: &Stage) -> (&'static str, Retained<NSColor>) {
+/// The symbol of the status row, once the microphone is off.
+fn status_symbol(stage: &Stage) -> Option<&'static str> {
     match stage {
-        Stage::Running(State::Listening) => ("mic.fill", NSColor::systemRedColor()),
-        Stage::Starting | Stage::WaitingForPermission | Stage::Running(State::Finishing { .. }) => {
-            ("ellipsis.circle", NSColor::secondaryLabelColor())
-        }
-        Stage::Running(State::Finished) => ("checkmark.circle.fill", NSColor::systemGreenColor()),
-        Stage::Running(State::Failed(_)) => ("xmark.circle.fill", NSColor::systemRedColor()),
-        Stage::Running(State::Closed) => ("circle", NSColor::secondaryLabelColor()),
+        Stage::Running(State::Finished) => Some("checkmark.circle.fill"),
+        Stage::Running(State::Failed(_)) => Some("xmark.circle.fill"),
+        _ => None,
     }
 }
 
@@ -596,13 +523,17 @@ mod tests {
     }
 
     #[test]
-    fn only_listening_shows_the_red_microphone() {
-        assert_eq!(
-            status_symbol(&Stage::Running(State::Listening)).0,
-            "mic.fill"
-        );
-        for stage in [Stage::Starting, Stage::WaitingForPermission] {
-            assert_eq!(status_symbol(&stage).0, "ellipsis.circle");
+    fn a_dictation_has_a_voice_bar_or_a_symbol_but_never_both() {
+        for stage in [
+            Stage::Starting,
+            Stage::WaitingForPermission,
+            Stage::Running(State::Listening),
+            Stage::Running(FINISHING),
+            Stage::Running(State::Finished),
+            Stage::Running(failed()),
+        ] {
+            let has_bar = stage.listening() != Listening::Off;
+            assert_ne!(has_bar, status_symbol(&stage).is_some(), "{stage:?}");
         }
     }
 

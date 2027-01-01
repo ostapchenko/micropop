@@ -12,12 +12,13 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRect, NSString};
 
-use super::form::set_width;
-use super::suggestions::Suggestions;
 use crate::settings_model::{ModelList, TextView, best, found, matching, search_hint};
-use crate::ui::name;
+use crate::ui::components::card::FIELD_WIDTH;
+use crate::ui::components::label::Label;
+use crate::ui::components::layout::set_width;
+use crate::ui::components::name;
+use crate::ui::components::suggestions::Suggestions;
 
-const WIDTH: f64 = 240.0;
 /// The part at the right end of a combo box that is its button.
 const BUTTON_WIDTH: f64 = 24.0;
 
@@ -58,7 +59,7 @@ pub(super) struct Ivars {
     combo: Retained<Combo>,
     /// In place of the combo box while there is nothing to search.
     plain: Retained<NSTextField>,
-    hint: Retained<NSTextField>,
+    hint: Label,
     suggestions: Retained<Suggestions>,
     /// Every model there is to pick from.
     models: RefCell<Vec<String>>,
@@ -125,7 +126,7 @@ impl ModelField {
     /// The field, which says in `hint` how a search goes.
     pub(super) fn new(
         mtm: MainThreadMarker,
-        hint: Retained<NSTextField>,
+        hint: Label,
         on_choice: impl Fn(String) + 'static,
     ) -> Retained<Self> {
         // Known only once everything inside is there.
@@ -150,7 +151,7 @@ impl ModelField {
         let plain = NSTextField::new(mtm);
         for field in [&*combo as &NSView, &plain] {
             name(field, "Model");
-            set_width(field, WIDTH);
+            set_width(field, FIELD_WIDTH);
         }
         let this = Self::alloc(mtm).set_ivars(Ivars {
             combo: combo.clone(),
@@ -214,7 +215,7 @@ impl ModelField {
             }
             field.setPlaceholderString(Some(&NSString::from_str(&text.placeholder)));
         }
-        ivars.hint.setStringValue(&NSString::from_str(&text.hint));
+        ivars.hint.set(&text.hint);
     }
 
     /// What is in the visible field.
@@ -237,7 +238,7 @@ impl ModelField {
         }
         let matches = matching(&models, &typed);
         let hint = search_hint(matches.len(), models.len());
-        ivars.hint.setStringValue(&NSString::from_str(&hint));
+        ivars.hint.set(&hint);
         if matches.is_empty() {
             ivars.suggestions.close();
         } else {

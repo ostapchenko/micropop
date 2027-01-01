@@ -27,7 +27,6 @@ use audio::Audio;
 use login::Login;
 use own_model::OwnModels;
 use permissions::Permissions;
-use prompts::Editing;
 use text::Text;
 
 pub use audio::{AudioAction, AudioInfo, OptionView};
@@ -57,6 +56,8 @@ pub enum Pane {
     Audio,
     /// The provider that writes text.
     Text,
+    /// What Micropop is, and its version.
+    About,
 }
 
 /// The key code of Escape.
@@ -299,8 +300,10 @@ pub struct SettingsModel {
     shortcut_notice: Option<(String, Notice)>,
     /// The shortcuts that do not work.
     shortcut_faults: BTreeMap<String, ShortcutFault>,
-    /// `None` while no prompt is edited.
-    editing: Option<Editing>,
+    /// The ID of the prompt that is edited.
+    editing: Option<String>,
+    /// The ID of the prompt that the owner is asked about deleting.
+    deleting: Option<String>,
     audio: Audio,
     text: Text,
     own_models: OwnModels,
@@ -325,6 +328,7 @@ impl SettingsModel {
             shortcut_notice: None,
             shortcut_faults: BTreeMap::new(),
             editing: None,
+            deleting: None,
             audio: Audio::new(services),
             text: Text::default(),
             own_models: OwnModels::default(),
@@ -352,6 +356,7 @@ impl SettingsModel {
     pub fn show_pane(&mut self, pane: Pane) -> Vec<Effect> {
         self.pane = pane;
         self.shorter_keep = None;
+        self.deleting = None;
         let mut effects = self.stop_recording();
         if self.open && self.storage != Storage::Loading {
             effects.extend(self.look_up_page());
@@ -600,8 +605,8 @@ impl SettingsModel {
                         .into(),
                 ),
                 vec![
-                    ("Replace Settings", Action::ConfirmStartOver),
                     ("Cancel", Action::CancelStartOver),
+                    ("Replace Settings", Action::ConfirmStartOver),
                 ],
             ),
             (Storage::Ready, Some(reason)) => (

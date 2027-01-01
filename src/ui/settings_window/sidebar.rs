@@ -7,24 +7,28 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSColor, NSControlTextEditingDelegate, NSLayoutConstraint, NSScrollView, NSTableCellView,
-    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
-    NSTextField, NSView,
+    NSControlTextEditingDelegate, NSLayoutConstraint, NSScrollView, NSTableCellView, NSTableColumn,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSView,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, ns_string,
 };
 
-use super::form::{label, small};
+use super::controls::Send;
 use crate::settings_model::{Action, Pane};
-use crate::ui::controls::symbol_tile;
-use crate::ui::settings_controls::Send;
-use crate::ui::{logo, name};
+use crate::ui::components::color::Ink;
+use crate::ui::components::icon::Icon;
+use crate::ui::components::label::Label;
+use crate::ui::components::layout::{scrolling, set_width};
+use crate::ui::components::{logo, name};
 
 const ROW_HEIGHT: f64 = 34.0;
-const ICON_SIDE: f64 = 22.0;
-/// Larger than the pages, so that it does not look like one.
-const LOGO_HEIGHT: f64 = 48.0;
+/// The size of a page's symbol.
+const SYMBOL: f64 = 14.0;
+/// The space that sets About apart.
+const GAP_HEIGHT: f64 = 14.0;
+/// Room around the logo, so that it does not look like a page.
+const LOGO_HEIGHT: f64 = 44.0;
 
 /// A row of the list.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,12 +37,14 @@ enum Entry {
     Logo,
     /// What the pages below have in common.
     Heading(&'static str),
+    /// Room before what belongs to no group.
+    Gap,
     /// A page.
     Page(Pane),
 }
 
 /// The list: what Micropop does, and below it who does the work.
-const ENTRIES: [Entry; 9] = [
+const ENTRIES: [Entry; 11] = [
     Entry::Logo,
     Entry::Page(Pane::General),
     Entry::Heading("Features"),
@@ -48,17 +54,20 @@ const ENTRIES: [Entry; 9] = [
     Entry::Heading("Providers"),
     Entry::Page(Pane::Audio),
     Entry::Page(Pane::Text),
+    Entry::Gap,
+    Entry::Page(Pane::About),
 ];
 
-/// What the list calls a page, and its symbol with the color behind it.
-fn look(pane: Pane) -> (&'static str, &'static str, Retained<NSColor>) {
+/// What the list calls a page, and its symbol.
+fn look(pane: Pane) -> (&'static str, &'static str) {
     match pane {
-        Pane::General => ("General", "gearshape.fill", NSColor::systemGrayColor()),
-        Pane::Dictation => ("Dictation", "mic.fill", NSColor::systemPinkColor()),
-        Pane::Prompts => ("Prompts", "text.bubble.fill", NSColor::systemOrangeColor()),
-        Pane::Translation => ("Translation", "translate", NSColor::systemGreenColor()),
-        Pane::Audio => ("Audio", "waveform", NSColor::systemTealColor()),
-        Pane::Text => ("Text", "sparkles", NSColor::systemBlueColor()),
+        Pane::General => ("General", "gearshape.fill"),
+        Pane::Dictation => ("Dictation", "mic.fill"),
+        Pane::Prompts => ("Prompts", "text.bubble.fill"),
+        Pane::Translation => ("Translation", "translate"),
+        Pane::Audio => ("Audio", "waveform"),
+        Pane::Text => ("Text", "sparkles"),
+        Pane::About => ("About", "info.circle.fill"),
     }
 }
 
@@ -104,17 +113,21 @@ define_class!(
             _column: Option<&NSTableColumn>,
             row: NSInteger,
         ) -> Option<Retained<NSView>> {
-            entry_at(row).map(|entry| match entry {
-                Entry::Page(pane) => Retained::into_super(cell(self.mtm(), pane)),
-                Entry::Logo => Retained::into_super(logo_cell(self.mtm())),
-                Entry::Heading(words) => Retained::into_super(heading(self.mtm(), words)),
-            })
+            let mtm = self.mtm();
+            let cell = entry_at(row).and_then(|entry| match entry {
+                Entry::Page(pane) => Some(cell(mtm, pane)),
+                Entry::Logo => Some(logo_cell(mtm)),
+                Entry::Heading(words) => Some(heading(mtm, words)),
+                Entry::Gap => None,
+            });
+            cell.map(Retained::into_super)
         }
 
         #[unsafe(method(tableView:heightOfRow:))]
         fn height_of_row(&self, _table: &NSTableView, row: NSInteger) -> f64 {
             match entry_at(row) {
                 Some(Entry::Logo) => LOGO_HEIGHT,
+                Some(Entry::Gap) => GAP_HEIGHT,
                 _ => ROW_HEIGHT,
             }
         }
@@ -176,9 +189,7 @@ impl Sidebar {
             table.setDataSource(Some(ProtocolObject::from_ref(&*list)));
             table.setDelegate(Some(ProtocolObject::from_ref(&*list)));
         }
-        let view = NSScrollView::new(mtm);
-        view.setDrawsBackground(false);
-        view.setDocumentView(Some(&table));
+        let view = scrolling(mtm, &table);
         Self { view, table, list }
     }
 
@@ -209,10 +220,12 @@ impl Sidebar {
 
 /// The heading of a group, low in its row so that it belongs to what follows.
 fn heading(mtm: MainThreadMarker, words: &str) -> Retained<NSTableCellView> {
-    let caption = small(mtm, words);
+    let label = Label::small(mtm);
+    label.set(words);
+    let caption = label.view();
     caption.setTranslatesAutoresizingMaskIntoConstraints(false);
     let cell = NSTableCellView::new(mtm);
-    cell.addSubview(&caption);
+    cell.addSubview(caption);
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
         caption
             .leadingAnchor()
@@ -227,32 +240,27 @@ fn heading(mtm: MainThreadMarker, words: &str) -> Retained<NSTableCellView> {
 /// The logo with Micropop's name.
 fn logo_cell(mtm: MainThreadMarker) -> Retained<NSTableCellView> {
     let logo = logo::tile(mtm, logo::LARGE_SIDE);
-    beside(mtm, &logo, &logo::caption(mtm, "Micropop"))
+    beside(mtm, &logo, &Label::caption(mtm, "Micropop"))
 }
 
 /// A page's icon and name.
 fn cell(mtm: MainThreadMarker, pane: Pane) -> Retained<NSTableCellView> {
-    let (words, image, color) = look(pane);
-    beside(
-        mtm,
-        &symbol_tile(mtm, image, &color, ICON_SIDE),
-        &label(mtm, words),
-    )
+    let (words, image) = look(pane);
+    let icon = Icon::new(mtm, Ink::Strong).sized(SYMBOL);
+    icon.set(image, "");
+    // As wide as the logo, so that all names are in line.
+    set_width(icon.view(), logo::LARGE_SIDE);
+    beside(mtm, icon.view(), &Label::new(mtm, words))
 }
 
 /// A cell with an image and words.
-fn beside(
-    mtm: MainThreadMarker,
-    image: &NSView,
-    caption: &NSTextField,
-) -> Retained<NSTableCellView> {
+fn beside(mtm: MainThreadMarker, image: &NSView, caption: &Label) -> Retained<NSTableCellView> {
+    let caption = caption.view();
     let cell = NSTableCellView::new(mtm);
     for view in [image, caption] {
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         cell.addSubview(view);
     }
-    // SAFETY: the cell holds the label strongly as its subview.
-    unsafe { cell.setTextField(Some(caption)) };
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
         image
             .leadingAnchor()

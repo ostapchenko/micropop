@@ -12,7 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
-use super::keys::KeyPress;
+use crate::ui::keys::KeyPress;
 
 const CORNER_RADIUS: f64 = 16.0;
 
@@ -121,7 +121,7 @@ impl KeyPanel {
 
 /// A borderless window that floats above every app and takes the keyboard without making
 /// Micropop the active app.
-pub struct Panel {
+pub(in crate::ui) struct Panel {
     window: Retained<KeyPanel>,
     content: Retained<NSView>,
 }
@@ -131,7 +131,7 @@ impl Panel {
     ///
     /// Every key press goes to `on_key` first, and no further if that returns true.
     #[must_use]
-    pub fn new(
+    pub(in crate::ui) fn new(
         mtm: MainThreadMarker,
         content: &NSView,
         on_key: impl Fn(KeyPress) -> bool + 'static,
@@ -146,7 +146,7 @@ impl Panel {
     /// As [`new`](Self::new), but text that cannot be edited can be selected with the mouse,
     /// so the panel is not dragged by it.
     #[must_use]
-    pub fn for_reading(
+    pub(in crate::ui) fn for_reading(
         mtm: MainThreadMarker,
         content: &NSView,
         on_key: impl Fn(KeyPress) -> bool + 'static,
@@ -186,7 +186,7 @@ impl Panel {
     }
 
     /// Opens the panel on the screen with the mouse pointer and gives it the keyboard.
-    pub fn show(&self) {
+    pub(in crate::ui) fn show(&self) {
         self.fit();
         self.place();
         self.focus();
@@ -205,19 +205,19 @@ impl Panel {
     }
 
     /// Opens the panel again where it was closed, and gives it the keyboard.
-    pub fn bring_back(&self) {
+    pub(in crate::ui) fn bring_back(&self) {
         self.fit();
         self.focus();
     }
 
     /// Whether the panel can be dragged at this point of its window.
     #[must_use]
-    pub fn is_handle(&self, point: NSPoint) -> bool {
+    pub(in crate::ui) fn is_handle(&self, point: NSPoint) -> bool {
         self.window.is_handle(point)
     }
 
     /// Gives an open panel the keyboard again, where it is.
-    pub fn focus(&self) {
+    pub(in crate::ui) fn focus(&self) {
         // The screen it was on may have been disconnected.
         let screens = NSScreen::screens(self.window.mtm());
         let frame = self.window.frame();
@@ -230,12 +230,12 @@ impl Panel {
     }
 
     /// Closes the panel. The keyboard returns to the active app by itself.
-    pub fn hide(&self) {
+    pub(in crate::ui) fn hide(&self) {
         self.window.orderOut(None);
     }
 
     /// Makes the panel as high as its content, keeping the top edge where it is.
-    pub fn fit(&self) {
+    pub(in crate::ui) fn fit(&self) {
         self.content.layoutSubtreeIfNeeded();
         let current = self.window.frame();
         let visible = self.window.screen().map(|screen| screen.visibleFrame());
@@ -248,12 +248,12 @@ impl Panel {
 
     /// Whether the panel has the keyboard.
     #[must_use]
-    pub fn has_keyboard(&self) -> bool {
+    pub(in crate::ui) fn has_keyboard(&self) -> bool {
         self.window.isKeyWindow()
     }
 
     /// The height of the screen the panel is on, without the menu bar and the Dock.
-    pub(super) fn screen_height(&self) -> f64 {
+    pub(in crate::ui) fn screen_height(&self) -> f64 {
         self.window
             .screen()
             .or_else(|| NSScreen::mainScreen(self.window.mtm()))
@@ -261,14 +261,14 @@ impl Panel {
     }
 
     /// Whether the cursor is in this view.
-    pub(super) fn is_focused(&self, view: &NSView) -> bool {
+    pub(in crate::ui) fn is_focused(&self, view: &NSView) -> bool {
         self.window
             .firstResponder()
             .is_some_and(|focus| focus.isEqual(Some(view)))
     }
 
     /// Puts the cursor in this view.
-    pub(super) fn focus_view(&self, view: &NSView) {
+    pub(in crate::ui) fn focus_view(&self, view: &NSView) {
         self.window.makeFirstResponder(Some(view));
     }
 }
@@ -297,7 +297,7 @@ fn background(mtm: MainThreadMarker, content: &NSView) -> Retained<NSVisualEffec
 }
 
 /// A rounded rectangle whose middle stretches to any size.
-pub(super) fn rounded_mask(radius: f64) -> Retained<NSImage> {
+pub(in crate::ui) fn rounded_mask(radius: f64) -> Retained<NSImage> {
     let side = radius * 2.0 + 1.0;
     let draw = RcBlock::new(move |rect: NSRect| {
         NSColor::blackColor().setFill();
@@ -341,7 +341,7 @@ fn opening_frame(size: NSSize, visible: NSRect) -> NSRect {
 
 /// The frame with a new height and the same top edge, moved up only if growing would take it off
 /// the screen. One the owner has dragged partly off stays there.
-pub(super) fn resized_frame(frame: NSRect, height: f64, visible: Option<NSRect>) -> NSRect {
+pub(in crate::ui) fn resized_frame(frame: NSRect, height: f64, visible: Option<NSRect>) -> NSRect {
     let resized = NSRect::new(
         NSPoint::new(frame.origin.x, frame.max().y - height),
         NSSize::new(frame.size.width, height),

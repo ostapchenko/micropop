@@ -12,7 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSString, ns_string};
 
-use super::logo;
+use super::components::logo;
 use crate::prompts::Prompt;
 use crate::shortcuts::{self, DICTATION, TRANSLATION, key_name};
 
@@ -29,8 +29,6 @@ pub enum Command {
     History,
     /// Change the settings.
     Settings,
-    /// Show what Micropop is, its version and its author.
-    About,
     /// Leave the app.
     Quit,
 }
@@ -45,10 +43,7 @@ const MENU: [&[(&str, Command)]; 3] = [
         ("History", Command::History),
         ("Settings…", Command::Settings),
     ],
-    &[
-        ("About Micropop", Command::About),
-        ("Quit Micropop", Command::Quit),
-    ],
+    &[("Quit Micropop", Command::Quit)],
 ];
 
 /// Leaves room between a title and its shortcut.
@@ -62,7 +57,6 @@ fn action(command: Command) -> Sel {
         Command::Translate => sel!(translate:),
         Command::History => sel!(history:),
         Command::Settings => sel!(settings:),
-        Command::About => sel!(about:),
         Command::Quit => sel!(quit:),
     }
 }
@@ -75,7 +69,7 @@ fn command_key(command: Command) -> &'static str {
         Command::History => "h",
         Command::Quit => "q",
         // Their shortcuts are global and can be changed; see `MenuBar::show_shortcut`.
-        Command::Dictate | Command::Translate | Command::Prompt(_) | Command::About => "",
+        Command::Dictate | Command::Translate | Command::Prompt(_) => "",
     }
 }
 
@@ -126,11 +120,6 @@ define_class!(
         #[unsafe(method(settings:))]
         fn settings(&self, _sender: &NSMenuItem) {
             (self.ivars())(Command::Settings);
-        }
-
-        #[unsafe(method(about:))]
-        fn about(&self, _sender: &NSMenuItem) {
-            (self.ivars())(Command::About);
         }
 
         #[unsafe(method(quit:))]

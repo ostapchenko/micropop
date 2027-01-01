@@ -18,7 +18,7 @@ use objc2_foundation::{
     NSURL,
 };
 
-use super::shade;
+use super::color::shade;
 use crate::markdown::{Block, Cell, Kind, Piece, parse};
 
 /// The space between two blocks, and between the items of a list.
@@ -87,7 +87,7 @@ impl CodeBlock {
 }
 
 /// This Markdown, ready to be shown in letters of this size.
-pub(super) fn rich(text: &str, size: f64) -> Retained<NSAttributedString> {
+pub(in crate::ui) fn rich(text: &str, size: f64) -> Retained<NSAttributedString> {
     let blocks = parse(text);
     let mut writer = Writer {
         size,

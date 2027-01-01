@@ -5,25 +5,26 @@ use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message as _};
-use objc2_app_kit::{
-    NSColor, NSLayoutConstraint, NSStackView, NSStackViewGravity, NSTextField, NSView,
-};
-use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSString};
+use objc2_app_kit::{NSLayoutConstraint, NSStackView, NSStackViewGravity, NSView};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint};
 
-use super::controls::{IconButton, listen_button, rounded, small_label};
+use super::components::button::{IconButton, listen_button};
+use super::components::color::{Ink, shade};
+use super::components::label::Label;
+use super::components::layout::{
+    add_trailing, around, column, line, rounded, set_height, set_width,
+};
+use super::components::logo;
+use super::components::motion::{Ticker, is_reduced, typed_further};
+use super::components::notice::NoticeView;
+use super::components::panel::Panel;
+use super::components::picker::Picker;
+use super::components::text_box::TextBox;
+use super::components::tip::Side as TipSide;
+use super::components::voice_bar::{Listening, VoiceBar};
+use super::components::waiting::Waiting;
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
-use super::listening::{Listening, microphone_button, motion, status};
-use super::logo;
 use super::menu_bar::Command;
-use super::motion::{Ticker, is_reduced, typed_further};
-use super::notice::NoticeView;
-use super::panel::Panel;
-use super::picker::Picker;
-use super::text_box::TextBox;
-use super::tip::Side as TipSide;
-use super::waiting::Waiting;
-use super::waveform::{Motion, Waveform};
-use super::{column, line, shade};
 use crate::draft::Cursor;
 use crate::languages;
 use crate::level::Level;
@@ -167,10 +168,7 @@ impl Half {
         head.addView_inGravity(language, NSStackViewGravity::Center);
         let symbols = line(mtm, buttons);
         symbols.setSpacing(14.0);
-        symbols
-            .heightAnchor()
-            .constraintEqualToConstant(SYMBOLS)
-            .setActive(true);
+        set_height(&symbols, SYMBOLS);
         let view = column(mtm, &[&head, text.view(), &symbols]);
         view.setSpacing(12.0);
         view.setEdgeInsets(around(PADDING));
@@ -191,7 +189,6 @@ struct Parts {
     from: Picker<Option<String>>,
     to: Picker<String>,
     swap: IconButton,
-    microphone: IconButton,
     copy: IconButton,
     insert: IconButton,
     /// Shown until the first words of a translation arrive.
@@ -200,9 +197,8 @@ struct Parts {
     typist: Ticker,
     /// The translation to show once all of it has been typed out.
     wanted: RefCell<String>,
-    waveform: Waveform,
-    status: Retained<NSTextField>,
-    hint: Retained<NSTextField>,
+    voice: VoiceBar,
+    hint: Label,
     notice: NoticeView,
     on_event: Box<dyn Fn(Event)>,
     on_command: Box<dyn Fn(Command)>,
@@ -228,33 +224,24 @@ impl Parts {
         let from = Picker::new(mtm, "Translate from", {
             let this = this.clone();
             move |code| with(&this, |parts| parts.report(Event::From(code)))
-        });
+        })
+        .plain();
         let to = Picker::new(mtm, "Translate to", {
             let this = this.clone();
             move |code| with(&this, |parts| parts.report(Event::To(code)))
-        });
-        for menu in [from.view(), to.view()] {
-            menu.setBordered(false);
-        }
+        })
+        .plain();
 
         let text = TextBox::new(mtm, MOST_LINES, "Text to translate", {
             let this = this.clone();
             move || with(&this, Self::edited)
         });
         text.set_placeholder("Enter text…");
-        let microphone = icon(|parts| Event::Microphone(parts.source.text.cursor()));
         let listen = icon(|_| Event::Listen(Side::Source));
         let source = {
-            let (microphone, listen_view) = (microphone.view(), listen.view().retain());
-            let buttons: [&NSView; 2] = [microphone, &listen_view];
-            Half::new(
-                mtm,
-                &[&logo::tile(mtm, logo::SIDE)],
-                from.view(),
-                text,
-                listen,
-                &buttons,
-            )
+            let listen_view = listen.view().retain();
+            let corner = logo::tile(mtm, logo::SIDE);
+            Half::new(mtm, &[&corner], from.view(), text, listen, &[&listen_view])
         };
 
         let text = TextBox::new(mtm, MOST_LINES, "Translation", || {});
@@ -263,9 +250,8 @@ impl Parts {
         let listen = icon(|_| Event::Listen(Side::Result));
         let copy = icon(|_| Event::Copy(Selected::Nothing));
         let insert = icon(|_| Event::InsertButton);
-        let plain = NSColor::secondaryLabelColor();
-        copy.set("doc.on.doc", "Copy the translation", "⌘C", &plain);
-        insert.set("text.insert", "Insert into the app", "", &plain);
+        copy.set("doc.on.doc", "Copy the translation", "⌘C", Ink::Plain);
+        insert.set("text.insert", "Insert into the app", "", Ink::Plain);
         let waiting = Waiting::new(mtm);
         waiting.view().setHidden(true);
         let result = {
@@ -275,14 +261,20 @@ impl Parts {
         };
 
         let swap = icon(|_| Event::Swap);
-        let plain = NSColor::labelColor();
-        swap.set("arrow.left.arrow.right", "Swap", "⌘S", &plain);
+        swap.set("arrow.left.arrow.right", "Swap", "⌘S", Ink::Strong);
         let sides = side_by_side(mtm, &source.view, &result.view, swap.view());
         let notice = NoticeView::new(mtm, on_action);
-        let waveform = Waveform::new(mtm, level);
-        let (status, hint) = (small_label(mtm), small_label(mtm));
-        let bottom = line(mtm, &[waveform.view(), &status]);
-        bottom.addView_inGravity(&hint, NSStackViewGravity::Trailing);
+        let voice = VoiceBar::new(mtm, level, {
+            let this = this.clone();
+            move || {
+                with(&this, |parts| {
+                    parts.report(Event::Microphone(parts.source.text.cursor()));
+                });
+            }
+        });
+        let hint = Label::small(mtm);
+        let bottom = line(mtm, &[voice.view()]);
+        add_trailing(&bottom, &[hint.view()]);
         for row in [notice.view(), &bottom] {
             set_width(row, WIDTH - 2.0 * PADDING);
         }
@@ -301,14 +293,12 @@ impl Parts {
             from,
             to,
             swap,
-            microphone,
             copy,
             insert,
             waiting,
             typist: Ticker::default(),
             wanted: RefCell::default(),
-            waveform,
-            status,
+            voice,
             hint,
             notice,
             on_event,
@@ -328,11 +318,11 @@ impl Parts {
             half.text.set_text("");
             half.listen.end_tip();
         }
-        for button in [&self.swap, &self.microphone, &self.copy, &self.insert] {
+        for button in [&self.swap, &self.copy, &self.insert] {
             button.end_tip();
         }
         self.source_shown.set(0);
-        self.waveform.set(Motion::Hidden);
+        self.voice.rest();
         self.waiting.set(false);
     }
 
@@ -341,11 +331,8 @@ impl Parts {
         self.render_languages(translation);
         self.render_source(translation, scene.listening);
         self.render_result(translation);
-        self.status
-            .setStringValue(&NSString::from_str(status(scene.listening)));
-        self.waveform.set(motion(scene.listening));
-        let hint = hint(translation, scene.listening);
-        self.hint.setStringValue(&NSString::from_str(hint));
+        self.voice.set(scene.listening);
+        self.hint.set(hint(translation, scene.listening));
         self.notice.set(notice);
         self.fit();
     }
@@ -381,7 +368,6 @@ impl Parts {
         }
         // While listening, the box belongs to the microphone.
         text.set_editable(listening == Listening::Off);
-        microphone_button(&self.microphone, listening);
         let blank = translation.source().trim().is_empty();
         self.source.listen.view().setHidden(blank);
         let can_swap = listening == Listening::Off;
@@ -499,21 +485,6 @@ fn with(parts: &Weak<Parts>, f: impl FnOnce(&Parts)) {
     }
 }
 
-fn around(space: f64) -> NSEdgeInsets {
-    NSEdgeInsets {
-        top: space,
-        left: space,
-        bottom: space,
-        right: space,
-    }
-}
-
-fn set_width(view: &NSView, width: f64) {
-    view.widthAnchor()
-        .constraintEqualToConstant(width)
-        .setActive(true);
-}
-
 /// The two sides, which reach almost to the edge, with these rows below.
 fn above_each_other(
     mtm: MainThreadMarker,
@@ -541,12 +512,8 @@ fn side_by_side(
     swap: &NSView,
 ) -> Retained<NSView> {
     let sides = NSView::new(mtm);
-    let back = rounded(mtm, RADIUS);
-    back.setBorderWidth(0.0);
-    back.setFillColor(&shade(SIDE_SHADE));
-    let round = rounded(mtm, SWAP / 2.0);
-    round.setBorderWidth(0.0);
-    round.setFillColor(&shade(SWAP_SHADE));
+    let back = rounded(mtm, RADIUS, &shade(SIDE_SHADE));
+    let round = rounded(mtm, SWAP / 2.0, &shade(SWAP_SHADE));
     for view in [&*back as &NSView, left, right, &round, swap] {
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         sides.addSubview(view);

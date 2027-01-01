@@ -1,9 +1,9 @@
 //! The dictation pop-up's menu of languages.
 
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSControlSize, NSFont, NSPopUpButton};
+use objc2_app_kit::NSView;
 
-use super::picker::Picker;
+use super::components::picker::Picker;
 use crate::services::Switcher;
 
 /// Hidden unless there is something to switch between.
@@ -12,13 +12,8 @@ pub(super) struct LanguageMenu(Picker<&'static str>);
 impl LanguageMenu {
     /// A menu that passes on the value of the chosen language.
     pub(super) fn new(mtm: MainThreadMarker, on_choice: impl Fn(&'static str) + 'static) -> Self {
-        let picker = Picker::new(mtm, "Language", on_choice);
-        let view = picker.view();
-        view.setControlSize(NSControlSize::Small);
-        view.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
-        view.setHidden(true);
+        let picker = Picker::new(mtm, "Language", on_choice).small();
+        picker.view().setHidden(true);
         Self(picker)
     }
 
@@ -33,7 +28,7 @@ impl LanguageMenu {
     }
 
     /// The view to put in a layout.
-    pub(super) fn view(&self) -> &NSPopUpButton {
+    pub(super) fn view(&self) -> &NSView {
         self.0.view()
     }
 }

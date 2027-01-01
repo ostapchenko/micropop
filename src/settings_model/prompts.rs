@@ -17,16 +17,19 @@ pub enum PromptAction {
     Rename(String),
     /// Give the edited prompt these instructions.
     Instruct(String),
-    /// Move the edited prompt one place up.
-    MoveUp,
-    /// Move the edited prompt one place down.
-    MoveDown,
+    /// Move a prompt to another place in the list.
+    Move {
+        /// The prompt's ID.
+        id: String,
+        /// The place it goes to.
+        to: usize,
+    },
     /// Record a shortcut for the edited prompt.
     Record,
     /// Take away the shortcut of the edited prompt.
     ClearShortcut,
-    /// Ask whether to delete the edited prompt.
-    Delete,
+    /// Ask whether to delete the prompt with this ID.
+    Delete(String),
     /// Delete it.
     ConfirmDelete,
     /// Keep it after all.
@@ -44,6 +47,8 @@ pub struct PromptRow {
     pub shortcut: String,
     /// Whether its shortcut does not work.
     pub broken: bool,
+    /// Whether the owner is asked about deleting it.
+    pub asks_to_delete: bool,
 }
 
 /// The editor for one prompt.
@@ -54,19 +59,8 @@ pub struct Editor {
     pub prompt: Prompt,
     /// The shortcut's row.
     pub shortcut: ShortcutView,
-    /// Whether it can move up.
-    pub can_move_up: bool,
-    /// Whether it can move down.
-    pub can_move_down: bool,
     /// Whether the owner is asked about deleting it.
     pub asks_to_delete: bool,
-}
-
-/// The open editor.
-#[derive(Debug)]
-pub(super) struct Editing {
-    id: String,
-    asks_to_delete: bool,
 }
 
 impl SettingsModel {
@@ -85,6 +79,7 @@ impl SettingsModel {
                     .and_then(|text| shortcuts::parse(text).ok())
                     .map_or_else(String::new, |key| shortcuts::display(&key)),
                 broken: self.shortcut_faults.contains_key(&prompt.shortcut_name()),
+                asks_to_delete: self.deleting.as_ref() == Some(&prompt.id),
             })
             .collect()
     }
@@ -92,32 +87,26 @@ impl SettingsModel {
     /// The editor, if it is open.
     #[must_use]
     pub fn editor(&self) -> Option<Editor> {
-        let editing = self.editing.as_ref()?;
-        let place = self.edited_place()?;
-        let prompt = self.settings.prompts.get(place)?;
+        let prompt = self.settings.prompts.get(self.edited_place()?)?;
         Some(Editor {
             shortcut: self.shortcut_view(&prompt.shortcut_name()),
-            can_move_up: place > 0,
-            can_move_down: place + 1 < self.settings.prompts.len(),
-            asks_to_delete: editing.asks_to_delete,
+            asks_to_delete: self.deleting.as_ref() == Some(&prompt.id),
             prompt: prompt.clone(),
         })
     }
 
     fn edited_place(&self) -> Option<usize> {
-        let id = &self.editing.as_ref()?.id;
-        self.settings
-            .prompts
-            .iter()
-            .position(|prompt| prompt.id == *id)
+        self.place_of(self.editing.as_ref()?)
+    }
+
+    fn place_of(&self, id: &str) -> Option<usize> {
+        let mut prompts = self.settings.prompts.iter();
+        prompts.position(|prompt| prompt.id == id)
     }
 
     pub(super) fn act_on_prompts(&mut self, action: PromptAction) -> Vec<Effect> {
         // Doing anything else answers the question about deleting with no.
-        let asked = self
-            .editing
-            .as_mut()
-            .is_some_and(|editing| std::mem::take(&mut editing.asks_to_delete));
+        let asked = self.deleting.take();
         match action {
             PromptAction::Edit(id) => self.edit(Some(id)),
             PromptAction::Add => {
@@ -132,8 +121,7 @@ impl SettingsModel {
             PromptAction::Done => self.edit(None),
             PromptAction::Rename(name) => self.change_prompt(|prompt| prompt.name = name),
             PromptAction::Instruct(text) => self.change_prompt(|prompt| prompt.instructions = text),
-            PromptAction::MoveUp => self.swap(|place| place.checked_sub(1)),
-            PromptAction::MoveDown => self.swap(|place| place.checked_add(1)),
+            PromptAction::Move { id, to } => self.move_prompt(&id, to),
             PromptAction::Record => match self.edited_shortcut() {
                 Some(name) => self.record(name),
                 None => Vec::new(),
@@ -147,26 +135,12 @@ impl SettingsModel {
                 effects.push(self.forget_shortcut(name));
                 effects
             }
-            PromptAction::Delete => {
-                if let Some(editing) = &mut self.editing {
-                    editing.asks_to_delete = true;
-                }
+            PromptAction::Delete(id) => {
+                self.deleting = Some(id);
                 Vec::new()
             }
             PromptAction::ConfirmDelete => {
-                let (Some(place), Some(name)) = (self.edited_place(), self.edited_shortcut())
-                else {
-                    return Vec::new();
-                };
-                if !asked || !self.can_change() {
-                    return Vec::new();
-                }
-                let mut effects = self.edit(None);
-                effects.extend(self.change(|settings| {
-                    settings.prompts.remove(place);
-                }));
-                effects.push(self.forget_shortcut(name));
-                effects
+                asked.map_or_else(Vec::new, |id| self.delete_prompt(&id))
             }
             PromptAction::KeepIt => Vec::new(),
         }
@@ -176,10 +150,8 @@ impl SettingsModel {
     pub(super) fn edit(&mut self, id: Option<String>) -> Vec<Effect> {
         let effects = self.stop_recording();
         self.shortcut_notice = None;
-        self.editing = id.map(|id| Editing {
-            id,
-            asks_to_delete: false,
-        });
+        self.editing = id;
+        self.deleting = None;
         effects
     }
 
@@ -205,15 +177,30 @@ impl SettingsModel {
         })
     }
 
-    fn swap(&mut self, with: impl FnOnce(usize) -> Option<usize>) -> Vec<Effect> {
-        let Some(place) = self.edited_place() else {
+    fn move_prompt(&mut self, id: &str, to: usize) -> Vec<Effect> {
+        let Some(from) = self.place_of(id) else {
             return Vec::new();
         };
-        let other = with(place).filter(|&other| other < self.settings.prompts.len());
-        let Some(other) = other else {
+        if to >= self.settings.prompts.len() {
+            return Vec::new();
+        }
+        self.change(|settings| {
+            let prompt = settings.prompts.remove(from);
+            settings.prompts.insert(to, prompt);
+        })
+    }
+
+    fn delete_prompt(&mut self, id: &str) -> Vec<Effect> {
+        let Some(place) = self.place_of(id).filter(|_| self.can_change()) else {
             return Vec::new();
         };
-        self.change(|settings| settings.prompts.swap(place, other))
+        let name = self.settings.prompts.get(place).map(Prompt::shortcut_name);
+        let mut effects = self.edit(None);
+        effects.extend(self.change(|settings| {
+            settings.prompts.remove(place);
+        }));
+        effects.extend(name.map(|name| self.forget_shortcut(name)));
+        effects
     }
 }
 
@@ -222,7 +209,7 @@ mod tests {
     use global_hotkey::hotkey::Modifiers;
 
     use super::super::tests::{opened, said, unreadable};
-    use super::super::{Action, Answer};
+    use super::super::{Action, Answer, Pane};
     use super::*;
     use crate::shortcuts::ShortcutError;
 
@@ -269,31 +256,55 @@ mod tests {
 
     #[test]
     fn prompts_move_within_the_list() {
-        let mut model = editing("question");
-        let editor = model.editor().unwrap();
-        assert!(editor.can_move_up && !editor.can_move_down);
-        assert_eq!(act(&mut model, PromptAction::MoveDown), []);
-        act(&mut model, PromptAction::MoveUp);
-        assert_eq!(titles(&model), ["Quick question", "Refine message"]);
-        assert_eq!(act(&mut model, PromptAction::MoveUp), []);
-        assert_eq!(model.editor().unwrap().prompt.id, "question");
+        let mut model = opened(true);
+        act(&mut model, PromptAction::Add);
+        act(&mut model, PromptAction::Done);
+        let go = |id: &str, to| PromptAction::Move { id: id.into(), to };
+        let stored = act(&mut model, go("refine", 2));
+        assert!(matches!(&stored[..], [Effect::Store(_)]));
+        let moved = ["Quick question", "New prompt", "Refine message"];
+        assert_eq!(titles(&model), moved);
+        act(&mut model, go("refine", 0));
+        assert_eq!(titles(&model)[0], "Refine message");
+        for nowhere in [go("refine", 0), go("refine", 3), go("unknown", 1)] {
+            assert_eq!(act(&mut model, nowhere), []);
+        }
     }
 
     #[test]
     fn a_prompt_is_deleted_only_after_the_question_and_with_its_shortcut() {
         let mut model = editing("refine");
+        let delete = || PromptAction::Delete("refine".into());
         assert_eq!(act(&mut model, PromptAction::ConfirmDelete), []);
-        act(&mut model, PromptAction::Delete);
+        act(&mut model, delete());
         assert!(model.editor().unwrap().asks_to_delete);
         act(&mut model, PromptAction::KeepIt);
         assert!(!model.editor().unwrap().asks_to_delete);
 
-        act(&mut model, PromptAction::Delete);
+        act(&mut model, delete());
         let effects = act(&mut model, PromptAction::ConfirmDelete);
 
         assert_eq!(titles(&model), ["Quick question"]);
         assert!(effects.contains(&Effect::RemoveShortcut("prompt.refine".into())));
         assert!(model.editor().is_none());
+    }
+
+    #[test]
+    fn a_prompt_is_deleted_from_the_list_without_the_editor() {
+        let mut model = opened(true);
+        act(&mut model, PromptAction::Delete("question".into()));
+        let asks: Vec<_> = model
+            .prompts()
+            .iter()
+            .map(|row| row.asks_to_delete)
+            .collect();
+        assert_eq!(asks, [false, true]);
+        act(&mut model, PromptAction::ConfirmDelete);
+        assert_eq!(titles(&model), ["Refine message"]);
+
+        act(&mut model, PromptAction::Delete("refine".into()));
+        model.act(Action::ShowPane(Pane::Prompts));
+        assert!(!model.prompts()[0].asks_to_delete, "leaving is no answer");
     }
 
     #[test]
@@ -361,11 +372,14 @@ mod tests {
             PromptAction::Rename("x".into()),
             PromptAction::ClearShortcut,
             PromptAction::Record,
-            PromptAction::MoveDown,
+            PromptAction::Move {
+                id: "refine".into(),
+                to: 1,
+            },
         ] {
             assert_eq!(act(&mut model, action), []);
         }
-        act(&mut model, PromptAction::Delete);
+        act(&mut model, PromptAction::Delete("refine".into()));
         assert_eq!(act(&mut model, PromptAction::ConfirmDelete), []);
         assert_eq!(model.prompts().len(), 2);
     }

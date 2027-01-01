@@ -2,20 +2,22 @@
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSColor, NSImageView, NSStackView, NSTextField};
-use objc2_foundation::NSString;
+use objc2_app_kit::NSStackView;
 
-use super::form::{entry, hint, label, minor_label, row};
+use super::controls::{ActionButton, Send};
 use crate::settings_model::{Action, Permission, SettingsModel};
-use crate::ui::settings_controls::{ActionButton, Send};
-use crate::ui::symbol;
+use crate::ui::components::button::Face;
+use crate::ui::components::card::{entry, hint, row};
+use crate::ui::components::color::Ink;
+use crate::ui::components::icon::Icon;
+use crate::ui::components::label::Label;
 
 /// Whether it is allowed, and the button that helps if not.
 pub(super) struct PermissionRow {
     view: Retained<NSStackView>,
     permission: Permission,
-    icon: Retained<NSImageView>,
-    status: Retained<NSTextField>,
+    icon: Icon,
+    status: Label,
     button: ActionButton,
 }
 
@@ -27,14 +29,18 @@ impl PermissionRow {
         title: &str,
         purpose: &str,
     ) -> Self {
-        let icon = NSImageView::new(mtm);
-        let status = minor_label(mtm);
+        let icon = Icon::new(mtm, Ink::Plain);
+        let status = Label::minor(mtm);
         let button = ActionButton::push(mtm, send);
         let view = row(
             mtm,
             &[
-                &entry(mtm, &label(mtm, title), &[&icon, &status, button.view()]),
-                &hint(mtm, purpose),
+                &entry(
+                    mtm,
+                    Label::new(mtm, title).view(),
+                    &[icon.view(), status.view(), button.view()],
+                ),
+                hint(mtm, purpose).view(),
             ],
         );
         Self {
@@ -52,25 +58,20 @@ impl PermissionRow {
 
     pub(super) fn render(&self, model: &SettingsModel) {
         let shown = model.permission(self.permission);
-        let (image, color, status) = match shown.allowed {
-            Some(true) => (
-                "checkmark.circle.fill",
-                NSColor::systemGreenColor(),
-                "Allowed",
-            ),
-            Some(false) => (
-                "exclamationmark.triangle.fill",
-                NSColor::systemOrangeColor(),
-                "Not allowed",
-            ),
-            None => ("", NSColor::secondaryLabelColor(), ""),
+        let (image, status) = match shown.allowed {
+            Some(true) => ("checkmark.circle.fill", "Allowed"),
+            Some(false) => ("exclamationmark.triangle.fill", "Not allowed"),
+            None => ("", ""),
         };
-        self.icon.setHidden(shown.allowed.is_none());
+        self.icon.view().setHidden(shown.allowed.is_none());
         // The words beside it say the same.
-        self.icon.setImage(symbol(image, "").as_deref());
-        self.icon.setContentTintColor(Some(&color));
-        self.status.setStringValue(&NSString::from_str(status));
+        self.icon.set(image, "");
+        self.status.set(status);
         let allow = Action::Allow(self.permission);
-        self.button.set(shown.button.map(|title| (title, allow)));
+        self.button.set(
+            shown
+                .button
+                .map(|title| (Face::new(title, "hand.raised"), allow)),
+        );
     }
 }

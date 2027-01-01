@@ -281,10 +281,6 @@ pub(crate) trait Platform:
     + Preferences
     + Archive
 {
-    /// Opens the About window or brings it to the front.
-    fn show_about(&mut self);
-    /// Lets go of the About window once it is closed.
-    fn close_about(&mut self);
     /// Calls [`Controller::timer`] once, after `delay`.
     fn after(&mut self, delay: Duration, session: Session, timer: Timer);
 }

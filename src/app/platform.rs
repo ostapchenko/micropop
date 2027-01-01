@@ -47,7 +47,6 @@ use crate::store::{
 use crate::text::{Request, Sending, TextService};
 use crate::typing::{self, Readiness, RunningApp, TypingError};
 use crate::ui;
-use crate::ui::about_window::AboutWindow;
 use crate::ui::dictation_popup::{DictationPopup, Menu, Stage};
 use crate::ui::history_window::HistoryWindow;
 use crate::ui::menu_bar::MenuBar;
@@ -83,7 +82,6 @@ pub(super) struct MacPlatform {
     /// `None` while closed.
     history_window: Option<HistoryWindow>,
     /// `None` while closed.
-    about_window: Option<AboutWindow>,
     store: StoreWorker,
     runtime: Runtime,
     /// Uses the Keychain and opens the microphone, one after the other, as both can take seconds.
@@ -128,7 +126,6 @@ impl MacPlatform {
             }),
             settings_window: None,
             history_window: None,
-            about_window: None,
             store: StoreWorker::start(data_folder.join(config::app::DATABASE)),
             runtime,
             background: DispatchQueue::new(&format!("{}.speech", config::app::ID), None),
@@ -732,19 +729,6 @@ impl Archive for MacPlatform {
 }
 
 impl Platform for MacPlatform {
-    fn show_about(&mut self) {
-        self.unhide();
-        self.about_window
-            .get_or_insert_with(|| {
-                AboutWindow::new(self.mtm, || on_main(|app| app.controller.about_closed()))
-            })
-            .show();
-    }
-
-    fn close_about(&mut self) {
-        self.about_window = None;
-    }
-
     fn after(&mut self, delay: Duration, session: Session, timer: Timer) {
         // Fails only for delays of centuries.
         let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::FOREVER);
