@@ -1,5 +1,7 @@
 //! Deepgram's Flux voices.
 
+mod voices;
+
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::Duration;
@@ -13,72 +15,28 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::player::{Piece, play};
-use super::{OnEnd, Reading, VoiceService};
+use super::{OnEnd, Reading, Script, VoiceService, Voices};
 use crate::config::deepgram::{CONNECT_LIMIT, SPEAK_URL};
 use crate::deepgram::{connect, connection_lost, failure};
 use crate::languages::base;
 use crate::secrets::ApiKey;
 use crate::services::{Failure, FailureKind};
-use crate::settings::audio_account;
+use crate::settings::{OptionValues, audio_account};
+use voices::VOICES;
 
 /// Samples per second.
 const RATE: u32 = 24_000;
 /// The longest text in one message, in characters. Deepgram has a limit but does not say which.
 const LONGEST: usize = 1_000;
 
-/// A voice for each language.
-const VOICES: &[(&str, &str)] = &[
-    ("bg", "flux-desislava-bg"),
-    ("bn", "flux-afsana-bn"),
-    ("ca", "flux-jordi-ca"),
-    ("cs", "flux-jakub-cs"),
-    ("da", "flux-pernille-da"),
-    ("de", "flux-benjamin-de"),
-    ("el", "flux-kostas-el"),
-    ("en", "flux-sienna-en"),
-    ("es", "flux-aina-es"),
-    ("et", "flux-triin-et"),
-    ("fi", "flux-kirsi-fi"),
-    ("fr", "flux-arnaud-fr"),
-    ("gu", "flux-bhavna-gu"),
-    ("hi", "flux-ajay-hi"),
-    ("hr", "flux-dalibor-hr"),
-    ("hu", "flux-bence-hu"),
-    ("id", "flux-dewi-id"),
-    ("it", "flux-angela-it"),
-    ("ja", "flux-ayumi-ja"),
-    ("kn", "flux-manjunath-kn"),
-    ("ko", "flux-eunji-ko"),
-    ("lt", "flux-goda-lt"),
-    ("lv", "flux-agnese-lv"),
-    ("mr", "flux-pooja-mr"),
-    ("ms", "flux-haziq-ms"),
-    ("nl", "flux-anouk-nl"),
-    ("no", "flux-erlend-no"),
-    ("pl", "flux-bartosz-pl"),
-    ("pt", "flux-bianca-pt"),
-    ("ro", "flux-cosmin-ro"),
-    ("ru", "flux-andrei-ru"),
-    ("sk", "flux-dominika-sk"),
-    ("sl", "flux-gregor-sl"),
-    ("sv", "flux-axel-sv"),
-    ("ta", "flux-gokul-ta"),
-    ("te", "flux-pavan-te"),
-    ("tl", "flux-jerome-tl"),
-    ("tr", "flux-dilek-tr"),
-    ("uk", "flux-denys-uk"),
-    ("ur", "flux-ambreen-ur"),
-    ("vi", "flux-hoa-vi"),
-    ("zh", "flux-bo-zh"),
-];
-
-fn voice(language: &str) -> Option<&'static str> {
+/// The voice for a language: the chosen one, or else the first there is.
+fn voice(language: &str, options: &OptionValues) -> Option<&'static str> {
     let language = match base(language) {
         "nb" | "nn" => "no",
         other => other,
     };
-    let (_, voice) = VOICES.iter().find(|(known, _)| *known == language)?;
-    Some(voice)
+    let voices = VOICES.iter().find(|known| known.language == language)?;
+    Some(voices.chosen(options)?.value)
 }
 
 /// Reads with Deepgram.
@@ -94,7 +52,7 @@ impl DeepgramVoice {
         Self { url, connect_limit }
     }
 
-    /// Has a text spoken, and passes on the audio as it arrives: 16-bit mono with 24,000
+    /// Has a text spoken by this voice, and passes on the audio as it arrives: 16-bit mono with 24,000
     /// samples per second.
     ///
     /// # Errors
@@ -103,15 +61,9 @@ impl DeepgramVoice {
         &self,
         key: &ApiKey,
         text: &str,
-        language: &str,
+        voice: &str,
         on_audio: impl Fn(Vec<i16>),
     ) -> Result<(), Failure> {
-        let Some(voice) = voice(language) else {
-            return Err(failure(
-                FailureKind::Service,
-                "Deepgram has no voice for this language.",
-            ));
-        };
         let url = format!(
             "{}?model={voice}&encoding=linear16&sample_rate={RATE}",
             self.url
@@ -162,8 +114,8 @@ impl VoiceService for DeepgramVoice {
 
     fn help(&self) -> &'static str {
         "Sounds more natural. Each text you listen to is sent to Deepgram, which charges for it. \
-         Uses the Deepgram key saved under Speech to Text. macOS reads the languages that \
-         Deepgram has no voice for."
+         To save its key, choose Deepgram under Speech to Text for a moment. macOS reads the \
+         languages that Deepgram has no voice for."
     }
 
     fn account(&self) -> Option<String> {
@@ -172,7 +124,11 @@ impl VoiceService for DeepgramVoice {
     }
 
     fn speaks(&self, language: &str) -> bool {
-        voice(language).is_some()
+        voice(language, &OptionValues::new()).is_some()
+    }
+
+    fn voices(&self) -> &'static [Voices] {
+        VOICES
     }
 
     fn read(
@@ -180,8 +136,7 @@ impl VoiceService for DeepgramVoice {
         _mtm: MainThreadMarker,
         rt: &Handle,
         key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
         on_end: OnEnd,
     ) -> Reading {
         let (sender, pieces) = channel();
@@ -195,14 +150,24 @@ impl VoiceService for DeepgramVoice {
             }
         });
         let service = Self::new(self.url.clone(), self.connect_limit);
-        let (audio, language) = (sender.clone(), language.to_owned());
+        let (audio, voice) = (sender.clone(), voice(&script.language, &script.options));
         rt.spawn(async move {
             // The player is gone only if nobody listens any more.
             let on_audio = |samples| drop(audio.send(Piece::Samples(samples)));
+            let speaking = async {
+                let voice = voice.ok_or_else(|| {
+                    let message = "Deepgram has no voice for this language.";
+                    Failure {
+                        kind: FailureKind::Service,
+                        message: message.into(),
+                    }
+                })?;
+                service.speak(&key, &script.text, voice, on_audio).await
+            };
             tokio::select! {
                 biased;
                 _ = cancelled => {}
-                spoken = service.speak(&key, &text, &language, on_audio) => {
+                spoken = speaking => {
                     if let Err(reason) = spoken {
                         let _ = failed.send(reason);
                     }
@@ -289,10 +254,31 @@ mod tests {
 
     #[test]
     fn regions_and_other_names_of_a_language_have_its_voice() {
+        let voice = |language| voice(language, &OptionValues::new());
         assert_eq!(voice("uk"), Some("flux-denys-uk"));
         assert_eq!(voice("en-GB"), voice("en"));
         assert_eq!(voice("nb"), voice("no"));
         assert_eq!(voice("zh-Hans"), voice("zh"));
         assert_eq!(voice("he"), None);
+    }
+
+    #[test]
+    fn a_language_is_read_by_the_voice_chosen_for_it() {
+        let chosen = |voice: &str| OptionValues::from([("es".into(), vec![voice.into()])]);
+        let options = chosen("flux-martin-es");
+        assert_eq!(voice("es-MX", &options), Some("flux-martin-es"));
+        assert_eq!(voice("en", &options), Some("flux-sienna-en"));
+        assert_eq!(voice("es", &chosen("gone")), Some("flux-aina-es"));
+    }
+
+    #[test]
+    fn every_voice_speaks_the_language_it_is_listed_for() {
+        for voices in VOICES {
+            assert!(!voices.choices.is_empty(), "{}", voices.name);
+            for voice in voices.choices {
+                let ending = format!("-{}", voices.language);
+                assert!(voice.value.ends_with(&ending), "{}", voice.value);
+            }
+        }
     }
 }

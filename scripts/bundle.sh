@@ -51,7 +51,7 @@ if $install; then
 fi
 
 scripts/check-packages.sh
-MACOSX_DEPLOYMENT_TARGET=26.0 cargo build --release --locked --target-dir target
+cargo build --release --locked --target-dir target
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

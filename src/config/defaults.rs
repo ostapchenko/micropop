@@ -6,7 +6,7 @@ pub(crate) const DICTATION_SHORTCUT: &str = "ctrl+shift+KeyM";
 pub(crate) const TRANSLATION_SHORTCUT: &str = "ctrl+shift+KeyT";
 
 /// The provider that turns speech into text.
-pub(crate) const AUDIO: &str = "deepgram";
+pub(crate) const AUDIO: &str = "macos";
 /// The provider that writes text.
 pub(crate) const TEXT: &str = "claude";
 /// The provider that reads aloud.

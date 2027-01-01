@@ -78,7 +78,7 @@ use crate::dictation::Next;
 use crate::store::{About, Kind, Store, Translated, TranslationEntry};
 use crate::text::{self, Role};
 use crate::ui::prompting_popup;
-use crate::voice::{Passage, Reading};
+use crate::voice::{Passage, Reading, Script};
 use tokio::sync::oneshot;
 
 const ENTER: Event = Event::Enter { repeat: false };
@@ -119,7 +119,7 @@ pub(super) enum Call {
     Render,
     ReadSelection,
     /// The provider, the text and the language.
-    ReadAloud(&'static str, String, String),
+    ReadAloud(&'static str, Script),
     ReadKey(String),
     RequestMicrophone,
     StartSpeech(OptionValues),
@@ -173,8 +173,7 @@ impl VoiceService for FakeVoice {
         _mtm: objc2::MainThreadMarker,
         _rt: &tokio::runtime::Handle,
         _key: ApiKey,
-        _text: String,
-        _language: &str,
+        _script: Script,
         _on_end: crate::voice::OnEnd,
     ) -> Reading {
         unreachable!("the platform is fake")
@@ -336,7 +335,7 @@ impl Listening for FakePlatform {
         device: Option<Device>,
     ) {
         self.started_with.push(device);
-        assert_eq!((service.id(), key.as_str()), ("deepgram", KEY));
+        assert_eq!(key.as_str(), if service.needs_key() { KEY } else { "" });
         self.log(Call::StartSpeech(options));
     }
 
@@ -391,11 +390,10 @@ impl Speaking for FakePlatform {
         session: Session,
         service: Arc<dyn VoiceService>,
         _key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
     ) -> Reading {
         self.voice = Some(session);
-        self.log(Call::ReadAloud(service.id(), text, language.into()));
+        self.log(Call::ReadAloud(service.id(), script));
         let (cancel, cancelled) = oneshot::channel::<()>();
         self.voices.push(cancelled);
         Reading::new(cancel)
@@ -691,6 +689,14 @@ impl Platform for FakePlatform {
 }
 
 /// A controller on a fake platform, with a clock the test moves by hand.
+/// The defaults, but with the provider that needs a key.
+pub(super) fn with_key() -> Settings {
+    Settings {
+        audio: "deepgram".into(),
+        ..Settings::default()
+    }
+}
+
 pub(super) struct Rig {
     pub(super) controller: Controller<FakePlatform>,
     pub(super) now: Instant,
@@ -722,7 +728,7 @@ impl Rig {
     /// Running with the first pop-up closed and nothing recorded in the log.
     pub(super) fn idle() -> Self {
         let mut rig = Self::launched();
-        rig.load(Settings::default());
+        rig.load(with_key());
         rig.popup(Event::Escape);
         rig.calls();
         rig
@@ -746,7 +752,7 @@ impl Rig {
         rig
     }
 
-    fn load(&mut self, settings: Settings) {
+    pub(super) fn load(&mut self, settings: Settings) {
         self.controller.settings_loaded(Ok(settings), self.now);
     }
 
@@ -945,7 +951,7 @@ fn loaded_settings_set_the_shortcut_and_open_the_first_dictation() {
     let mut rig = Rig::launched();
     rig.calls();
 
-    rig.load(Settings::default());
+    rig.load(with_key());
 
     assert_eq!(
         rig.calls(),
@@ -969,7 +975,7 @@ fn opened_at_login_it_sets_the_shortcuts_but_does_not_dictate() {
     let mut rig = Rig::launched_by(true);
     rig.calls();
 
-    rig.load(Settings::default());
+    rig.load(with_key());
 
     assert!(!rig.is_open());
     let calls = rig.calls();
@@ -984,7 +990,7 @@ fn opened_at_login_it_sets_the_shortcuts_but_does_not_dictate() {
 fn opening_micropop_starts_no_dictation_if_the_owner_prefers_to_wait() {
     let waiting = || Settings {
         dictate_when_opened: false,
-        ..Settings::default()
+        ..with_key()
     };
     let mut rig = Rig::launched();
     rig.load(waiting());
@@ -1001,7 +1007,7 @@ fn the_theme_is_there_from_the_start_and_changes_at_once() {
     let mut rig = Rig::launched();
     rig.load(Settings {
         theme: Theme::Dark,
-        ..Settings::default()
+        ..with_key()
     });
     assert_eq!(rig.controller.platform.theme, Theme::Dark);
     rig.controller.open_settings(rig.now);
@@ -1027,7 +1033,7 @@ fn listening_is_heard_to_start_and_stop_once_each_if_wanted() {
             let mut rig = Rig::launched();
             rig.load(Settings {
                 sounds: wanted,
-                ..Settings::default()
+                ..with_key()
             });
             rig.key();
             assert_eq!(sounds(&mut rig), [], "not listening yet");
@@ -1051,7 +1057,7 @@ fn a_dictation_asked_for_right_after_login_opens_once_it_can() {
     let mut rig = Rig::launched_by(true);
     rig.open();
     assert!(!rig.is_open());
-    rig.load(Settings::default());
+    rig.load(with_key());
     assert!(rig.is_open());
 }
 
@@ -1066,7 +1072,8 @@ fn unreadable_settings_give_the_defaults_and_a_warning() {
     assert!(rig.notice_text().contains("default settings"));
     let calls = rig.calls();
     assert!(matches!(&calls[0], Call::SetShortcut(name, _) if name == "dictation"));
-    assert_eq!(calls.last(), Some(&Call::ReadKey("audio.deepgram".into())));
+    let started = Some(&Call::StartSpeech(OptionValues::new()));
+    assert_eq!(calls.last(), started, "nothing else is needed");
 }
 
 #[test]
@@ -1087,11 +1094,12 @@ fn a_failure_does_not_hide_a_warning() {
     rig.controller
         .settings_loaded(Err(StoreError::UnknownVersion), rig.now);
 
-    rig.key_result(Ok(None));
+    rig.speech(SpeechEvent::Failed(failure(FailureKind::MicBlocked)));
 
     assert!(rig.notice_text().contains("default settings"));
-    assert!(rig.notice_text().contains("No API key"));
-    assert_eq!(rig.notice_action(), Some(NoticeAction::OpenAudioSettings));
+    assert!(rig.notice_text().contains("It broke."));
+    let action = Some(NoticeAction::OpenMicrophoneSettings);
+    assert_eq!(rig.notice_action(), action);
 }
 
 #[test]
@@ -1099,7 +1107,7 @@ fn a_refused_shortcut_is_reported_and_dictation_opens_all_the_same() {
     let mut rig = Rig::launched();
     rig.controller.platform.shortcut_result = Err(ShortcutError::Refused("taken".into()));
 
-    rig.load(Settings::default());
+    rig.load(with_key());
 
     assert!(rig.is_open());
     assert!(rig.notice_text().contains("Dictate in the menu bar"));
@@ -1109,7 +1117,7 @@ fn a_refused_shortcut_is_reported_and_dictation_opens_all_the_same() {
 #[test]
 fn an_unusable_saved_shortcut_is_reported() {
     let mut rig = Rig::launched();
-    let mut settings = Settings::default();
+    let mut settings = with_key();
     settings.shortcuts.insert("dictation".into(), "KeyM".into());
 
     rig.load(settings);
@@ -1141,7 +1149,7 @@ fn the_pop_up_is_visible_before_the_microphone_is_opened() {
 #[test]
 fn the_options_of_the_service_are_passed_on() {
     let options = OptionValues::from([("languages".into(), vec!["uk".into()])]);
-    let mut settings = Settings::default();
+    let mut settings = with_key();
     settings
         .options
         .insert("audio.deepgram".into(), options.clone());
@@ -1176,6 +1184,18 @@ fn without_a_key_the_microphone_never_starts() {
 }
 
 #[test]
+fn a_provider_without_a_key_listens_at_once() {
+    let mut rig = Rig::launched();
+    rig.load(Settings::default());
+    let calls = rig.calls();
+    assert!(
+        calls.contains(&Call::StartSpeech(OptionValues::new())),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|call| matches!(call, Call::ReadKey(_))));
+}
+
+#[test]
 fn a_keychain_error_is_explained() {
     let mut rig = Rig::idle();
 
@@ -1194,7 +1214,7 @@ fn an_unknown_service_is_explained() {
 
     rig.load(Settings {
         audio: "gone".into(),
-        ..Settings::default()
+        ..with_key()
     });
 
     assert_eq!(
@@ -1690,7 +1710,7 @@ fn without_permission_the_pop_up_stays_open_with_the_text() {
 fn permission_to_type_is_asked_for_once_and_not_before_inserting() {
     let mut rig = Rig::launched();
     rig.controller.platform.readiness = Readiness::NeedsPermission;
-    rig.load(Settings::default());
+    rig.load(with_key());
     rig.key();
     rig.started();
     rig.finish_with("hello");

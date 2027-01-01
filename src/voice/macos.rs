@@ -10,8 +10,8 @@ use objc2_avf_audio::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 use tokio::runtime::Handle;
 
-use super::{OnEnd, Reading, VoiceService};
-use crate::languages::base;
+use super::{OnEnd, Reading, Script, VoiceService};
+use crate::languages::{base, code_of_macos};
 use crate::secrets::ApiKey;
 
 /// Reads with the voices that come with macOS.
@@ -44,8 +44,7 @@ impl VoiceService for MacVoice {
         _mtm: MainThreadMarker,
         _rt: &Handle,
         _key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
         on_end: OnEnd,
     ) -> Reading {
         let delegate = Delegate::new(on_end);
@@ -55,8 +54,8 @@ impl VoiceService for MacVoice {
             let synthesizer = AVSpeechSynthesizer::new();
             synthesizer.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             let utterance =
-                AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(&text));
-            utterance.setVoice(voice(language).as_deref());
+                AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(&script.text));
+            utterance.setVoice(voice(&script.language).as_deref());
             synthesizer.speakUtterance(&utterance);
             synthesizer
         };
@@ -88,15 +87,6 @@ fn voice(language: &str) -> Option<Retained<AVSpeechSynthesisVoice>> {
             (Some(usual), _) => Some(usual),
             (None, best) => best,
         }
-    }
-}
-
-/// What macOS calls a language, where that differs.
-fn code_of_macos(language: &str) -> &str {
-    match base(language) {
-        "no" | "nn" => "nb",
-        "tl" => "fil",
-        _ => language,
     }
 }
 

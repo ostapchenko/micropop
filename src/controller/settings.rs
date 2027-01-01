@@ -170,7 +170,8 @@ impl<P: Platform> Controller<P> {
 #[cfg(test)]
 mod tests {
     use super::super::Session;
-    use super::super::tests::{Call, Rig, typed};
+    use super::super::tests::{Call, Rig, typed, with_key};
+    use crate::settings::Settings;
 
     use super::*;
 
@@ -185,7 +186,6 @@ mod tests {
     use crate::secrets::ApiKey;
 
     use crate::settings::OptionValues;
-    use crate::settings::Settings;
     use crate::settings_model::AudioAction;
 
     use crate::settings_model::{LoginAction, TestFailure};
@@ -309,8 +309,7 @@ mod tests {
     fn a_shortcut_refused_at_launch_is_shown_in_settings_too() {
         let mut rig = Rig::launched();
         rig.controller.platform.shortcut_result = Err(ShortcutError::Refused("taken".into()));
-        rig.controller
-            .settings_loaded(Ok(Settings::default()), rig.now);
+        rig.controller.settings_loaded(Ok(with_key()), rig.now);
         rig.controller.open_settings(rig.now);
 
         let Some(Notice::Error { text, .. }) = rig.controller.settings.shortcut().notice else {

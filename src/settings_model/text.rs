@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn the_keys_of_both_services_are_kept_apart() {
         let (mut model, _) = opened();
-        find(&mut model, "audio.deepgram", Ok(true));
+        find(&mut model, "audio.macos", Ok(true));
         find(&mut model, "text.claude", Ok(false));
         assert_eq!(model.audio_key().placeholder, "Saved");
         let chat_key = |model: &SettingsModel| model.text().unwrap().key.unwrap();

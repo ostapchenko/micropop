@@ -27,7 +27,7 @@ use crate::typing::{Readiness, RunningApp, TypingError};
 use crate::ui::dictation_popup::Stage;
 use crate::ui::prompting_popup::Scene;
 use crate::ui::translation_popup::Scene as TranslationScene;
-use crate::voice::{Passage, Reading, VoiceService};
+use crate::voice::{Passage, Reading, Script, VoiceService};
 
 use super::{Popup, Session, Sound, Timer};
 
@@ -115,8 +115,7 @@ pub(crate) trait Speaking: Keys {
         session: Session,
         service: Arc<dyn VoiceService>,
         key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
     ) -> Reading;
     /// Shows in the open pop-up which of its texts is being read aloud.
     fn show_reading(&mut self, passage: Option<Passage>);

@@ -42,11 +42,11 @@ const LANGUAGE: OptionSpec = OptionSpec {
             label: "Automatic",
             help: "Recognizes any language Deepgram knows, also mixed.",
         },
-        together: ModeText {
+        together: Some(ModeText {
             label: "Mix up to 3",
             help: "For mixing languages in one dictation. Deepgram prefers the chosen ones but \
                    may still recognize others. With only one chosen, it recognizes nothing else.",
-        },
+        }),
         one_at_a_time: ModeText {
             label: "One at a time, up to 3",
             help: "Only the language shown in the dictation pop-up is recognized. Switch it \

@@ -23,11 +23,12 @@ use micropop::settings::{Settings, Theme, Tone};
 use micropop::settings_model::{
     Action, Answer, AudioAction, AudioInfo, Feature, GeneralAction, LoginAction, OwnModelAction,
     Pane, Permission, PromptAction, SettingsModel, TestFailure, TextAction, TextInfo,
-    TranslationAction, VoiceInfo,
+    TranslationAction, VoiceAction, VoiceInfo,
 };
 use micropop::speech::microphone::MicAccess;
 use micropop::store::StoreError;
 use micropop::ui::settings_window::SettingsWindow;
+use micropop::voice::Voices;
 use objc2::rc::{Retained, Weak, autoreleasepool};
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, msg_send, sel};
@@ -74,7 +75,7 @@ const TOPICS: OptionSpec = OptionSpec {
     kind: OptionKind::UpTo {
         max: 2,
         none: text("Anything", "Topics help."),
-        together: text("Mix up to 2", "All of them."),
+        together: Some(text("Mix up to 2", "All of them.")),
         one_at_a_time: text("One at a time", "Only one."),
     },
     choices: &[
@@ -84,6 +85,19 @@ const TOPICS: OptionSpec = OptionSpec {
     ],
     help: "",
 };
+
+const VOICES: &[Voices] = &[
+    Voices {
+        language: "en",
+        name: "English",
+        choices: &[choice("ann", "Ann")],
+    },
+    Voices {
+        language: "fr",
+        name: "French",
+        choices: &[choice("eve", "Eve"), choice("luc", "Luc")],
+    },
+];
 
 const fn text_service(id: &'static str, name: &'static str, needs_key: bool) -> TextInfo {
     TextInfo {
@@ -105,11 +119,23 @@ struct Fixture {
 
 impl Fixture {
     fn new(mtm: MainThreadMarker, loaded: Result<Settings, StoreError>, has_key: bool) -> Self {
-        let service = |id, name, options| AudioInfo { id, name, options };
-        let voice = |id, name, help| VoiceInfo { id, name, help };
+        let service = |id, name, options| AudioInfo {
+            id,
+            name,
+            options,
+            needs_key: id != "free",
+            help: if id == "free" { "Needs no key." } else { "" },
+        };
+        let voice = |id, name, help| VoiceInfo {
+            id,
+            name,
+            help,
+            voices: if id == "echo" { VOICES } else { &[] },
+        };
         let mut model = SettingsModel::new(vec![
-            service("deepgram", "First", &[TONE, TOPICS]),
+            service("macos", "First", &[TONE, TOPICS]),
             service("second", "Second", &[]),
+            service("free", "Free", &[]),
         ])
         .with_text(vec![
             text_service("claude", "Thinker", true),
@@ -123,7 +149,7 @@ impl Fixture {
         model.open();
         model.show_pane(Pane::Audio);
         model.answer(Answer::KeyFound {
-            account: "audio.deepgram".into(),
+            account: "audio.macos".into(),
             found: Ok(has_key),
         });
 
@@ -323,7 +349,7 @@ fn once_saved_the_key_is_gone_from_the_field_and_undo_does_not_bring_it_back(
     settings.settle();
     settings.click("Save");
     settings.model.answer(Answer::KeySaved {
-        account: "audio.deepgram".into(),
+        account: "audio.macos".into(),
         result: Ok(()),
     });
     settings.render();
@@ -414,9 +440,18 @@ fn losing_the_keyboard_and_closing_are_reported(mtm: MainThreadMarker) {
 fn the_voice_is_chosen_below_the_audio_provider(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, false);
     assert!(settings.shows("Stays here."));
-    let chosen = Action::ChooseVoice("echo");
+    assert!(!settings.shows("Each language has a voice"));
+    let chosen = Action::Voice(VoiceAction::Choose("echo"));
     assert_eq!(settings.choose("Voice provider", "Echo"), [chosen]);
     assert!(settings.shows("Goes out.") && !settings.shows("Stays here."));
+
+    let french = Action::Voice(VoiceAction::ShowLanguage("fr"));
+    assert_eq!(settings.choose("Language of the voice", "French"), [french]);
+    let luc = Action::Voice(VoiceAction::Pick("luc"));
+    assert_eq!(settings.choose("Voice", "Luc"), [luc]);
+    assert_eq!(chosen_in(&settings, "Voice"), "Luc");
+    settings.choose("Language of the voice", "English");
+    assert_eq!(chosen_in(&settings, "Voice"), "Ann");
 }
 
 fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
@@ -445,14 +480,14 @@ fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
 }
 
 /// What the menu of this name shows as chosen.
-fn chosen(settings: &Fixture, menu: &str) -> String {
+fn chosen_in(settings: &Fixture, menu: &str) -> String {
     let title = settings.menu(menu).titleOfSelectedItem();
     title.unwrap().to_string()
 }
 
 fn several_choices_are_added_from_a_menu_up_to_the_limit(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, false);
-    assert_eq!(chosen(&settings, "Topics"), "Anything");
+    assert_eq!(chosen_in(&settings, "Topics"), "Anything");
     assert!(settings.shows("Topics help."));
 
     settings.choose("Topics", "Mix up to 2");
@@ -495,7 +530,7 @@ fn a_choice_is_removed_with_a_click_or_the_keyboard(mtm: MainThreadMarker) {
         .window
         .sendEvent(&settings.event(NSEventType::KeyUp, SPACE, NONE));
     assert_eq!(settings.settle(), [unpick("b")]);
-    assert_eq!(chosen(&settings, "Topics"), "Anything");
+    assert_eq!(chosen_in(&settings, "Topics"), "Anything");
 }
 
 fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
@@ -508,6 +543,16 @@ fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
     assert_eq!(sent, [Action::Audio(AudioAction::Choose("second"))]);
     assert!(!settings.shows("Topics help."));
     assert_eq!(settings.typed(), "", "the key was for the other service");
+}
+
+fn an_audio_provider_without_a_key_has_no_field_for_one(mtm: MainThreadMarker) {
+    let mut settings = Fixture::ready(mtm, false);
+    settings.choose("Audio provider", "Free");
+    assert!(settings.field().isHiddenOrHasHiddenAncestor());
+    assert!(settings.shows("Needs no key."));
+    settings.choose("Audio provider", "First");
+    assert!(!settings.field().isHiddenOrHasHiddenAncestor());
+    assert!(!settings.shows("Needs no key."));
 }
 
 fn unreadable_settings_lock_the_window_until_confirmed(mtm: MainThreadMarker) {
@@ -819,13 +864,13 @@ fn the_general_page_changes_the_theme_sounds_and_history(mtm: MainThreadMarker) 
     assert!(settings.shows("Delete everything in History older than 30 days?"));
     let cancel = general(GeneralAction::CancelKeep);
     assert_eq!(settings.click("Cancel"), [cancel]);
-    assert_eq!(chosen(&settings, "Keep history"), "Forever");
+    assert_eq!(chosen_in(&settings, "Keep history"), "Forever");
     assert!(settings.find_button("Delete Older").is_none());
 
     settings.choose("Keep history", "30 days");
     let confirm = general(GeneralAction::ConfirmKeep);
     assert_eq!(settings.click("Delete Older"), [confirm]);
-    assert_eq!(chosen(&settings, "Keep history"), "30 days");
+    assert_eq!(chosen_in(&settings, "Keep history"), "30 days");
 }
 
 fn getting_the_keyboard_is_reported(mtm: MainThreadMarker) {
@@ -1268,10 +1313,10 @@ fn audio_fits_with_every_language_chosen(mtm: MainThreadMarker) {
     let mut model = SettingsModel::new(services.collect()).with_voices(voices.collect());
     model.loaded(Ok(Settings::default()));
     model.open();
-    model.act(Action::ChooseVoice("deepgram"));
+    model.act(Action::Voice(VoiceAction::Choose("deepgram")));
     model.show_pane(Pane::Audio);
     model.answer(Answer::KeyFound {
-        account: "audio.deepgram".into(),
+        account: "audio.macos".into(),
         found: Ok(true),
     });
     for value in ["en", "uk", "de"] {
@@ -1337,6 +1382,7 @@ run_checks![
     several_choices_are_added_from_a_menu_up_to_the_limit,
     a_choice_is_removed_with_a_click_or_the_keyboard,
     another_service_brings_its_own_options,
+    an_audio_provider_without_a_key_has_no_field_for_one,
     unreadable_settings_lock_the_window_until_confirmed,
     macos_keeps_no_picture_of_the_window,
     macos_accepts_the_window_on_a_screen,

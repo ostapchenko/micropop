@@ -61,8 +61,8 @@ pub enum OptionKind {
         max: usize,
         /// Picking none.
         none: ModeText,
-        /// Using all that are picked together.
-        together: ModeText,
+        /// Using all that are picked together, if the service can.
+        together: Option<ModeText>,
         /// Using one of them, which can be switched in the pop-up.
         one_at_a_time: ModeText,
     },
@@ -198,7 +198,7 @@ mod tests {
             kind: OptionKind::UpTo {
                 max: 3,
                 none: NO_TEXT,
-                together: NO_TEXT,
+                together: Some(NO_TEXT),
                 one_at_a_time: NO_TEXT,
             },
             choices: CHOICES,
@@ -252,7 +252,7 @@ mod tests {
         let kind = OptionKind::UpTo {
             max: 2,
             none: NO_TEXT,
-            together: NO_TEXT,
+            together: Some(NO_TEXT),
             one_at_a_time: NO_TEXT,
         };
         assert_eq!(chosen(kind, &["b", "?", "b", "a", "c"]), ["b", "a"]);

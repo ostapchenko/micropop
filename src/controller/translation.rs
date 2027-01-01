@@ -180,7 +180,7 @@ impl<P: Platform> Controller<P> {
             }
             Effect::Send(job) => self.ask_for_translation(&job, now),
             Effect::CancelSend => self.text.cancel(),
-            Effect::Remember => self.remember_languages(),
+            Effect::Remember => self.remember_languages(now),
             Effect::Listen(side) => {
                 let language = self.desk().and_then(|desk| desk.language(side));
                 self.listen_to(Passage::Translation(side), language);
@@ -247,25 +247,25 @@ impl<P: Platform> Controller<P> {
         self.answer_asked(asked, now);
     }
 
-    fn remember_languages(&mut self) {
+    fn remember_languages(&mut self, now: Instant) {
         let Some(desk) = self.desk() else { return };
         let from = desk.translation.from().map(str::to_owned);
         let to = desk.translation.to().to_owned();
         let effects = self.settings.remember_languages(from, to);
         self.carry_out_settings(effects);
-        self.switch_language();
+        self.switch_language(now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::Session;
-    use super::super::tests::{Call, DeskShown, Rig, typed};
+    use super::super::tests::{Call, DeskShown, Rig, typed, with_key};
     use super::*;
     use crate::draft::Cursor;
     use crate::prompting;
     use crate::secrets::ApiKey;
-    use crate::settings::{OptionValues, OwnModel, Settings, Tone};
+    use crate::settings::{OptionValues, OwnModel, Tone};
     use crate::settings_model::{Action, TranslationAction};
     use crate::speech::core::SpeechEvent;
     use crate::store::Kind;
@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn a_translation_can_have_a_model_and_a_tone_of_its_own() {
-        let mut settings = Settings::default();
+        let mut settings = with_key();
         settings.translation.model = Some(OwnModel {
             provider: "claude".into(),
             model: Some("small".into()),
@@ -538,7 +538,7 @@ mod tests {
             .calls()
             .into_iter()
             .filter_map(|call| match call {
-                Call::ReadAloud(_, _, language) => Some(language),
+                Call::ReadAloud(_, script) => Some(script.language),
                 _ => None,
             })
             .collect();
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn a_missing_model_is_named_as_the_reason() {
-        let mut settings = Settings::default();
+        let mut settings = with_key();
         settings.translation.model = Some(OwnModel {
             provider: "ollama".into(),
             model: None,

@@ -8,7 +8,7 @@ This is a small native macOS menu bar app in Rust, built on AppKit through `objc
 - `src/controller.rs` — Decides what each command, key press, callback and timer leads to.
 - `src/controller/` — One file per feature (`dictation.rs`, `prompting.rs`, `translation.rs`), the flows they share (`audio.rs` listens, `text.rs` asks the AI, `voice.rs` reads aloud, `selection.rs` starts with the selected text, `inserting.rs` types into other apps), and `platform.rs`, the traits for what is needed from macOS.
 - `src/dictation.rs`, `src/prompting.rs` & `src/translation.rs` — The states of each feature, without any interface code. `src/prompts.rs` has the prompts to choose from. `src/draft.rs` is the text box that two of them share, with its microphone.
-- `src/audio/` — Audio providers, which turn speech into text, behind `AudioService`.
+- `src/audio/` — Audio providers, which turn speech into text, behind `AudioService`. `macos/speech.swift` is the only Swift in the app, for what Rust cannot reach; `build.rs` builds it.
 - `src/text/` — Text providers, which write text, behind `TextService`.
 - `src/voice/` — Voice providers, which read text aloud, behind `VoiceService` in `src/voice.rs`.
 - `src/markdown.rs` — Reads the Markdown of answers with the parser of macOS. `src/ui/rich_text.rs` draws it.

@@ -337,7 +337,7 @@ mod tests {
 
     fn key_saved(result: Result<(), SecretError>) -> Answer {
         Answer::KeySaved {
-            account: "audio.deepgram".into(),
+            account: "audio.macos".into(),
             result,
         }
     }
@@ -346,12 +346,12 @@ mod tests {
     fn a_saved_key_shows_only_that_it_is_there() {
         let mut model = unopened();
         model.loaded(Ok(Settings::default()));
-        let account = String::from("audio.deepgram");
+        let account = String::from("audio.macos");
         assert_eq!(model.open(), [Effect::FindKey { account }]);
         assert_eq!(model.audio_key().placeholder, "");
         assert!(!model.audio_key().can_test);
 
-        find(&mut model, "audio.deepgram", Ok(true));
+        find(&mut model, "audio.macos", Ok(true));
 
         assert_eq!(model.audio_key().placeholder, "Saved");
         assert!(model.audio_key().can_test && !model.audio_key().can_save);
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(
             model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new("")))),
             [Effect::SaveKey {
-                account: "audio.deepgram".into(),
+                account: "audio.macos".into(),
                 key: ApiKey::new("")
             }]
         );
@@ -403,7 +403,7 @@ mod tests {
         let before = model.audio_key().field;
         let key = ApiKey::new(KEY);
         let effects = model.act(Action::Audio(AudioAction::SaveKey(key.clone())));
-        let account = String::from("audio.deepgram");
+        let account = String::from("audio.macos");
         assert_eq!(effects, [Effect::SaveKey { account, key }]);
         assert!(!model.audio_key().can_edit && !model.can_choose_audio());
         assert_eq!(model.audio_key().field, before);
@@ -466,7 +466,7 @@ mod tests {
                 .act(Action::Audio(AudioAction::TestKey(ApiKey::new(""))))
                 .as_slice(),
             [Effect::TestAudioKey {
-                service: "deepgram",
+                service: "macos",
                 key: TestedKey::Saved,
                 ..
             }]
@@ -487,11 +487,11 @@ mod tests {
             (Ok(()), "Key works"),
             (
                 Err(service_failure(FailureKind::KeyRejected)),
-                "Deepgram rejected this key",
+                "Main rejected this key",
             ),
             (
                 Err(service_failure(FailureKind::Connection)),
-                "Could not reach Deepgram",
+                "Could not reach Main",
             ),
             (Err(service_failure(FailureKind::Service)), "HTTP 500."),
             (Err(TestFailure::NoKey), "No key is saved"),
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(effects.last(), Some(&Effect::FindKey { account }));
         assert_ne!(model.audio_key().field, before, "the typed key is cleared");
 
-        find(&mut model, "audio.deepgram", Ok(true));
+        find(&mut model, "audio.macos", Ok(true));
         assert_eq!(model.audio_key().placeholder, "");
     }
 
@@ -552,7 +552,7 @@ mod tests {
         let mut model = opened(false);
         find(
             &mut model,
-            "audio.deepgram",
+            "audio.macos",
             Err(SecretError::NoAccess("locked".into())),
         );
         assert!(key_notice(&model).contains("locked"));

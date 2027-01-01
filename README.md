@@ -48,7 +48,7 @@
 
 ## Install
 
-You need macOS 26 on Apple silicon and a [Deepgram](https://deepgram.com) API key for speech. Prompts and translations also need an API key for Claude or OpenAI, or Ollama running on your Mac.
+You need macOS 26 on Apple silicon. Dictating works right away with the speech recognition of macOS, or with a [Deepgram](https://deepgram.com) API key if you prefer it. Prompts and translations need an API key for Claude or OpenAI, or Ollama running on your Mac.
 
 ### Download
 
@@ -60,7 +60,7 @@ After an update, do the same again. macOS may also ask again for the microphone 
 
 ### Build it yourself
 
-An app you build yourself does not have these limits. You need Rust, `cargo-deny` (`cargo install --locked cargo-deny`), Python 3.11 or later, and an Apple Development certificate, which Xcode creates for a free Apple account under Settings > Accounts > Manage Certificates.
+An app you build yourself does not have these limits. You need Rust, Xcode or its Command Line Tools, `cargo-deny` (`cargo install --locked cargo-deny`), Python 3.11 or later, and an Apple Development certificate, which Xcode creates for a free Apple account under Settings > Accounts > Manage Certificates.
 
 ```sh
 git clone https://github.com/ostapchenko/micropop.git
@@ -72,7 +72,7 @@ Quit Micropop before installing a new version. If macOS asks for your login pass
 
 ### First use
 
-1. **Open Micropop.** A dictation pop-up says that no API key is saved. Click Open Settings, paste your Deepgram key and click Save.
+1. **Open Micropop**, allow the microphone and speak. macOS downloads a language the first time you use it, which can take a few minutes. Settings > Audio chooses other languages, or Deepgram.
 2. **Choose the AI** for prompts and translations in Settings > Text, and save its key. Ollama needs no key, but you have to choose a model.
 3. **Allow two things** in Settings > General: Microphone, to hear you, and Accessibility, to type text into other apps and to read what you selected there. Without Accessibility, you copy and paste yourself.
 
@@ -138,7 +138,7 @@ Settings > Translation chooses up to 10 languages and the tone, and can turn off
 
 ## Privacy
 
-- **Speech** goes to Deepgram while the microphone is on. It is never written to disk.
+- **Speech** stays on your Mac. If you choose Deepgram, it goes there while the microphone is on. It is never written to disk.
 - **Prompts** go to the service you chose when you press Enter or click Try Again: the instructions, your text and the messages so far.
 - **Translations** go there whenever you pause, and text filled in from your selection goes at once. If you turn off translating while typing, they go only when you press Enter.
 - **Ollama** keeps both on your Mac, except for models that it runs in its cloud.

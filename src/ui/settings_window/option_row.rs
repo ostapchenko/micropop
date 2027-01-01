@@ -27,7 +27,7 @@ enum OptionControls {
         /// The ways to use the choices.
         mode: Picker<Mode>,
         /// What is said about each of them.
-        texts: [(Mode, ModeText); 3],
+        texts: Vec<(Mode, ModeText)>,
         help: Label,
         /// Shown only while picking.
         chips: Box<Chips<&'static str>>,
@@ -69,10 +69,13 @@ impl OptionRow {
                 let controls = OptionControls::UpTo {
                     mode,
                     texts: [
-                        (Mode::None, none),
+                        (Mode::None, Some(none)),
                         (Mode::Together, together),
-                        (Mode::OneAtATime, one_at_a_time),
-                    ],
+                        (Mode::OneAtATime, Some(one_at_a_time)),
+                    ]
+                    .into_iter()
+                    .filter_map(|(mode, text)| Some((mode, text?)))
+                    .collect(),
                     help,
                     chips: Box::new(chips),
                     max,
@@ -119,7 +122,7 @@ impl OptionRow {
                 help.set_or_hide(used.map_or("", |(_, text)| text.help));
 
                 let titled = |choice: &Choice| (choice.label.to_owned(), choice.value);
-                let none = texts[0].1.label;
+                let none = texts.first().map_or("", |(_, text)| text.label);
                 chips.view().setHidden(view.mode == Mode::None);
                 chips.set(
                     view.chosen.iter().map(titled).collect(),

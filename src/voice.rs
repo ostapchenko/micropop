@@ -11,7 +11,8 @@ use objc2::MainThreadMarker;
 use tokio::runtime::Handle;
 
 use crate::secrets::ApiKey;
-use crate::services::Failure;
+use crate::services::{Choice, Failure};
+use crate::settings::OptionValues;
 use crate::translation::Side;
 
 /// What can be read aloud in a pop-up.
@@ -43,6 +44,39 @@ impl Reading {
 /// Called once, from any thread, when a text has been read to its end or a voice fails.
 pub type OnEnd = Box<dyn Fn(Result<(), Failure>) + Send + Sync>;
 
+/// The voices for one language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Voices {
+    /// The code of the language, under which the chosen voice is saved.
+    pub language: &'static str,
+    /// What the language is called.
+    pub name: &'static str,
+    /// The voices, of which the first is used until another is chosen.
+    pub choices: &'static [Choice],
+}
+
+impl Voices {
+    /// The voice in use with these options.
+    #[must_use]
+    pub fn chosen(&self, options: &OptionValues) -> Option<Choice> {
+        let saved = options.get(self.language).and_then(|values| values.first());
+        let mut choices = self.choices.iter();
+        let found = choices.find(|choice| Some(choice.value) == saved.map(String::as_str));
+        found.or(self.choices.first()).copied()
+    }
+}
+
+/// What is to be read aloud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Script {
+    /// The text.
+    pub text: String,
+    /// The code of its language.
+    pub language: String,
+    /// The voices chosen for the provider, by language.
+    pub options: OptionValues,
+}
+
 /// A voice provider.
 pub trait VoiceService: Send + Sync {
     /// The name it is saved under.
@@ -60,14 +94,18 @@ pub trait VoiceService: Send + Sync {
     /// Whether it has a voice for the language with this code.
     fn speaks(&self, language: &str) -> bool;
 
-    /// Starts reading a text aloud.
+    /// The voices to choose from in Settings; none if there is nothing to choose.
+    fn voices(&self) -> &'static [Voices] {
+        &[]
+    }
+
+    /// Starts reading aloud.
     fn read(
         &self,
         mtm: MainThreadMarker,
         rt: &Handle,
         key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
         on_end: OnEnd,
     ) -> Reading;
 }

@@ -31,7 +31,7 @@ async fn speak(replies: Vec<Message>) -> (Vec<String>, Vec<i16>, Result<(), Fail
     let voice = DeepgramVoice::new(url, PATIENCE);
     let heard = Mutex::new(Vec::new());
     let key = ApiKey::new("secret");
-    let speaking = voice.speak(&key, "Привіт", "uk", |samples| {
+    let speaking = voice.speak(&key, "Привіт", "flux-denys-uk", |samples| {
         heard.lock().unwrap().extend(samples);
     });
     let both = async { tokio::join!(speaking, serve(listener, replies)) };

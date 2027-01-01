@@ -18,6 +18,10 @@ pub struct AudioInfo {
     pub name: &'static str,
     /// What can be chosen.
     pub options: &'static [OptionSpec],
+    /// Whether it works only with an API key.
+    pub needs_key: bool,
+    /// What to know about it; empty if nothing is needed.
+    pub help: &'static str,
 }
 
 impl From<&dyn AudioService> for AudioInfo {
@@ -26,6 +30,8 @@ impl From<&dyn AudioService> for AudioInfo {
             id: service.id(),
             name: service.name(),
             options: service.options(),
+            needs_key: service.needs_key(),
+            help: service.help(),
         }
     }
 }
@@ -196,7 +202,10 @@ impl SettingsModel {
 
     /// Keys are not part of the stored settings, so they work even if those are unreadable.
     fn key_is_usable(&self) -> bool {
-        self.storage != Storage::Loading && self.audio_service().is_some()
+        self.storage != Storage::Loading
+            && self
+                .audio_service()
+                .is_some_and(|service| service.needs_key)
     }
 
     /// The name the chosen service's key and options are saved under.
@@ -327,7 +336,9 @@ impl SettingsModel {
     }
 
     pub(super) fn find_key(&self) -> Vec<Effect> {
+        let needed = self.audio_service().is_some_and(|one| one.needs_key);
         self.account()
+            .filter(|_| needed)
             .map(|account| Effect::FindKey { account })
             .into_iter()
             .collect()
@@ -370,7 +381,7 @@ pub(super) mod tests {
         let codes = codes.iter().map(ToString::to_string).collect();
         let options = OptionValues::from([("languages".into(), codes)]);
         Settings {
-            options: [("audio.deepgram".to_owned(), options)].into(),
+            options: [("audio.macos".to_owned(), options)].into(),
             ..Settings::default()
         }
     }
@@ -413,10 +424,7 @@ pub(super) mod tests {
 
         assert_eq!(model.act(pick("fr")), []);
 
-        assert_eq!(
-            saved_languages(&model, "audio.deepgram"),
-            ["en", "uk", "de"]
-        );
+        assert_eq!(saved_languages(&model, "audio.macos"), ["en", "uk", "de"]);
     }
 
     #[test]
@@ -429,7 +437,7 @@ pub(super) mod tests {
 
         assert!(matches!(effects.as_slice(), [Effect::Store(_)]));
         assert_eq!(languages(&model).mode, Mode::None);
-        assert_eq!(saved_languages(&model, "audio.deepgram"), [""; 0]);
+        assert_eq!(saved_languages(&model, "audio.macos"), [""; 0]);
     }
 
     #[test]
@@ -449,7 +457,7 @@ pub(super) mod tests {
     fn automatic_takes_back_every_language() {
         let mut model = opened_with(with_languages(&["en", "uk"]), false);
         model.act(Action::Audio(AudioAction::PickNone("languages")));
-        assert_eq!(saved_languages(&model, "audio.deepgram"), [""; 0]);
+        assert_eq!(saved_languages(&model, "audio.macos"), [""; 0]);
         assert_eq!(languages(&model).mode, Mode::None);
     }
 
@@ -499,7 +507,7 @@ pub(super) mod tests {
         assert_eq!(active(&model), Some("en"));
         model.act(use_languages(false));
         assert_eq!(languages(&model).mode, Mode::Together);
-        assert_eq!(saved_languages(&model, "audio.deepgram"), ["en", "uk"]);
+        assert_eq!(saved_languages(&model, "audio.macos"), ["en", "uk"]);
 
         model.act(use_languages(true));
         model.act(Action::Audio(AudioAction::PickNone("languages")));
@@ -516,7 +524,7 @@ pub(super) mod tests {
         assert_eq!(languages(&model).chosen, []);
         model.act(pick("uk"));
 
-        model.act(Action::Audio(AudioAction::Choose("deepgram")));
+        model.act(Action::Audio(AudioAction::Choose("macos")));
 
         assert_eq!(languages(&model).chosen, [choice("en", "English")]);
         assert_eq!(saved_languages(&model, "audio.echo"), ["uk"]);
@@ -540,7 +548,7 @@ pub(super) mod tests {
 
         model.act(pick("uk"));
 
-        assert_eq!(saved_languages(&model, "audio.deepgram"), ["en", "uk"]);
+        assert_eq!(saved_languages(&model, "audio.macos"), ["en", "uk"]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::Page;
 use super::controls::{Send, menu};
 use super::key_row::{KeyActions, KeyRow};
 use super::option_row::OptionRow;
-use crate::settings_model::{Action, AudioAction, SettingsModel};
+use crate::settings_model::{Action, AudioAction, SettingsModel, VoiceAction};
 use crate::ui::components::card::{Card, entry, hint, page, row, section};
 use crate::ui::components::label::Label;
 use crate::ui::components::layout::column;
@@ -27,42 +27,58 @@ const KEY_ACTIONS: KeyActions = KeyActions {
 pub(super) struct AudioPage {
     view: Retained<NSStackView>,
     provider: Picker<Action>,
+    help: Label,
     key: KeyRow,
     /// Holds a row for each option of the chosen provider.
     options_view: Retained<NSStackView>,
     options: RefCell<Vec<OptionRow>>,
     voice: Picker<Action>,
     voice_help: Label,
+    /// The row to choose a voice for a language.
+    speaker_row: Retained<NSStackView>,
+    speaker_language: Picker<Action>,
+    speaker: Picker<Action>,
     send: Send,
 }
 
 impl AudioPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
         let provider = menu(mtm, send, "Audio provider");
+        let help = hint(mtm, "");
         let key = KeyRow::new(mtm, send, KEY_ACTIONS);
         let options_view = column(mtm, &[]);
         options_view.setSpacing(0.0);
         let provider_row = row(
             mtm,
-            &[&entry(
-                mtm,
-                Label::new(mtm, "Provider").view(),
-                &[provider.view()],
-            )],
+            &[
+                &entry(mtm, Label::new(mtm, "Provider").view(), &[provider.view()]),
+                help.view(),
+            ],
         );
         let card = Card::new(mtm, &[&provider_row, key.view(), &options_view]);
         let voice = menu(mtm, send, "Voice provider");
         let voice_help = hint(mtm, "");
-        let voice_card = Card::new(
+        let speaker_language = menu(mtm, send, "Language of the voice");
+        let speaker = menu(mtm, send, "Voice");
+        let speaker_row = row(
             mtm,
-            &[&row(
-                mtm,
-                &[
-                    &entry(mtm, Label::new(mtm, "Provider").view(), &[voice.view()]),
-                    voice_help.view(),
-                ],
-            )],
+            &[
+                &entry(
+                    mtm,
+                    Label::new(mtm, "Voice").view(),
+                    &[speaker_language.view(), speaker.view()],
+                ),
+                hint(mtm, "Each language has a voice of its own.").view(),
+            ],
         );
+        let provider_row = row(
+            mtm,
+            &[
+                &entry(mtm, Label::new(mtm, "Provider").view(), &[voice.view()]),
+                voice_help.view(),
+            ],
+        );
+        let voice_card = Card::new(mtm, &[&provider_row, &speaker_row]);
         let view = page(
             mtm,
             &[
@@ -72,7 +88,7 @@ impl AudioPage {
                     "Speech to Text",
                     card.view(),
                     "Turns what you say into text, wherever you use the microphone. Changes \
-                     apply from the next recording; the key is saved only when you click Save.",
+                     apply from the next recording.",
                 ),
                 &section(
                     mtm,
@@ -85,11 +101,15 @@ impl AudioPage {
         Self {
             view,
             provider,
+            help,
             key,
             options_view,
             options: RefCell::new(Vec::new()),
             voice,
             voice_help,
+            speaker_row,
+            speaker_language,
+            speaker,
             send: Rc::clone(send),
         }
     }
@@ -99,7 +119,12 @@ impl AudioPage {
         self.voice.offer(
             voices
                 .iter()
-                .map(|voice| (voice.name.to_owned(), Action::ChooseVoice(voice.id)))
+                .map(|voice| {
+                    (
+                        voice.name.to_owned(),
+                        Action::Voice(VoiceAction::Choose(voice.id)),
+                    )
+                })
                 .collect(),
         );
         let chosen = model.voice();
@@ -109,6 +134,28 @@ impl AudioPage {
         self.voice.view().setEnabled(model.can_change());
         let help = chosen.map_or("", |voice| voice.help);
         self.voice_help.set_or_hide(help);
+
+        let choices = model.voice_choices();
+        self.speaker_row.setHidden(choices.is_none());
+        let Some(choices) = choices else { return };
+        let titled = |title: &str, action| (title.to_owned(), Action::Voice(action));
+        let languages = choices.languages.iter();
+        self.speaker_language.set(
+            languages
+                .map(|one| titled(one.name, VoiceAction::ShowLanguage(one.language)))
+                .collect(),
+            &Action::Voice(VoiceAction::ShowLanguage(choices.shown.language)),
+        );
+        let speakers = choices.shown.choices.iter();
+        self.speaker.offer(
+            speakers
+                .map(|one| titled(one.label, VoiceAction::Pick(one.value)))
+                .collect(),
+        );
+        let mut speakers = choices.shown.choices.iter();
+        self.speaker
+            .select(speakers.position(|one| Some(*one) == choices.chosen));
+        self.speaker.view().setEnabled(model.can_change());
     }
 
     fn render_options(&self, model: &SettingsModel) {
@@ -154,7 +201,11 @@ impl Page for AudioPage {
                 })
                 .collect(),
         );
-        let chosen = model.audio_service().map(|one| one.id);
+        let service = model.audio_service();
+        self.help.set_or_hide(service.map_or("", |one| one.help));
+        let needs_key = service.is_some_and(|one| one.needs_key);
+        self.key.view().setHidden(!needs_key);
+        let chosen = service.map(|one| one.id);
         let place = providers.iter().position(|one| Some(one.id) == chosen);
         self.provider.select(place);
         self.provider.view().setEnabled(model.can_choose_audio());

@@ -78,11 +78,11 @@ impl<P: Platform> Controller<P> {
         open.notice = None;
         match plan {
             Some(plan) => {
-                let account = plan.account.clone();
+                let (service, account) = (Arc::clone(&plan.service), plan.account.clone());
                 open.recording.microphone = Microphone::NotOpened(plan);
                 self.platform.after(TICK, session, Timer::Tick);
                 self.platform.load_microphones();
-                self.platform.read_key(session, account);
+                self.ask_audio_key(session, &*service, account, now);
             }
             None => self.speech_event(session, SpeechEvent::Failed(no_service()), now),
         }
@@ -98,6 +98,21 @@ impl<P: Platform> Controller<P> {
             },
             Some(Work::Dictation { .. } | Work::Prompting(_)) | None => plan,
         })
+    }
+
+    /// Reads the key for a recording, or goes on at once if the provider needs none.
+    pub(super) fn ask_audio_key(
+        &mut self,
+        session: Session,
+        service: &dyn AudioService,
+        account: String,
+        now: Instant,
+    ) {
+        if service.needs_key() {
+            self.platform.read_key(session, account);
+        } else {
+            self.audio_key_read(session, Ok(Some(ApiKey::new(""))), now);
+        }
     }
 
     /// Goes on with the key that a recording waits for.
@@ -172,13 +187,14 @@ impl<P: Platform> Controller<P> {
             return;
         };
         let (plan, account) = (plan.clone(), plan.account.clone());
+        let service = Arc::clone(&plan.service);
         // The question had the keyboard.
         self.platform.focus(open.work.popup());
         if granted {
             open.recording.microphone = Microphone::NotOpened(plan);
             self.render();
             // Read again rather than kept while the question was on screen.
-            self.platform.read_key(session, account);
+            self.ask_audio_key(session, &*service, account, now);
         } else {
             self.speech_event(session, SpeechEvent::Failed(microphone_blocked()), now);
         }
@@ -214,7 +230,7 @@ impl<P: Platform> Controller<P> {
         if self.chosen_microphone() != device {
             self.switch_microphone();
         }
-        self.switch_language();
+        self.switch_language(now);
     }
 
     /// Takes in what a speech session reports.

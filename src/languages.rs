@@ -111,6 +111,16 @@ pub fn base(code: &str) -> &str {
     code.split(['-', '_']).next().unwrap_or(code)
 }
 
+/// What macOS calls a language, where that differs.
+#[must_use]
+pub fn code_of_macos(language: &str) -> &str {
+    match base(language) {
+        "no" | "nn" => "nb",
+        "tl" => "fil",
+        _ => language,
+    }
+}
+
 /// The language most of this text is in, found out on this Mac. `None` if it is not clear, as
 /// with numbers.
 #[must_use]

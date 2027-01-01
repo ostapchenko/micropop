@@ -7,7 +7,8 @@ use crate::markdown::plain;
 use crate::notice::NoticeAction;
 use crate::secrets::{ApiKey, SecretError};
 use crate::services::{Failure, FailureKind};
-use crate::voice::{Passage, Reading, VoiceService};
+use crate::settings::voice_account;
+use crate::voice::{Passage, Reading, Script, VoiceService};
 
 use super::{Controller, Platform, Session, Work, failure_notice};
 
@@ -125,13 +126,18 @@ impl<P: Platform> Controller<P> {
         };
         let message = match key {
             Ok(Some(key)) => {
-                let voice = self.platform.read_aloud(
-                    spoken.session,
-                    Arc::clone(service),
-                    key,
-                    spoken.words.clone(),
-                    language,
-                );
+                let account = voice_account(service.id());
+                let options = self.settings.current();
+                let options = options.and_then(|settings| settings.options.get(&account));
+                let script = Script {
+                    text: spoken.words.clone(),
+                    language: language.clone(),
+                    options: options.cloned().unwrap_or_default(),
+                };
+                let service = Arc::clone(service);
+                let voice = self
+                    .platform
+                    .read_aloud(spoken.session, service, key, script);
                 spoken.progress = Progress::Reading { _voice: voice };
                 return;
             }
@@ -201,18 +207,24 @@ fn no_voice() -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Call, Rig};
+    use super::super::tests::{Call, Rig, with_key};
     use super::*;
     use crate::dictation::Event;
     use crate::prompting;
-    use crate::settings_model::Action;
+    use crate::settings::{OptionValues, Settings};
+    use crate::settings_model::{Action, VoiceAction};
     use crate::text::TextEvent;
     use tokio::sync::oneshot;
 
     const TEXT: &str = "Where is the nearest station?";
 
     fn said(provider: &'static str, text: &str, language: &str) -> Call {
-        Call::ReadAloud(provider, text.into(), language.into())
+        let script = Script {
+            text: text.into(),
+            language: language.into(),
+            options: OptionValues::new(),
+        };
+        Call::ReadAloud(provider, script)
     }
 
     /// A finished dictation that is being read by macOS.
@@ -269,10 +281,27 @@ mod tests {
     }
 
     #[test]
+    fn the_voices_chosen_for_a_provider_are_used() {
+        let options = OptionValues::from([("en".into(), vec!["flux-sean-en".into()])]);
+        let mut rig = Rig::finished(TEXT);
+        rig.load(Settings {
+            options: [("voice.macos".into(), options.clone())].into(),
+            ..with_key()
+        });
+        rig.calls();
+        rig.popup(Event::Listen);
+        let used = rig.calls().into_iter().find_map(|call| match call {
+            Call::ReadAloud(_, script) => Some(script.options),
+            _ => None,
+        });
+        assert_eq!(used, Some(options));
+    }
+
+    #[test]
     fn deepgram_reads_with_the_key_saved_for_it() {
         let mut rig = Rig::finished(TEXT);
         rig.controller
-            .settings_action(Action::ChooseVoice("deepgram"));
+            .settings_action(Action::Voice(VoiceAction::Choose("deepgram")));
         rig.calls();
         rig.popup(Event::Listen);
         assert!(
@@ -287,7 +316,7 @@ mod tests {
     fn a_missing_key_is_explained() {
         let mut rig = Rig::finished(TEXT);
         rig.controller
-            .settings_action(Action::ChooseVoice("deepgram"));
+            .settings_action(Action::Voice(VoiceAction::Choose("deepgram")));
         rig.popup(Event::Listen);
         rig.key_result(Ok(None));
         assert!(rig.notice_text().contains("No API key"));
@@ -299,7 +328,7 @@ mod tests {
         let text = "איפה התחנה הקרובה ביותר?";
         let mut rig = Rig::finished(text);
         rig.controller
-            .settings_action(Action::ChooseVoice("deepgram"));
+            .settings_action(Action::Voice(VoiceAction::Choose("deepgram")));
         rig.popup(Event::Listen);
         assert!(rig.calls().contains(&said("macos", text, "he")));
     }

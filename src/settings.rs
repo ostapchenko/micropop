@@ -18,7 +18,7 @@ pub struct Settings {
     pub shortcuts: BTreeMap<String, String>,
     /// The chosen audio provider.
     pub audio: String,
-    /// The options of each service, such as `audio.deepgram`.
+    /// The options of each service, such as `audio.deepgram` or `voice.deepgram`.
     pub options: BTreeMap<String, OptionValues>,
     /// The chosen microphone; `None` follows the system default.
     pub microphone: Option<Device>,
@@ -221,6 +221,12 @@ pub fn text_account(service: &str) -> String {
 #[must_use]
 pub fn audio_account(service: &str) -> String {
     format!("{}.{service}", keychain::AUDIO)
+}
+
+/// The name the voices chosen for a voice provider are saved under.
+#[must_use]
+pub fn voice_account(service: &str) -> String {
+    format!("voice.{service}")
 }
 
 impl Default for Settings {

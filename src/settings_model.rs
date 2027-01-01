@@ -38,7 +38,7 @@ pub use permissions::{Permission, PermissionView};
 pub use prompts::{Editor, PromptAction, PromptRow};
 pub use text::{ModelList, TextAction, TextInfo, TextView, best, found, matching, search_hint};
 pub use translation::{TONES, TranslationAction, TranslationView};
-pub use voice::VoiceInfo;
+pub use voice::{VoiceAction, VoiceInfo, VoicesView};
 
 /// A page of the window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,8 +88,8 @@ pub enum Action {
     Audio(AudioAction),
     /// Something about the text provider.
     Text(TextAction),
-    /// Read aloud with the voice provider of this ID.
-    ChooseVoice(&'static str),
+    /// Something about the voice provider.
+    Voice(VoiceAction),
     /// Start a dictation when Micropop is opened, or wait in the menu bar.
     DictateWhenOpened(bool),
     /// Start recording the dictation shortcut.
@@ -308,6 +308,8 @@ pub struct SettingsModel {
     text: Text,
     own_models: OwnModels,
     voices: Vec<VoiceInfo>,
+    /// The language whose voices are shown, once the owner has chosen one.
+    voice_language: Option<&'static str>,
     login: Login,
     permissions: Permissions,
     /// How many days the owner wants to keep History, while asked whether to delete the rest.
@@ -333,6 +335,7 @@ impl SettingsModel {
             text: Text::default(),
             own_models: OwnModels::default(),
             voices: Vec::new(),
+            voice_language: None,
             login: Login::default(),
             permissions: Permissions::default(),
             shorter_keep: None,
@@ -474,7 +477,7 @@ impl SettingsModel {
             }
             Action::Audio(action) => self.act_on_audio(action),
             Action::Text(action) => self.act_on_text(action),
-            Action::ChooseVoice(id) => self.choose_voice(id),
+            Action::Voice(action) => self.act_on_voice(action),
             Action::DictateWhenOpened(on) => {
                 self.change(|settings| settings.dictate_when_opened = on)
             }
@@ -896,7 +899,7 @@ mod tests {
         kind: OptionKind::UpTo {
             max: 3,
             none: NO_TEXT,
-            together: NO_TEXT,
+            together: Some(NO_TEXT),
             one_at_a_time: NO_TEXT,
         },
         choices: CHOICES,
@@ -925,11 +928,10 @@ mod tests {
             id,
             name,
             options: &[MODEL, LANGUAGES],
+            needs_key: id != "free",
+            help: "",
         };
-        SettingsModel::new(vec![
-            service("deepgram", "Deepgram"),
-            service("echo", "Echo"),
-        ])
+        SettingsModel::new(vec![service("macos", "Main"), service("echo", "Echo")])
     }
 
     /// Open, with the default settings and this knowledge about a saved key.
@@ -941,7 +943,7 @@ mod tests {
         let mut model = unopened();
         model.loaded(Ok(settings));
         model.open();
-        find(&mut model, "audio.deepgram", Ok(has_key));
+        find(&mut model, "audio.macos", Ok(has_key));
         model
     }
 
@@ -950,7 +952,7 @@ mod tests {
         let mut model = unopened();
         model.loaded(Err(StoreError::UnknownVersion));
         model.open();
-        find(&mut model, "audio.deepgram", Ok(false));
+        find(&mut model, "audio.macos", Ok(false));
         model
     }
 
@@ -987,10 +989,7 @@ mod tests {
         assert_eq!(effects, [Effect::Store(with_languages(&["en"]))]);
         assert_eq!(model.current(), Some(&with_languages(&["en"])));
         assert_eq!(model.act(pick("en")), []);
-        assert_eq!(
-            model.act(Action::Audio(AudioAction::Choose("deepgram"))),
-            []
-        );
+        assert_eq!(model.act(Action::Audio(AudioAction::Choose("macos"))), []);
     }
 
     #[test]
@@ -1192,7 +1191,7 @@ mod tests {
         assert_eq!(model.act(pick("en")), []);
         assert_eq!(model.act(Action::Record), []);
 
-        let account = String::from("audio.deepgram");
+        let account = String::from("audio.macos");
         let effects = model.loaded(Ok(Settings::default()));
 
         assert_eq!(effects, [Effect::FindKey { account }]);

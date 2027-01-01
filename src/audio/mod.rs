@@ -1,6 +1,7 @@
 //! Speech-to-text services.
 
 pub mod deepgram;
+mod macos;
 
 use std::sync::Arc;
 
@@ -65,6 +66,16 @@ pub trait AudioService: Send + Sync {
     /// The name on screen.
     fn name(&self) -> &'static str;
 
+    /// What to know about it; empty if nothing is needed.
+    fn help(&self) -> &'static str {
+        ""
+    }
+
+    /// Whether it works only with an API key.
+    fn needs_key(&self) -> bool {
+        true
+    }
+
     /// What can be chosen in Settings.
     fn options(&self) -> &'static [OptionSpec];
 
@@ -88,5 +99,8 @@ pub trait AudioService: Send + Sync {
 /// Every audio provider.
 #[must_use]
 pub fn all() -> Vec<Arc<dyn AudioService>> {
-    vec![Arc::new(deepgram::Deepgram::default())]
+    vec![
+        Arc::new(deepgram::Deepgram::default()),
+        Arc::new(macos::MacSpeech),
+    ]
 }

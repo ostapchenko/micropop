@@ -53,7 +53,7 @@ use crate::ui::menu_bar::MenuBar;
 use crate::ui::prompting_popup::{PromptingPopup, Scene};
 use crate::ui::settings_window::SettingsWindow;
 use crate::ui::translation_popup::{Scene as TranslationScene, TranslationPopup};
-use crate::voice::{Passage, Reading, VoiceService};
+use crate::voice::{Passage, Reading, Script, VoiceService};
 
 use super::{on_main, send, with_app};
 
@@ -106,7 +106,9 @@ impl MacPlatform {
                 |event| {
                     on_main(move |app| match event {
                         Menu::Microphone(event) => app.controller.microphone_menu(event),
-                        Menu::Language(value) => app.controller.language_chosen(value),
+                        Menu::Language(value) => {
+                            app.controller.language_chosen(value, Instant::now());
+                        }
                     });
                 },
                 send,
@@ -320,14 +322,13 @@ impl Speaking for MacPlatform {
         session: Session,
         service: Arc<dyn VoiceService>,
         key: ApiKey,
-        text: String,
-        language: &str,
+        script: Script,
     ) -> Reading {
         let on_end = move |ended: Result<(), Failure>| {
             on_main(move |app| app.controller.read_aloud(session, ended));
         };
         let runtime = self.runtime.handle();
-        service.read(self.mtm, runtime, key, text, language, Box::new(on_end))
+        service.read(self.mtm, runtime, key, script, Box::new(on_end))
     }
 
     fn show_reading(&mut self, passage: Option<Passage>) {

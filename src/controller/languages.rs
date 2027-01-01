@@ -1,14 +1,16 @@
 //! Carries out what the pop-up's language menu asks for.
 
+use std::time::Instant;
+
 use super::audio::Microphone;
 use super::{Controller, Platform, Work};
 
 impl<P: Platform> Controller<P> {
     /// Has dictations go on in this language, which is remembered.
-    pub(crate) fn language_chosen(&mut self, value: &'static str) {
+    pub(crate) fn language_chosen(&mut self, value: &'static str, now: Instant) {
         let effects = self.settings.switch_to(value);
         self.carry_out_settings(effects);
-        self.switch_language();
+        self.switch_language(now);
     }
 
     /// Offers the languages to switch between in an open dictation.
@@ -22,7 +24,7 @@ impl<P: Platform> Controller<P> {
     }
 
     /// Has a listening dictation go on with the chosen language.
-    pub(super) fn switch_language(&mut self) {
+    pub(super) fn switch_language(&mut self, now: Instant) {
         let wanted = self.wanted_plan();
         let (Some(open), Some(wanted)) = (&mut self.open, wanted) else {
             return;
@@ -34,8 +36,8 @@ impl<P: Platform> Controller<P> {
             Microphone::NotOpened(plan) | Microphone::Asking(plan) => *plan = wanted,
             // Read again rather than kept since the start.
             Microphone::On(_) if open.recording.options != wanted.options => {
-                self.platform
-                    .read_key(open.recording.session, wanted.account);
+                let session = open.recording.session;
+                self.ask_audio_key(session, &*wanted.service, wanted.account, now);
             }
             // Looked at again once it is on.
             Microphone::Opening | Microphone::On(_) | Microphone::Off => {}
@@ -106,7 +108,7 @@ mod tests {
         rig.started();
         assert_eq!(spoken(&mut rig), [Call::StartSpeech(speaks("en"))]);
 
-        rig.controller.language_chosen("uk");
+        rig.controller.language_chosen("uk", rig.now);
         rig.key();
         assert_eq!(spoken(&mut rig), [Call::ChangeLanguage(speaks("uk"))]);
         assert_eq!(shown(&rig), Some("Ukrainian"));
@@ -122,7 +124,7 @@ mod tests {
     fn a_language_chosen_before_the_microphone_is_on_is_the_one_used() {
         let mut rig = bilingual();
         rig.open();
-        rig.controller.language_chosen("uk");
+        rig.controller.language_chosen("uk", rig.now);
         rig.key();
         rig.started();
         assert_eq!(spoken(&mut rig), [Call::StartSpeech(speaks("uk"))]);
@@ -131,7 +133,7 @@ mod tests {
         let mut rig = bilingual();
         rig.open();
         rig.key();
-        rig.controller.language_chosen("uk");
+        rig.controller.language_chosen("uk", rig.now);
         rig.started();
         rig.key();
         assert_eq!(
@@ -150,8 +152,8 @@ mod tests {
         rig.key();
         rig.started();
         rig.calls();
-        rig.controller.language_chosen("uk");
-        rig.controller.language_chosen("en");
+        rig.controller.language_chosen("uk", rig.now);
+        rig.controller.language_chosen("en", rig.now);
         rig.key();
         assert_eq!(spoken(&mut rig), []);
         assert!(rig.is_open());
@@ -165,7 +167,7 @@ mod tests {
         rig.started();
         rig.finish_with("hello");
         rig.calls();
-        rig.controller.language_chosen("uk");
+        rig.controller.language_chosen("uk", rig.now);
         assert!(
             !rig.calls()
                 .iter()
