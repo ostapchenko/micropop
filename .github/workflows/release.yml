@@ -1,5 +1,6 @@
 # To release, set the version in Cargo.toml, Cargo.lock and packaging/Info.plist, commit that,
-# and push a tag with it, such as v0.1.0.
+# and push an annotated tag with it, such as v0.1.0. Its message says what is new, for users, and
+# becomes the notes of the release.
 name: Release
 
 on:
@@ -70,9 +71,17 @@ jobs:
         with:
           name: app
       - run: |
+          tag=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" \
+            --jq '.object | select(.type == "tag") | .sha')
+          if [[ -z $tag ]]; then
+            echo "::error::$GITHUB_REF_NAME has no message. Make it with git tag -a."
+            exit 1
+          fi
+          news=$(gh api "repos/$GH_REPO/git/tags/$tag" --jq .message)
+          needs="For macOS 26 on Apple silicon. macOS blocks the first launch: [how to open it](https://github.com/$GH_REPO#download)."
           gh release create "$GITHUB_REF_NAME" "Micropop-$GITHUB_REF_NAME.zip" \
             --verify-tag --title "Micropop $GITHUB_REF_NAME" --generate-notes \
-            --notes "For macOS 26 on Apple silicon. macOS blocks the first launch: [how to open it](https://github.com/$GITHUB_REPOSITORY#download)."
+            --notes "$news"$'\n\n'"$needs"
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
