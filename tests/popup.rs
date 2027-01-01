@@ -355,6 +355,38 @@ fn languages_are_offered_only_if_there_are_some_to_switch_between(mtm: MainThrea
     assert!(menu.isHidden());
 }
 
+fn the_menus_are_never_squeezed(mtm: MainThreadMarker) {
+    let popup = Fixture::new(mtm);
+    let choice = |value, label| Choice { value, label };
+    let choices = vec![
+        choice("zh-HK", "Chinese (Cantonese)"),
+        choice("uk", "Ukrainian"),
+    ];
+    popup.popup.set_languages(Some(&Switcher {
+        option: "languages",
+        active: choices[0],
+        choices,
+    }));
+    let devices = Devices {
+        all: Vec::new(),
+        default: Some("MacBook Pro Microphone".into()),
+    };
+    popup.popup.set_microphones(&devices, None);
+    let menu = popup.menu_named("Microphone");
+    for (stage, is_shown) in [
+        (Stage::Starting, true),
+        (Stage::WaitingForPermission, false),
+        (Stage::Running(State::Listening), true),
+        (Stage::Running(State::Finished), false),
+        (Stage::Running(failed()), true),
+    ] {
+        popup.popup.render(&stage, "words", None);
+        popup.window.layoutIfNeeded();
+        assert_eq!(!menu.isHidden(), is_shown, "{stage:?}");
+        assert!(!is_shown || menu.frame().size.width > 150.0, "{stage:?}");
+    }
+}
+
 fn opening_the_microphone_menu_is_reported(mtm: MainThreadMarker) {
     let popup = Fixture::new(mtm);
     let menu = popup.menu_named("Microphone");
@@ -471,6 +503,27 @@ fn finished_text_has_the_cursor_at_its_end_and_nothing_selected(mtm: MainThreadM
         .popup
         .render(&Stage::Running(State::Finished), "hello", None);
     assert_eq!(popup.selected(), (2, 1));
+}
+
+fn the_buttons_below_a_finished_text_are_in_line(mtm: MainThreadMarker) {
+    let popup = Fixture::finished(mtm, "hello");
+    popup.window.layoutIfNeeded();
+    let frame = |name: &str| {
+        let mut buttons = views::<NSButton>(&popup.window).into_iter();
+        let named = |button: &Retained<NSButton>| {
+            let label = button.accessibilityLabel();
+            button.title().to_string() == name
+                || label.is_some_and(|label| label.to_string() == name)
+        };
+        let button = buttons.find(named).unwrap();
+        button.convertRect_toView(button.bounds(), None)
+    };
+    let copy = frame("Copy");
+    let listen = frame("Listen");
+    assert_eq!(
+        (listen.min().y, listen.max().y),
+        (copy.min().y, copy.max().y)
+    );
 }
 
 fn a_late_render_keeps_edits_and_cursor(mtm: MainThreadMarker) {
@@ -699,8 +752,8 @@ fn the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks(mtm: MainThread
     assert!(popup.popup.is_handle(middle(&status)));
     let mut buttons = views::<NSButton>(&popup.window);
     buttons.retain(|button| !button.isHiddenOrHasHiddenAncestor());
-    // Insert, Copy, Listen and the microphones.
-    assert_eq!(buttons.len(), 4);
+    // Insert, Copy and Listen.
+    assert_eq!(buttons.len(), 3);
     for button in &buttons {
         assert!(!popup.popup.is_handle(middle(button)));
     }
@@ -710,6 +763,8 @@ fn the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks(mtm: MainThread
         .popup
         .render(&Stage::Running(State::Listening), "hello", None);
     assert!(popup.popup.is_handle(middle(&popup.text)));
+    let microphones = popup.menu_named("Microphone");
+    assert!(!popup.popup.is_handle(middle(&microphones)));
 }
 
 fn command_comma_h_and_q_run_commands(mtm: MainThreadMarker) {
@@ -784,6 +839,7 @@ run_checks![
     a_key_offered_as_a_shortcut_reports_once_and_is_taken,
     enter_on_a_focused_button_does_not_click_it,
     the_microphone_menu_offers_every_device_and_reports_the_choice,
+    the_menus_are_never_squeezed,
     opening_the_microphone_menu_is_reported,
     languages_are_offered_only_if_there_are_some_to_switch_between,
     copy_carries_the_selection_or_none,
@@ -793,6 +849,7 @@ run_checks![
     typing_while_listening_is_ignored_silently,
     command_z_undoes_an_edit_once_finished,
     finished_text_has_the_cursor_at_its_end_and_nothing_selected,
+    the_buttons_below_a_finished_text_are_in_line,
     only_text_that_can_be_edited_is_in_a_field,
     a_late_render_keeps_edits_and_cursor,
     rendering_reports_no_edits,

@@ -254,7 +254,7 @@ impl Parts {
         let finish = on_click(|parts| parts.report(Event::Enter { repeat: false }));
         let voice = VoiceBar::new(mtm, level, finish).without_words();
         let listen = on_click(|parts| parts.report(Event::Listen));
-        let listen = IconButton::new(mtm, Side::Above, listen);
+        let listen = IconButton::new(mtm, Side::Above, listen).bordered();
         listen_button(&listen, false);
         let bottom_row = line(
             mtm,
@@ -296,6 +296,7 @@ impl Parts {
         );
         if self.shown.borrow().as_ref() != Some(stage) {
             self.show_status(stage);
+            self.microphones.set_wanted(has_microphones(stage));
             let listening = stage.listening();
             self.voice.set(listening);
             self.voice.view().setHidden(listening == Listening::Off);
@@ -415,6 +416,14 @@ fn field_behind(mtm: MainThreadMarker, text: &NSView, content: &NSStackView) -> 
             .constraintEqualToAnchor_constant(&text.trailingAnchor(), x),
     ]));
     field
+}
+
+/// Whether the microphone can be chosen. The status needs the room otherwise.
+fn has_microphones(stage: &Stage) -> bool {
+    !matches!(
+        stage,
+        Stage::WaitingForPermission | Stage::Running(State::Finished)
+    )
 }
 
 /// What a render does to the text box.

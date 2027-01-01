@@ -175,6 +175,12 @@ impl IconButton {
         Self { button, tip }
     }
 
+    /// The same with a border, for a place beside buttons with words.
+    pub(in crate::ui) fn bordered(self) -> Self {
+        self.view().setBordered(true);
+        self
+    }
+
     /// The same in this size, with a symbol as large as text of `points`.
     pub(in crate::ui) fn sized(self, width: f64, height: f64, points: f64) -> Self {
         set_width(self.view(), width);

@@ -125,14 +125,13 @@ pub(in crate::ui) fn scrolling(mtm: MainThreadMarker, content: &NSView) -> Retai
     scroll
 }
 
-/// A view that scrolls what is in it, with a border around it.
+/// The same with a border around it.
 pub(in crate::ui) fn bordered_scrolling(
     mtm: MainThreadMarker,
     content: &NSView,
 ) -> Retained<NSScrollView> {
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDocumentView(Some(content));
-    scroll.setHasVerticalScroller(true);
+    let scroll = scrolling(mtm, content);
+    scroll.setDrawsBackground(true);
     scroll.setBorderType(NSBorderType::BezelBorder);
     scroll
 }
