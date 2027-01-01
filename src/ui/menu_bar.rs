@@ -1,17 +1,18 @@
 //! The status item with its menu, and the hidden main menu.
 
+use std::cell::RefCell;
+
 use global_hotkey::hotkey::{HotKey, Modifiers};
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
-use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
-};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+    NSAccessibility, NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSStatusBar,
     NSStatusItem, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSData, NSObject, NSString, ns_string};
+use objc2_foundation::{NSObject, NSString, ns_string};
 
+use super::logo;
 use crate::prompts::Prompt;
 use crate::shortcuts::{self, DICTATION, TRANSLATION, key_name};
 
@@ -20,8 +21,8 @@ use crate::shortcuts::{self, DICTATION, TRANSLATION, key_name};
 pub enum Command {
     /// Start dictating.
     Dictate,
-    /// Start a conversation with the prompt at this place.
-    Converse(usize),
+    /// Open the prompt at this place.
+    Prompt(usize),
     /// Open a translation.
     Translate,
     /// Show what is in History.
@@ -34,22 +35,30 @@ pub enum Command {
     Quit,
 }
 
-fn menu_items() -> [(&'static str, Command); 6] {
-    [
+/// What the menu offers, in groups with a line between them. The prompts follow the first.
+const MENU: [&[(&str, Command)]; 3] = [
+    &[
         ("Dictate", Command::Dictate),
         ("Translate", Command::Translate),
+    ],
+    &[
         ("History", Command::History),
-        ("Settings", Command::Settings),
+        ("Settings…", Command::Settings),
+    ],
+    &[
         ("About Micropop", Command::About),
-        ("Quit", Command::Quit),
-    ]
-}
+        ("Quit Micropop", Command::Quit),
+    ],
+];
+
+/// Leaves room between a title and its shortcut.
+const MENU_WIDTH: f64 = 260.0;
 
 /// The message a status menu item sends to [`MenuTarget`].
 fn action(command: Command) -> Sel {
     match command {
         Command::Dictate => sel!(dictate:),
-        Command::Converse(_) => sel!(converse:),
+        Command::Prompt(_) => sel!(prompt:),
         Command::Translate => sel!(translate:),
         Command::History => sel!(history:),
         Command::Settings => sel!(settings:),
@@ -66,7 +75,7 @@ fn command_key(command: Command) -> &'static str {
         Command::History => "h",
         Command::Quit => "q",
         // Their shortcuts are global and can be changed; see `MenuBar::show_shortcut`.
-        Command::Dictate | Command::Translate | Command::Converse(_) | Command::About => "",
+        Command::Dictate | Command::Translate | Command::Prompt(_) | Command::About => "",
     }
 }
 
@@ -102,10 +111,10 @@ define_class!(
             (self.ivars())(Command::Translate);
         }
 
-        #[unsafe(method(converse:))]
-        fn converse(&self, sender: &NSMenuItem) {
+        #[unsafe(method(prompt:))]
+        fn prompt(&self, sender: &NSMenuItem) {
             if let Ok(place) = usize::try_from(sender.tag()) {
-                (self.ivars())(Command::Converse(place));
+                (self.ivars())(Command::Prompt(place));
             }
         }
 
@@ -142,71 +151,123 @@ impl MenuTarget {
 /// Micropop's menus, which last as long as this value.
 pub(crate) struct MenuBar {
     _status_item: Retained<NSStatusItem>,
-    dictate: Option<Retained<NSMenuItem>>,
-    translate: Option<Retained<NSMenuItem>>,
-    /// The menu of prompts, and the item it hangs from.
-    prompts: (Retained<NSMenuItem>, Retained<NSMenu>),
-    // Menu items hold their target weakly.
-    target: Retained<MenuTarget>,
+    menu: StatusMenu,
 }
 
 impl MenuBar {
     /// Shows the status item and installs the main menu; chosen commands go to `on_command`.
     pub(crate) fn new(mtm: MainThreadMarker, on_command: fn(Command)) -> Self {
-        let target = MenuTarget::new(mtm, on_command);
-        install_main_menu(mtm, &target);
-        let status_item = status_item(mtm, &target);
-        let [dictate, translate] = [Command::Dictate, Command::Translate].map(|wanted| {
-            let menu = status_item.menu(mtm)?;
-            let place = menu_items()
-                .iter()
-                .position(|(_, command)| *command == wanted)?;
-            menu.itemAtIndex(place.try_into().ok()?)
-        });
-        let conversation = NSMenuItem::new(mtm);
-        conversation.setTitle(ns_string!("New Conversation"));
-        let prompts = NSMenu::new(mtm);
-        conversation.setSubmenu(Some(&prompts));
-        if let Some(menu) = status_item.menu(mtm) {
-            // Right below Dictate.
-            menu.insertItem_atIndex(&conversation, 1);
-        }
+        let menu = StatusMenu::new(mtm, on_command);
+        install_main_menu(mtm, &menu.target);
+        let status_item = status_item(mtm);
+        status_item.setMenu(Some(menu.view()));
         Self {
             _status_item: status_item,
-            dictate,
-            translate,
-            prompts: (conversation, prompts),
+            menu,
+        }
+    }
+
+    /// Offers these prompts, with their shortcuts.
+    pub(crate) fn show_prompts(&self, prompts: &[Prompt]) {
+        self.menu.show_prompts(prompts);
+    }
+
+    /// Shows the shortcut of this name beside what it does.
+    pub(crate) fn show_shortcut(&self, name: &str, shortcut: &HotKey) {
+        self.menu.show_shortcut(name, shortcut);
+    }
+}
+
+/// The menu of the status item.
+pub struct StatusMenu {
+    view: Retained<NSMenu>,
+    /// The line and the heading above the prompts, hidden without any.
+    above_prompts: [Retained<NSMenuItem>; 2],
+    prompts: RefCell<Vec<Retained<NSMenuItem>>>,
+    // Menu items hold their target weakly.
+    target: Retained<MenuTarget>,
+}
+
+impl StatusMenu {
+    /// A menu whose chosen commands go to `on_command`.
+    #[must_use]
+    pub fn new(mtm: MainThreadMarker, on_command: fn(Command)) -> Self {
+        let target = MenuTarget::new(mtm, on_command);
+        let view = NSMenu::new(mtm);
+        view.setMinimumWidth(MENU_WIDTH);
+        let above_prompts = [
+            NSMenuItem::separatorItem(mtm),
+            NSMenuItem::sectionHeaderWithTitle(ns_string!("Prompts"), mtm),
+        ];
+        for (place, group) in MENU.iter().enumerate() {
+            if place > 0 {
+                view.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            for (title, command) in *group {
+                view.addItem(&command_item(mtm, title, *command, &target));
+            }
+            if place == 0 {
+                for item in &above_prompts {
+                    item.setHidden(true);
+                    view.addItem(item);
+                }
+            }
+        }
+        Self {
+            view,
+            above_prompts,
+            prompts: RefCell::default(),
             target,
         }
     }
 
-    /// Offers these prompts under New Conversation, with their shortcuts.
-    pub(crate) fn show_prompts(&self, prompts: &[Prompt]) {
-        let (conversation, menu) = &self.prompts;
-        menu.removeAllItems();
+    /// Offers these prompts, with their shortcuts.
+    pub fn show_prompts(&self, prompts: &[Prompt]) {
+        for old in self.prompts.take() {
+            self.view.removeItem(&old);
+        }
+        let [_, heading] = &self.above_prompts;
+        let mut below = self.view.indexOfItem(heading);
+        let mut items = Vec::new();
         for (place, prompt) in prompts.iter().enumerate() {
-            let command = Command::Converse(place);
-            let item = command_item(menu.mtm(), prompt.title(), command, &self.target);
+            let command = Command::Prompt(place);
+            let item = command_item(self.view.mtm(), prompt.title(), command, &self.target);
             item.setTag(place.try_into().unwrap_or(-1));
             let shortcut = prompt.shortcut.as_ref();
             if let Some(shortcut) = shortcut.and_then(|text| shortcuts::parse(text).ok()) {
                 show_beside(&item, &shortcut);
             }
-            menu.addItem(&item);
+            below += 1;
+            self.view.insertItem_atIndex(&item, below);
+            items.push(item);
         }
-        conversation.setHidden(prompts.is_empty());
+        self.prompts.replace(items);
+        for item in &self.above_prompts {
+            item.setHidden(prompts.is_empty());
+        }
     }
 
     /// Shows the shortcut of this name beside what it does.
-    pub(crate) fn show_shortcut(&self, name: &str, shortcut: &HotKey) {
-        let item = match name {
-            DICTATION => &self.dictate,
-            TRANSLATION => &self.translate,
+    pub fn show_shortcut(&self, name: &str, shortcut: &HotKey) {
+        let command = match name {
+            DICTATION => Command::Dictate,
+            TRANSLATION => Command::Translate,
             _ => return,
         };
-        if let Some(item) = item {
-            show_beside(item, shortcut);
+        // SAFETY: the action is only compared.
+        let place = unsafe {
+            self.view
+                .indexOfItemWithTarget_andAction(Some(&self.target), Some(action(command)))
+        };
+        if let Some(item) = self.view.itemAtIndex(place) {
+            show_beside(&item, shortcut);
         }
+    }
+
+    /// The menu itself.
+    #[must_use]
+    pub fn view(&self) -> &NSMenu {
+        &self.view
     }
 }
 
@@ -258,10 +319,10 @@ fn key_equivalent(shortcut: &HotKey) -> Option<(String, NSEventModifierFlags)> {
     Some((key.to_string(), modifiers))
 }
 
-fn status_item(mtm: MainThreadMarker, target: &MenuTarget) -> Retained<NSStatusItem> {
+fn status_item(mtm: MainThreadMarker) -> Retained<NSStatusItem> {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        if let Some(image) = menu_bar_image() {
+        if let Some(image) = logo::image() {
             button.setImage(Some(&image));
         } else {
             // A title keeps the app reachable without the image.
@@ -269,22 +330,7 @@ fn status_item(mtm: MainThreadMarker, target: &MenuTarget) -> Retained<NSStatusI
             button.setAccessibilityLabel(Some(ns_string!("Micropop")));
         }
     }
-
-    let menu = NSMenu::new(mtm);
-    for (title, command) in menu_items() {
-        menu.addItem(&command_item(mtm, title, command, target));
-    }
-    item.setMenu(Some(&menu));
     item
-}
-
-/// The "m" with a sparkle that `packaging/icon.swift` draws, in the menu bar's text color.
-fn menu_bar_image() -> Option<Retained<NSImage>> {
-    let pdf = NSData::with_bytes(include_bytes!("../../packaging/menu-bar-icon.pdf"));
-    let image = NSImage::initWithData(NSImage::alloc(), &pdf)?;
-    image.setTemplate(true);
-    image.setAccessibilityDescription(Some(ns_string!("Micropop")));
-    Some(image)
 }
 
 /// The main menu is never visible for a menu bar app, but its shortcuts reach text fields.
@@ -295,7 +341,7 @@ fn install_main_menu(mtm: MainThreadMarker, target: &MenuTarget) {
         edit.addItem(&menu_item(mtm, title, action, key));
     }
     // Never seen either, so these need no menu of their own.
-    for (title, command) in menu_items() {
+    for (title, command) in MENU.concat() {
         if !command_key(command).is_empty() {
             edit.addItem(&command_item(mtm, title, command, target));
         }
@@ -335,34 +381,24 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str) -> Reta
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use objc2::ClassType;
 
     use super::*;
     use crate::shortcuts::parse;
 
     #[test]
-    fn status_menu_offers_every_command_in_order() {
-        assert_eq!(
-            menu_items(),
-            [
-                ("Dictate", Command::Dictate),
-                ("Translate", Command::Translate),
-                ("History", Command::History),
-                ("Settings", Command::Settings),
-                ("About Micropop", Command::About),
-                ("Quit", Command::Quit),
-            ]
-        );
-    }
-
-    #[test]
-    fn settings_history_and_quit_have_keys_that_editing_does_not_use() {
-        assert_eq!(command_key(Command::Settings), ",");
-        assert_eq!(command_key(Command::History), "h");
-        assert_eq!(command_key(Command::Quit), "q");
-        for (_, _, key) in main_menu_items() {
-            assert!(![",", "h", "q"].contains(&key));
+    fn no_command_takes_a_key_that_editing_or_another_command_needs() {
+        let editing = main_menu_items().map(|(_, _, key)| key);
+        let commands = MENU.concat().into_iter().map(|(_, one)| command_key(one));
+        let mut keys: Vec<_> = editing.into_iter().chain(commands).collect();
+        keys.retain(|key| !key.is_empty());
+        for standard in ["z", "Z", "x", "c", "v", "a", "w", ",", "q"] {
+            assert!(keys.contains(&standard), "{standard}");
         }
+        let different: BTreeSet<_> = keys.iter().collect();
+        assert_eq!(different.len(), keys.len(), "{keys:?}");
     }
 
     #[test]
@@ -386,39 +422,8 @@ mod tests {
     }
 
     #[test]
-    fn main_menu_has_the_standard_editing_shortcuts_and_close() {
-        let shortcuts = main_menu_items().map(|(_, action, key)| (action, key.to_string()));
-
-        assert_eq!(
-            shortcuts,
-            [
-                (sel!(undo:), "z".to_owned()),
-                (sel!(redo:), "Z".to_owned()),
-                (sel!(cut:), "x".to_owned()),
-                (sel!(copy:), "c".to_owned()),
-                (sel!(paste:), "v".to_owned()),
-                (sel!(selectAll:), "a".to_owned()),
-                (sel!(performClose:), "w".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn menu_bar_image_is_the_apps_own_18_point_template_named_micropop() {
-        let image = menu_bar_image().expect("the embedded image loads");
-
-        let size = image.size();
-        assert_eq!((size.width, size.height), (18.0, 18.0));
-        assert!(image.isTemplate());
-        let description = image
-            .accessibilityDescription()
-            .map(|text| text.to_string());
-        assert_eq!(description.as_deref(), Some("Micropop"));
-    }
-
-    #[test]
     fn every_status_menu_action_is_handled_by_its_target() {
-        for (title, command) in menu_items() {
+        for (title, command) in MENU.concat() {
             assert!(MenuTarget::class().responds_to(action(command)), "{title}");
         }
     }

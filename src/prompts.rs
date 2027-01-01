@@ -1,23 +1,22 @@
-//! The prompts that conversations start with.
+//! The prompts the owner can choose from.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use crate::config::defaults;
 
 /// What the name of a prompt's shortcut starts with; the prompt's ID follows.
 const SHORTCUT_PREFIX: &str = "prompt.";
 
-/// What a conversation is for.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What the AI is asked to do, chosen before the first message.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prompt {
     /// Never changes, whatever the name.
     pub id: String,
     /// The name on screen.
     pub name: String,
-    /// What the service is told before the conversation.
+    /// What the service is told before the messages.
     pub instructions: String,
-    /// The key combination that opens a conversation.
-    #[serde(default)]
+    /// The key combination that opens it.
     pub shortcut: Option<String>,
 }
 
@@ -55,28 +54,15 @@ pub fn of_shortcut(name: &str) -> Option<&str> {
 /// The prompts Micropop comes with.
 #[must_use]
 pub fn ready_made() -> Vec<Prompt> {
-    let prompt = |id: &str, name: &str, shortcut: &str, instructions: &str| Prompt {
-        id: id.into(),
-        name: name.into(),
-        instructions: instructions.into(),
-        shortcut: Some(shortcut.into()),
-    };
-    vec![
-        prompt(
-            "refine",
-            "Refine message",
-            "ctrl+shift+KeyE",
-            "Improve the clarity, grammar and tone of the user's message. Keep its meaning and \
-             language. Reply only with the improved message, as plain text. Apply any follow-up \
-             requests to the latest version.",
-        ),
-        prompt(
-            "question",
-            "Quick question",
-            "ctrl+shift+KeyQ",
-            "Answer briefly and directly.",
-        ),
-    ]
+    defaults::PROMPTS
+        .iter()
+        .map(|one| Prompt {
+            id: one.id.into(),
+            name: one.name.into(),
+            instructions: one.instructions.into(),
+            shortcut: Some(one.shortcut.into()),
+        })
+        .collect()
 }
 
 /// A new prompt with an ID that none of these has.

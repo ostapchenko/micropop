@@ -183,7 +183,7 @@ async fn claude_answers(text: &str, reason: &str) -> (String, TextEvent, Asked) 
 }
 
 #[tokio::test]
-async fn claude_gets_the_whole_conversation_and_streams_its_answer() {
+async fn claude_gets_all_messages_and_streams_its_answer() {
     let (text, end, asked) = claude_answers("Hello there", "end_turn").await;
 
     assert_eq!((text.as_str(), end), ("Hello there", TextEvent::Finished));

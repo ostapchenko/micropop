@@ -24,6 +24,7 @@ use objc2_foundation::{
 use tokio::runtime::Runtime;
 
 use crate::audio::{self};
+use crate::config;
 use crate::controller::Controller;
 use crate::login;
 use crate::notice::NoticeAction;
@@ -34,9 +35,6 @@ use crate::voice::{self};
 use platform::MacPlatform;
 
 pub use crate::ui::menu_bar::Command;
-
-/// Where Micropop keeps its files, inside the home folder.
-const DATA_FOLDER: &str = "Library/Application Support/Micropop";
 
 thread_local! {
     /// Set on the main thread by [`run`] until the app quits; empty on every other thread.
@@ -76,9 +74,8 @@ impl App {
         match command {
             Command::Dictate => self.start_dictation(),
             Command::Translate => self.controller.start_translation(None, Instant::now()),
-            Command::Converse(place) => {
-                self.controller
-                    .start_listed_conversation(place, Instant::now());
+            Command::Prompt(place) => {
+                self.controller.start_listed_prompt(place, Instant::now());
             }
             Command::Settings => self.open_settings(),
             Command::History => self.open_history(),
@@ -251,7 +248,7 @@ fn claim(data_folder: &Path) -> Result<File, TryLockError> {
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(data_folder.join("running.lock"))
+        .open(data_folder.join(config::app::LOCK))
         .map_err(TryLockError::Error)?;
     file.try_lock()?;
     Ok(file)
@@ -265,7 +262,7 @@ pub fn run() -> ! {
     let Some(home) = std::env::home_dir() else {
         give_up("Micropop could not find the home folder");
     };
-    let data_folder = home.join(DATA_FOLDER);
+    let data_folder = home.join(config::app::DATA_FOLDER);
     // Held until the process ends.
     let _claim = match claim(&data_folder) {
         Ok(file) => Some(file),

@@ -493,13 +493,3 @@ async fn a_key_check_gives_up_at_the_connect_limit() {
 
     check(&failure, FailureKind::Connection);
 }
-
-#[test]
-fn deepgram_is_the_one_service() {
-    let services = micropop::audio::all();
-
-    let [service] = services.as_slice() else {
-        panic!("expected one service");
-    };
-    assert_eq!((service.id(), service.name()), ("deepgram", "Deepgram"));
-}

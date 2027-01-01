@@ -24,7 +24,10 @@ tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "time", "sy
 tokio-tungstenite = { version = "=0.30.0", features = ["native-tls"] }
 futures-util = "=0.3.34"
 rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "native-tls"] }
-rusqlite = { version = "=0.44.0", features = ["bundled"] }
+diesel = { version = "=2.4.1", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
+diesel_migrations = "=2.4.0"
+# Builds SQLite into the app; Diesel would use the one of macOS.
+libsqlite3-sys = { version = "=0.40.0", features = ["bundled"] }
 keyring = "=4.2.0"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
@@ -38,7 +41,7 @@ name = "popup"
 harness = false
 
 [[test]]
-name = "conversation"
+name = "prompting"
 # As above.
 harness = false
 
@@ -49,6 +52,11 @@ harness = false
 
 [[test]]
 name = "history"
+# As above.
+harness = false
+
+[[test]]
+name = "menu"
 # As above.
 harness = false
 

@@ -6,10 +6,11 @@ use super::audio::{Microphone, listening};
 use super::inserting::Leaving;
 use super::selection::Opening;
 use super::{Controller, Open, Platform, Popup, Timer, Work};
+use crate::config::behavior::PAUSE;
 use crate::draft::Voice;
 use crate::store::{Translated, TranslationEntry, epoch_ms};
 use crate::text::{Message, Role};
-use crate::translation::{Effect, Job, PAUSE, Side, Translation};
+use crate::translation::{Effect, Job, Side, Translation};
 use crate::ui::translation_popup::Scene;
 use crate::voice::Passage;
 
@@ -261,12 +262,13 @@ mod tests {
     use super::super::Session;
     use super::super::tests::{Call, DeskShown, Rig, typed};
     use super::*;
-    use crate::conversation;
     use crate::draft::Cursor;
+    use crate::prompting;
     use crate::secrets::ApiKey;
     use crate::settings::{OptionValues, OwnModel, Settings, Tone};
     use crate::settings_model::{Action, TranslationAction};
     use crate::speech::core::SpeechEvent;
+    use crate::store::Kind;
     use crate::text::{Request, TextEvent};
     use crate::translation::Selected;
     use crate::typing::Readiness;
@@ -317,8 +319,13 @@ mod tests {
             self.controller.platform.desk.clone().unwrap()
         }
 
-        fn translations(&self) -> Vec<String> {
-            let page = self.controller.platform.store.translations(0).unwrap();
+        fn translations(&mut self) -> Vec<String> {
+            let page = self
+                .controller
+                .platform
+                .store
+                .page(Some(Kind::Translation), 0)
+                .unwrap();
             page.entries.into_iter().map(|entry| entry.text).collect()
         }
     }
@@ -328,7 +335,7 @@ mod tests {
         let mut rig = Rig::translating();
         rig.write(HELLO);
         let request = rig.request().unwrap();
-        assert!(request.instructions.contains("into English"));
+        assert!(request.instructions.contains("into Spanish"));
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.messages[0].text, HELLO);
     }
@@ -410,11 +417,11 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_in_a_conversation_is_not_sent_and_follows_an_unsent_text() {
+    fn a_selection_in_a_prompt_is_not_sent_and_follows_an_unsent_text() {
         let mut rig = Rig::idle();
         rig.controller.prompt_pressed("refine", rig.now);
         rig.select(Some("one"));
-        rig.on(conversation::Event::Escape);
+        rig.on(prompting::Event::Escape);
         rig.calls();
         rig.controller.prompt_pressed("refine", rig.now);
         rig.select(Some("two"));
@@ -438,11 +445,11 @@ mod tests {
     #[test]
     fn the_last_languages_come_back() {
         let mut rig = Rig::translating();
-        rig.desk(Event::From(Some("uk".into())));
+        rig.desk(Event::From(Some("es".into())));
         rig.desk(Event::Escape);
         rig.controller.start_translation(None, rig.now);
         let desk = rig.on_desk();
-        assert_eq!((desk.from.as_deref(), &*desk.to), (Some("uk"), "en"));
+        assert_eq!((desk.from.as_deref(), &*desk.to), (Some("es"), "en"));
     }
 
     #[test]
@@ -506,13 +513,13 @@ mod tests {
         let mut rig = Rig::translating();
         rig.controller.shortcut_pressed(rig.now);
         rig.key();
-        assert!(rig.calls().contains(&languages(&["en", "uk"])));
+        assert!(rig.calls().contains(&languages(&["en", "es"])));
 
         let mut rig = Rig::translating();
-        rig.desk(Event::From(Some("uk".into())));
+        rig.desk(Event::From(Some("es".into())));
         rig.desk(Event::Microphone(Cursor::default()));
         rig.key();
-        assert!(rig.calls().contains(&languages(&["uk"])));
+        assert!(rig.calls().contains(&languages(&["es"])));
         rig.started();
         rig.say("Привіт");
         rig.desk(ENTER);
@@ -535,7 +542,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(read, ["en", "en"], "found out, and chosen");
+        assert_eq!(read, ["en", "es"], "found out, and chosen");
         let shown = rig.controller.platform.reading;
         assert_eq!(shown, Some(Passage::Translation(Side::Result)));
     }

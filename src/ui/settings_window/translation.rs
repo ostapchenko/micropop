@@ -10,7 +10,7 @@ use super::form::{Card, entry, hint, label, page, row, section, small, title};
 use super::model_row::OwnModelCard;
 use super::shortcut_row::ShortcutRow;
 use super::switch::Switch;
-use crate::settings::MOST_LANGUAGES;
+use crate::config::behavior::MOST_LANGUAGES;
 use crate::settings_model::{
     Action, Feature, SettingsModel, TONES, TranslationAction, TranslationView,
 };
@@ -87,8 +87,8 @@ impl TranslationPage {
                         &entry(mtm, &label(mtm, "Tone"), &[tone.view()]),
                         &hint(
                             mtm,
-                            "For languages that address people differently, such as ти and ви in \
-                             Ukrainian.",
+                            "For languages that address people differently, such as tú and usted in \
+                             Spanish.",
                         ),
                     ],
                 ),

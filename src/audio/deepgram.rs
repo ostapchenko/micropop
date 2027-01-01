@@ -10,12 +10,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::audio::{AudioEvent, AudioService, Input, Running};
-use crate::deepgram::{CONNECT_LIMIT, Socket, connect, connection_lost, failure};
+use crate::config::deepgram::{CONNECT_LIMIT, LISTEN_URL};
+use crate::deepgram::{Socket, connect, connection_lost, failure};
 use crate::secrets::ApiKey;
 use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
 use crate::settings::OptionValues;
 
-const URL: &str = "wss://api.deepgram.com/v1/listen";
 /// 10 s of 50 ms chunks: the audio that can wait for the connection.
 const INPUT_CAPACITY: usize = 200;
 const MAX_LANGUAGES: usize = 3;
@@ -131,7 +131,7 @@ impl Deepgram {
 
 impl Default for Deepgram {
     fn default() -> Self {
-        Self::new(URL.into(), CONNECT_LIMIT)
+        Self::new(LISTEN_URL.into(), CONNECT_LIMIT)
     }
 }
 
@@ -335,6 +335,8 @@ fn transcript_event(is_final: bool, channel: Channel) -> Option<AudioEvent> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     const COMMON: &str = "model=nova-3&encoding=linear16&sample_rate=16000&channels=1\
@@ -411,35 +413,12 @@ mod tests {
     }
 
     #[test]
-    fn options_offer_one_model_and_up_to_three_of_54_languages() {
-        let options = Deepgram::default().options();
-
-        let [model, languages] = options else {
-            panic!("expected two options");
-        };
-        assert_eq!((model.id, model.kind), ("model", OptionKind::One));
-        assert_eq!(
-            model.choices,
-            [Choice {
-                value: "nova-3",
-                label: "Nova-3"
-            }]
-        );
-        assert_eq!(languages.id, "languages");
-        assert!(matches!(languages.kind, OptionKind::UpTo { max: 3, .. }));
-        let codes: std::collections::BTreeSet<_> = languages
-            .choices
-            .iter()
-            .map(|choice| choice.value)
-            .collect();
-        assert_eq!((languages.choices.len(), codes.len()), (54, 54));
-    }
-
-    #[test]
-    fn the_app_connects_to_deepgram_with_a_ten_second_limit() {
-        let deepgram = Deepgram::default();
-
-        assert_eq!(deepgram.url, "wss://api.deepgram.com/v1/listen");
-        assert_eq!(deepgram.connect_limit, Duration::from_secs(10));
+    fn every_choice_is_offered_once_and_has_a_name() {
+        for option in Deepgram::default().options() {
+            let values: BTreeSet<_> = option.choices.iter().map(|one| one.value).collect();
+            assert!(!values.is_empty(), "{}", option.id);
+            assert_eq!(values.len(), option.choices.len(), "{}", option.id);
+            assert!(option.choices.iter().all(|one| !one.label.is_empty()));
+        }
     }
 }

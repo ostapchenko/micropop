@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 use std::vec;
 
+use crate::config::behavior::TYPE_DELAY;
 use crate::dictation::Event;
 use crate::notice::{Notice, NoticeAction};
 use crate::typing::{self, Readiness, RunningApp};
@@ -13,8 +14,6 @@ use super::{Controller, Open, Platform, Timer};
 pub(super) const FOCUS_DELAY: Duration = Duration::from_millis(50);
 /// How long Micropop waits for macOS to make the previous app active again.
 pub(super) const SWITCH_LIMIT: Duration = Duration::from_secs(1);
-/// How long each typed character gets before the next, so that a remote computer keeps up.
-pub(super) const TYPE_DELAY: Duration = Duration::from_millis(10);
 /// How often a held Enter is checked.
 pub(super) const ENTER_CHECK: Duration = Duration::from_millis(10);
 
@@ -99,7 +98,7 @@ impl<P: Platform> Controller<P> {
             self.render();
             self.platform.bring_back(popup);
         } else {
-            self.converse(crate::conversation::Event::Inserted, now);
+            self.prompt(crate::prompting::Event::Inserted, now);
             self.translate(crate::translation::Event::Inserted, now);
             self.handle(Event::Inserted, now);
         }

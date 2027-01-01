@@ -1,14 +1,12 @@
 //! The states of one translation, from the first letter to closing.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use crate::config::behavior::PAUSE;
 use crate::draft::{Cursor, Draft, Step, Voice};
 use crate::languages::recognize;
 use crate::speech::core::SpeechEvent;
 use crate::text::TextEvent;
-
-/// How long the owner has to stop typing before the text is translated.
-pub const PAUSE: Duration = Duration::from_millis(700);
 
 /// One of the two texts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,14 +18,10 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::{Request, Role, Sending, TextEvent, TextService};
+use crate::config::ai;
 use crate::secrets::ApiKey;
 use crate::services::{Failure, FailureKind};
 
-/// The most Claude may write in one answer, thinking included. Rig knows no limit for models
-/// newer than itself, and the service insists on one.
-const CLAUDE_LIMIT: u64 = 32_000;
-/// How long the list of models may take.
-const LIST_LIMIT: Duration = Duration::from_secs(15);
 /// How much of a service's own explanation is shown.
 const REASON_LENGTH: usize = 300;
 
@@ -54,7 +50,7 @@ impl Claude {
 
 impl Default for Claude {
     fn default() -> Self {
-        Self::new("https://api.anthropic.com".into())
+        Self::new(ai::CLAUDE_URL.into())
     }
 }
 
@@ -72,7 +68,7 @@ impl TextService for Claude {
     }
 
     fn default_model(&self) -> Option<&'static str> {
-        Some("claude-opus-5-6")
+        Some(ai::CLAUDE_MODEL)
     }
 
     fn help(&self) -> &'static str {
@@ -91,7 +87,7 @@ impl TextService for Claude {
 
     fn models(&self, key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {
         let client = self.client(&key);
-        Box::pin(async move { ids(CLAUDE, LIST_LIMIT, client.list_models()).await })
+        Box::pin(async move { ids(CLAUDE, ai::LIST_LIMIT, client.list_models()).await })
     }
 
     fn send(
@@ -103,7 +99,7 @@ impl TextService for Claude {
     ) -> Sending {
         let model = self.client(&key).completion(request.model.as_str());
         answer(rt, CLAUDE, on_event, move || {
-            Ok(model.stream(completion(request)?.max_tokens(CLAUDE_LIMIT))?)
+            Ok(model.stream(completion(request)?.max_tokens(ai::CLAUDE_LIMIT))?)
         })
     }
 }
@@ -129,7 +125,7 @@ impl OpenAi {
 
 impl Default for OpenAi {
     fn default() -> Self {
-        Self::new("https://api.openai.com/v1".into())
+        Self::new(ai::OPENAI_URL.into())
     }
 }
 
@@ -147,11 +143,11 @@ impl TextService for OpenAi {
     }
 
     fn default_model(&self) -> Option<&'static str> {
-        Some("gpt-5.6")
+        Some(ai::OPENAI_MODEL)
     }
 
     fn help(&self) -> &'static str {
-        "The list also has models that cannot hold a conversation."
+        "The list also has models that cannot answer prompts."
     }
 
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>> {
@@ -166,7 +162,7 @@ impl TextService for OpenAi {
 
     fn models(&self, key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {
         let client = self.client(&key);
-        Box::pin(async move { ids(OPENAI, LIST_LIMIT, client.list_models()).await })
+        Box::pin(async move { ids(OPENAI, ai::LIST_LIMIT, client.list_models()).await })
     }
 
     fn send(
@@ -206,7 +202,7 @@ impl Ollama {
 
 impl Default for Ollama {
     fn default() -> Self {
-        Self::new("http://localhost:11434".into())
+        Self::new(ai::OLLAMA_URL.into())
     }
 }
 
@@ -238,7 +234,7 @@ impl TextService for Ollama {
 
     fn models(&self, _key: ApiKey) -> BoxFuture<'static, Result<Vec<String>, Failure>> {
         let client = self.client();
-        Box::pin(async move { ids(OLLAMA, LIST_LIMIT, client.list_models()).await })
+        Box::pin(async move { ids(OLLAMA, ai::LIST_LIMIT, client.list_models()).await })
     }
 
     fn send(

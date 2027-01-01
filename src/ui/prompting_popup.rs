@@ -1,4 +1,4 @@
-//! The pop-up that shows a conversation.
+//! The pop-up that shows a prompt in use.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -18,6 +18,7 @@ use objc2_foundation::{
 use super::controls::{ComputedButton, IconButton, listen_button, rounded, small_label};
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
 use super::listening::{microphone_button, motion, status};
+use super::logo;
 use super::menu_bar::Command;
 use super::motion::{Ticker, after, fade_in, is_reduced, typed_further};
 use super::notice::NoticeView;
@@ -27,9 +28,9 @@ use super::tip::Side;
 use super::waiting::Waiting;
 use super::waveform::{Motion, Waveform};
 use super::{TopDown, column, line, shade, symbol};
-use crate::conversation::{Conversation, Cursor, Event, Selected};
 use crate::level::Level;
 use crate::notice::{Notice, NoticeAction};
+use crate::prompting::{Cursor, Event, Prompting, Selected};
 use crate::text::Role;
 
 pub use super::listening::Listening;
@@ -64,18 +65,18 @@ const CONFIRMED: f64 = 1.2;
 pub struct Scene<'a> {
     /// The name of the prompt.
     pub title: &'a str,
-    /// The conversation.
-    pub conversation: &'a Conversation,
+    /// The prompt in use.
+    pub prompting: &'a Prompting,
     /// What the microphone is doing.
     pub listening: Listening,
 }
 
-/// The conversation pop-up. It shows what it is given and reports what the owner does.
-pub struct ConversationPopup {
+/// The pop-up of a prompt. It shows what it is given and reports what the owner does.
+pub struct PromptingPopup {
     parts: Rc<Parts>,
 }
 
-impl ConversationPopup {
+impl PromptingPopup {
     /// A hidden pop-up, which shows this level while listening.
     ///
     /// The closures run while macOS is still handling the key press or click, so they should
@@ -111,7 +112,7 @@ impl ConversationPopup {
         self.parts.fit(true);
     }
 
-    /// Opens the pop-up again for the same conversation, where the owner left it.
+    /// Opens the pop-up again for the same prompt, where the owner left it.
     pub fn bring_back(&self) {
         self.parts.panel.bring_back();
     }
@@ -153,7 +154,7 @@ impl ConversationPopup {
         self.parts.panel.is_handle(point)
     }
 
-    /// Shows a conversation. Where the owner can type, what they typed is newer and stays.
+    /// Shows a prompt. Where the owner can type, what they typed is newer and stays.
     pub fn render(&self, scene: &Scene<'_>, notice: Option<&Notice>) {
         self.parts.render(scene, notice);
     }
@@ -229,7 +230,7 @@ struct Parts {
     hint: Retained<NSTextField>,
     on_event: Box<dyn Fn(Event)>,
     on_command: Box<dyn Fn(Command)>,
-    /// The [`Conversation::draft_changes`] shown; 0 for none.
+    /// The [`Prompting::draft_changes`] shown; 0 for none.
     draft_shown: Cell<u64>,
     /// What decides the hint, apart from whether there is text.
     situation: Cell<Situation>,
@@ -261,7 +262,7 @@ impl Parts {
         )));
         title.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let status = small_label(mtm);
-        let title_row = line(mtm, &[&title]);
+        let title_row = line(mtm, &[&logo::tile(mtm, logo::SIDE), &title]);
         title_row.addView_inGravity(&status, NSStackViewGravity::Trailing);
 
         let messages = column(mtm, &[]);
@@ -382,29 +383,29 @@ impl Parts {
     }
 
     fn render(&self, scene: &Scene<'_>, notice: Option<&Notice>) {
-        let conversation = scene.conversation;
+        let prompting = scene.prompting;
         let at_end = self.is_at_end();
         self.title.setStringValue(&NSString::from_str(scene.title));
-        let grown = self.render_messages(conversation);
-        self.render_draft(conversation, scene.listening);
+        let grown = self.render_messages(prompting);
+        self.render_draft(prompting, scene.listening);
         self.notice.set(notice);
 
         self.situation.set(Situation {
             listening: scene.listening != Listening::Off,
-            answering: conversation.is_answering(),
-            has_answer: conversation.latest_answer().is_some(),
+            answering: prompting.is_answering(),
+            has_answer: prompting.latest_answer().is_some(),
         });
         self.status
             .setStringValue(&NSString::from_str(status(scene.listening)));
         self.waveform.set(motion(scene.listening));
-        self.retry.view().setHidden(!conversation.can_retry());
+        self.retry.view().setHidden(!prompting.can_retry());
         self.show_choices();
         self.fit(at_end || grown);
     }
 
     /// Brings the rows in line with the messages. Returns whether there are more of them.
-    fn render_messages(&self, conversation: &Conversation) -> bool {
-        let messages = conversation.messages();
+    fn render_messages(&self, prompting: &Prompting) -> bool {
+        let messages = prompting.messages();
         let mut rows = self.rows.borrow_mut();
         while rows.len() > messages.len() {
             if let Some(row) = rows.pop() {
@@ -412,7 +413,7 @@ impl Parts {
             }
         }
         let before = rows.len();
-        // A conversation from History appears at once.
+        // One from History appears at once.
         let one_more = before + 1 == messages.len();
         for (place, message) in messages.iter().enumerate() {
             if rows.len() == place {
@@ -427,11 +428,11 @@ impl Parts {
             }
             if let Some(row) = rows.get(place) {
                 let last = place + 1 == messages.len();
-                let coming = last && conversation.is_answering();
+                let coming = last && prompting.is_answering();
                 row.render(Wanted {
                     text: message.text.clone(),
                     complete: message.complete,
-                    editable: conversation.latest_answer() == Some(place),
+                    editable: prompting.latest_answer() == Some(place),
                     coming,
                 });
             }
@@ -448,7 +449,7 @@ impl Parts {
         } else {
             "Write a follow-up"
         });
-        let waiting = conversation.is_answering();
+        let waiting = prompting.is_answering();
         self.waiting.set(waiting);
         self.waiting.view().setHidden(!waiting);
         if rows.len() != before {
@@ -582,13 +583,13 @@ impl Parts {
         });
     }
 
-    fn render_draft(&self, conversation: &Conversation, listening: Listening) {
-        let changes = conversation.draft_changes();
+    fn render_draft(&self, prompting: &Prompting, listening: Listening) {
+        let changes = prompting.draft_changes();
         if self.draft_shown.replace(changes) != changes {
             self.draft.end_composing();
-            self.draft.set_text(conversation.draft());
+            self.draft.set_text(prompting.draft());
             self.draft.forget_edits();
-            self.draft.place_cursor(conversation.draft_cursor());
+            self.draft.place_cursor(prompting.draft_cursor());
             self.draft.scroll_to_cursor();
         }
         // While listening, the box belongs to the microphone.

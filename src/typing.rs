@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn characters_no_key_types_are_carried_whole() {
         for character in ['ї', '👍'] {
-            for (_, _, _, text) in events(character, Key::NONE) {
+            for (_, _, _, text) in events(character, Key::SPACE) {
                 assert_eq!(text, character.to_string());
             }
         }

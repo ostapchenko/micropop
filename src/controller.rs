@@ -1,13 +1,13 @@
 //! Decides what each command, key press, callback and timer leads to.
 
 mod audio;
-mod conversation;
 mod dictation;
 mod history;
 mod inserting;
 mod languages;
 mod microphones;
 mod platform;
+mod prompting;
 mod selection;
 mod settings;
 mod text;
@@ -34,9 +34,9 @@ use crate::store::{DictationEntry, StoreError};
 use crate::text::TextService;
 use crate::voice::VoiceService;
 use audio::{Microphone, Recording, recording};
-use conversation::{DraftKey, Talk};
 use dictation::stage;
 use inserting::Leaving;
+use prompting::{DraftKey, Talk};
 use selection::Selecting;
 use text::TextFlow;
 use translation::Desk;
@@ -68,7 +68,7 @@ pub(crate) enum Timer {
     Type,
     /// The owner may have stopped typing.
     Pause,
-    /// The regular look for conversations to delete.
+    /// The regular look for entries to delete.
     Purge,
 }
 
@@ -86,8 +86,8 @@ pub(crate) enum Sound {
 pub(crate) enum Popup {
     /// The one for dictating.
     Dictation,
-    /// The one for conversations.
-    Conversation,
+    /// The one for prompts.
+    Prompting,
     /// The one for translations.
     Translation,
 }
@@ -98,7 +98,7 @@ enum Work {
         dictation: Dictation,
         entry: DictationEntry,
     },
-    Conversation(Box<Talk>),
+    Prompting(Box<Talk>),
     Translation(Box<Desk>),
 }
 
@@ -106,7 +106,7 @@ impl Work {
     fn popup(&self) -> Popup {
         match self {
             Self::Dictation { .. } => Popup::Dictation,
-            Self::Conversation(_) => Popup::Conversation,
+            Self::Prompting(_) => Popup::Prompting,
             Self::Translation(_) => Popup::Translation,
         }
     }
@@ -115,7 +115,7 @@ impl Work {
     fn is_listening(&self) -> bool {
         match self {
             Self::Dictation { dictation, .. } => *dictation.state() == State::Listening,
-            Self::Conversation(talk) => talk.is_listening(),
+            Self::Prompting(talk) => talk.is_listening(),
             Self::Translation(desk) => desk.voice() == Voice::Listening,
         }
     }
@@ -126,7 +126,7 @@ impl Work {
             Self::Dictation { dictation, .. } => {
                 matches!(dictation.state(), State::Finishing { .. })
             }
-            Self::Conversation(talk) => talk.is_finishing(),
+            Self::Prompting(talk) => talk.is_finishing(),
             Self::Translation(desk) => desk.voice() == Voice::Finishing,
         }
     }
@@ -166,7 +166,7 @@ impl<S> Open<S> {
     fn dictation(&self) -> Option<&Dictation> {
         match &self.work {
             Work::Dictation { dictation, .. } => Some(dictation),
-            Work::Conversation(_) | Work::Translation(_) => None,
+            Work::Prompting(_) | Work::Translation(_) => None,
         }
     }
 }
@@ -182,7 +182,7 @@ enum FirstDictation {
     Asked,
 }
 
-/// Runs dictations and conversations on a [`Platform`].
+/// Runs the features on a [`Platform`].
 pub(crate) struct Controller<P: Platform> {
     platform: P,
     audio_services: Vec<Arc<dyn AudioService>>,
@@ -196,7 +196,7 @@ pub(crate) struct Controller<P: Platform> {
     devices: Option<Devices>,
     open: Option<Open<P::Speech>>,
     sessions: u64,
-    /// Text typed in conversations but not sent.
+    /// Text typed in prompts but not sent.
     drafts: HashMap<DraftKey, String>,
     /// A text of a closed translation that has not been translated.
     untranslated: Option<String>,
@@ -276,6 +276,9 @@ impl<P: Platform> Controller<P> {
         // Only now is it known how long to keep what is there.
         self.purge();
         let settings = self.settings.current();
+        if let Some(settings) = settings {
+            self.platform.use_theme(settings.theme);
+        }
         let wanted = settings.is_some_and(|settings| settings.dictate_when_opened);
         match self.first_dictation {
             FirstDictation::Asked => self.start_dictation(now),
@@ -311,7 +314,7 @@ impl<P: Platform> Controller<P> {
                 && let Err(error) = self.set_saved_shortcut(&prompt.shortcut_name(), combination)
             {
                 self.warn(format!(
-                    "The shortcut of \u{201c}{}\u{201d} does not work, but New Conversation in \
+                    "The shortcut of \u{201c}{}\u{201d} does not work, but choosing it in \
                      the menu bar does. {error}",
                     prompt.title()
                 ));
@@ -336,9 +339,9 @@ impl<P: Platform> Controller<P> {
     fn pass_on(&mut self, event: SpeechEvent, now: Instant) {
         match &self.open {
             Some(Open {
-                work: Work::Conversation(_),
+                work: Work::Prompting(_),
                 ..
-            }) => self.converse(crate::conversation::Event::Speech(event), now),
+            }) => self.prompt(crate::prompting::Event::Speech(event), now),
             Some(Open {
                 work: Work::Translation(_),
                 ..
@@ -414,7 +417,7 @@ impl<P: Platform> Controller<P> {
     /// Finishes a live dictation without inserting it, as nobody is there to see that the
     /// microphone is on.
     pub(crate) fn away(&mut self, now: Instant) {
-        self.converse(crate::conversation::Event::Away, now);
+        self.prompt(crate::prompting::Event::Away, now);
         self.translate(translation::Event::Away, now);
         self.handle(Event::Away, now);
     }
@@ -488,7 +491,7 @@ impl<P: Platform> Controller<P> {
                     self.popup_event(Event::Escape, now);
                 }
             }
-            Work::Conversation(talk) => {
+            Work::Prompting(talk) => {
                 if talk.is_empty() {
                     self.dismiss(now);
                 }
@@ -526,9 +529,9 @@ impl<P: Platform> Controller<P> {
                 self.platform
                     .render(&stage, dictation.text(), notice.as_ref());
             }
-            Work::Conversation(talk) => {
+            Work::Prompting(talk) => {
                 let scene = talk.scene(&open.recording.microphone);
-                self.platform.render_conversation(&scene, notice.as_ref());
+                self.platform.render_prompting(&scene, notice.as_ref());
             }
             Work::Translation(desk) => {
                 let scene = desk.scene(&open.recording.microphone);

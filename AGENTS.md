@@ -1,27 +1,28 @@
 # Micropop
 
-This is a small native macOS menu bar app in Rust, built on AppKit through `objc2`. Features (dictation, conversations, translation) sit on top of three kinds of providers (audio, text, voice). [README.md](README.md) says what it does for its owner.
+This is a small native macOS menu bar app in Rust, built on AppKit through `objc2`. Features (dictation, prompts, translation) sit on top of three kinds of providers (audio, text, voice). [README.md](README.md) says what it does for its owner.
 
 ## Project Layout
 
 - `src/app.rs` — Starts the app. `src/app/platform.rs` carries out with macOS what the controller decides.
 - `src/controller.rs` — Decides what each command, key press, callback and timer leads to.
-- `src/controller/` — One file per feature (`dictation.rs`, `conversation.rs`, `translation.rs`), the flows they share (`audio.rs` listens, `text.rs` asks the AI, `voice.rs` reads aloud, `selection.rs` starts with the selected text, `inserting.rs` types into other apps), and `platform.rs`, the traits for what is needed from macOS.
-- `src/dictation.rs`, `src/conversation.rs` & `src/translation.rs` — The states of each feature, without any interface code. `src/draft.rs` is the text box that two of them share, with its microphone.
+- `src/controller/` — One file per feature (`dictation.rs`, `prompting.rs`, `translation.rs`), the flows they share (`audio.rs` listens, `text.rs` asks the AI, `voice.rs` reads aloud, `selection.rs` starts with the selected text, `inserting.rs` types into other apps), and `platform.rs`, the traits for what is needed from macOS.
+- `src/dictation.rs`, `src/prompting.rs` & `src/translation.rs` — The states of each feature, without any interface code. `src/prompts.rs` has the prompts to choose from. `src/draft.rs` is the text box that two of them share, with its microphone.
 - `src/audio/` — Audio providers, which turn speech into text, behind `AudioService`.
 - `src/text/` — Text providers, which write text, behind `TextService`.
 - `src/voice/` — Voice providers, which read text aloud, behind `VoiceService` in `src/voice.rs`.
 - `src/markdown.rs` — Reads the Markdown of answers with the parser of macOS. `src/ui/rich_text.rs` draws it.
 - `src/speech/` — The microphone, and a recording from its start to the last word.
+- `src/config/` — The fixed values, one file for each area: who the app is and its files, service addresses, limits, and what is chosen at first.
 - `src/settings_model/` — The decisions behind Settings. Its pages are in `src/ui/settings_window/`.
-- `src/store.rs` — History and settings in SQLite, with the migrations.
+- `src/store.rs` — Opens the SQLite database through Diesel and runs `migrations/`. In `src/store/`, `schema.rs` and `models/` follow the tables, `history.rs` and `settings.rs` read and write them, `entries.rs` saves what is still going on, and `worker.rs` is the only thread that uses the database.
 - `src/ui/` — Windows, pop-ups and the menu. They show what they are given and report what the owner does.
 - `tests/` — Providers against local fake servers, and windows with real AppKit objects.
 
 ## Commands
 
 - Run tests: `make test` (filter by name, e.g. `cargo test --lib shortcut`)
-- Run one window test file: `cargo test --test settings` (also `popup`, `conversation`, `translation`, `history`; these take no filter)
+- Run one window test file: `cargo test --test settings` (also `popup`, `prompting`, `translation`, `history`, `menu`; these take no filter)
 - Lint: `make lint` (formatting and Clippy; every warning is an error)
 - Format: `make format`
 - Check packages: `make packages` (needs a network connection)
@@ -29,26 +30,38 @@ This is a small native macOS menu bar app in Rust, built on AppKit through `objc
 
 Run `make lint` and `make test` before calling a change done.
 
-## Conventions
+## Code
 
-- Check the source of the locked version first. Never guess `objc2` or AppKit APIs from Swift, Objective-C or another version; the generated bindings in the Cargo registry say what exists and what is `unsafe`.
-- Check sibling files before adding code, and match their patterns. Add a provider, feature or Settings page beside the others instead of extending one. A Settings page also goes into `pages` in `src/ui/settings_window.rs` and into the list in `sidebar.rs`.
-- Follow SOLID without adding layers for it. Each file has one job, a feature sees only the traits it needs, and a feature never names a provider. Write nothing for needs that do not exist yet.
-- Keep decisions in plain code that can be tested without AppKit. The controller runs on the main thread and must not wait, except to save when quitting; what takes time answers later.
-- Write direct, idiomatic Rust with clear names and short functions. No `unwrap`, `expect` or `panic` outside tests. Every `unsafe` block has a `// SAFETY:` comment, and public items a short doc comment. Other comments are only for a non-obvious *why*.
-- Keep text on screen short and plain. When something fails, say what to do next.
+- Read the locked version's source first. Never guess the APIs of `objc2`, AppKit or Diesel. The `objc2` bindings in the Cargo registry say what exists and what is `unsafe`.
+- Match sibling files. Add a provider, feature or Settings page beside the others. A page also goes into `pages` in `src/ui/settings_window.rs` and into `sidebar.rs`.
+- Follow SOLID without extra layers. Each file has one job, and a feature never names a provider. Build nothing that is not needed yet.
+- Fixed values that are shared or may change go into `src/config/`, also a provider's address and default model. View sizes and protocol details stay beside their code.
+- What the owner can choose goes into `Settings` with a default. `src/store/settings.rs` saves it as one key and a plain text, never JSON.
+- History tables start with `history_`. A new kind of entry gets a table of its own beside `history_entries`. Query with Diesel, and write SQL only in migrations and for `PRAGMA`.
+- Keep decisions in plain code that tests can reach without AppKit. The controller runs on the main thread and never waits, except to save when quitting.
+- Write short functions with clear names. No `unwrap`, `expect` or `panic` outside tests. Every `unsafe` block has a `// SAFETY:` comment, and public items a short doc comment. Other comments only say *why*.
+
+## Product
+
+- Defaults are for the average user, not for the owner. Default models are for everyday writing, not the most expensive.
+- Only shortcuts that open a feature are global. All other keys work only inside Micropop.
+- Insert by typing, with line breaks as spaces. Use the clipboard only when the user copies or pastes.
+- Design is minimal and native, in light and dark, with the logo at the top left. Add no package for looks.
+- Every control shows its state: loading, empty, failed or missing a key. Say what to do next, in short and plain words.
+- Use one name for a thing everywhere: on screen, in the code and in the README.
+- The README is for users. Keep it short, and leave out what the app already shows and how it is released.
 
 ## Tests
 
-- Name a test after the behavior it checks, such as `a_refused_shortcut_is_not_stored`. Do not test what macOS or a package does.
+- Name a test after the behavior it checks. Test features and units as they are now, never that a change was made.
+- When a feature changes, update its tests instead of adding one. Never repeat a list or constant from the code, or test macOS or a package.
 - Never contact a real service, and never use the owner's Keychain, History or clipboard.
 - Test the controller on the fake platform in `src/controller/tests.rs`.
-- List each new window test in `run_checks!` at the end of its file, or it never runs. AppKit works only on the main thread, so these files have a runner of their own. They must show nothing on the screen and must not take the keyboard.
+- List window tests in `run_checks!` at the end of their file, or they never run. They must not show anything or take the keyboard.
 
 ## Do Not Break
 
-- **Saved names:** audio providers are saved as `stt` and text providers as `chat`, in the settings and in the Keychain. Renaming them loses the owner's keys and settings.
-- **Migrations:** never edit a released step of `MIGRATIONS` in `src/store.rs`. Add a new one.
-- **Privacy:** never log a key, dictated text or a conversation, or put one in an error. Keys belong only in the Keychain.
-- **Deleting:** what the owner made is deleted only after they agree to it.
-- **Packages:** ask the owner before adding a direct one. It must be well established, and every locked version at least 14 days old.
+- **Saved data:** never edit a released migration. Add one, and change `schema.rs` and `models/` with it. Before the first release, edit the first migration instead, without code or tests for old data, and tell the owner: it does not run again on a database that exists. Only the owner runs `make reset`, which deletes their data and keys.
+- **Privacy:** never log keys or what was said, asked, answered or translated, or put them in an error. Keys belong only in the Keychain.
+- **Deleting:** delete what the owner made only after they agree.
+- **Packages:** ask the owner before adding one. It must be well established, and every locked version at least 14 days old.

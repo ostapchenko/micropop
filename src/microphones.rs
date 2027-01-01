@@ -1,9 +1,7 @@
 //! Which microphones there are, and which one the owner has chosen.
 
-use serde::{Deserialize, Serialize};
-
 /// A microphone that can be chosen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     /// What macOS knows it by, also after it was disconnected.
     pub id: String,

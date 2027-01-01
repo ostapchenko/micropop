@@ -8,7 +8,8 @@ use objc2_app_kit::{
 };
 
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSNotificationName, NSObject, NSString, ns_string,
+    NSNotification, NSNotificationCenter, NSNotificationName, NSObject, NSPoint, NSString,
+    ns_string,
 };
 
 use super::tip::{Side, Tip};
@@ -175,33 +176,46 @@ pub(super) fn rounded(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
 }
 
 /// A white symbol on a small rounded tile of this color.
-pub(super) fn tile(
+pub(super) fn symbol_tile(
     mtm: MainThreadMarker,
     image: &str,
+    color: &NSColor,
+    side: f64,
+) -> Retained<NSView> {
+    let icon = NSImageView::new(mtm);
+    icon.setImage(symbol(image, "").as_deref());
+    icon.setSymbolConfiguration(Some(
+        &NSImageSymbolConfiguration::configurationWithPointSize_weight(side * 0.55, 0.0),
+    ));
+    tile(mtm, &icon, NSPoint::ZERO, color, side)
+}
+
+/// A white image on a small rounded tile of this color, this far right of and below its middle.
+pub(super) fn tile(
+    mtm: MainThreadMarker,
+    icon: &NSImageView,
+    off: NSPoint,
     color: &NSColor,
     side: f64,
 ) -> Retained<NSView> {
     let back = NSBox::new(mtm);
     back.setBoxType(NSBoxType::Custom);
     back.setTitlePosition(NSTitlePosition::NoTitle);
-    back.setBorderWidth(0.0);
+    // Keeps a dark tile apart from a dark window.
+    back.setBorderWidth(0.5);
+    back.setBorderColor(&NSColor::colorWithWhite_alpha(1.0, 0.25));
     back.setCornerRadius(side / 4.0);
     back.setFillColor(color);
-    let icon = NSImageView::new(mtm);
-    icon.setImage(symbol(image, "").as_deref());
     icon.setContentTintColor(Some(&NSColor::whiteColor()));
-    icon.setSymbolConfiguration(Some(
-        &NSImageSymbolConfiguration::configurationWithPointSize_weight(side * 0.55, 0.0),
-    ));
     let tile = NSView::new(mtm);
-    for view in [&*back as &NSView, &icon] {
+    for (view, off) in [(&*back as &NSView, NSPoint::ZERO), (icon, off)] {
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         tile.addSubview(view);
         view.centerXAnchor()
-            .constraintEqualToAnchor(&tile.centerXAnchor())
+            .constraintEqualToAnchor_constant(&tile.centerXAnchor(), off.x)
             .setActive(true);
         view.centerYAnchor()
-            .constraintEqualToAnchor(&tile.centerYAnchor())
+            .constraintEqualToAnchor_constant(&tile.centerYAnchor(), off.y)
             .setActive(true);
     }
     for view in [&*back as &NSView, &tile] {

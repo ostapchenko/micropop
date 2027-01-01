@@ -370,7 +370,7 @@ pub(super) mod tests {
         let codes = codes.iter().map(ToString::to_string).collect();
         let options = OptionValues::from([("languages".into(), codes)]);
         Settings {
-            options: [("stt.deepgram".to_owned(), options)].into(),
+            options: [("audio.deepgram".to_owned(), options)].into(),
             ..Settings::default()
         }
     }
@@ -413,7 +413,10 @@ pub(super) mod tests {
 
         assert_eq!(model.act(pick("fr")), []);
 
-        assert_eq!(saved_languages(&model, "stt.deepgram"), ["en", "uk", "de"]);
+        assert_eq!(
+            saved_languages(&model, "audio.deepgram"),
+            ["en", "uk", "de"]
+        );
     }
 
     #[test]
@@ -426,7 +429,7 @@ pub(super) mod tests {
 
         assert!(matches!(effects.as_slice(), [Effect::Store(_)]));
         assert_eq!(languages(&model).mode, Mode::None);
-        assert_eq!(saved_languages(&model, "stt.deepgram"), [""; 0]);
+        assert_eq!(saved_languages(&model, "audio.deepgram"), [""; 0]);
     }
 
     #[test]
@@ -446,7 +449,7 @@ pub(super) mod tests {
     fn automatic_takes_back_every_language() {
         let mut model = opened_with(with_languages(&["en", "uk"]), false);
         model.act(Action::Audio(AudioAction::PickNone("languages")));
-        assert_eq!(saved_languages(&model, "stt.deepgram"), [""; 0]);
+        assert_eq!(saved_languages(&model, "audio.deepgram"), [""; 0]);
         assert_eq!(languages(&model).mode, Mode::None);
     }
 
@@ -496,7 +499,7 @@ pub(super) mod tests {
         assert_eq!(active(&model), Some("en"));
         model.act(use_languages(false));
         assert_eq!(languages(&model).mode, Mode::Together);
-        assert_eq!(saved_languages(&model, "stt.deepgram"), ["en", "uk"]);
+        assert_eq!(saved_languages(&model, "audio.deepgram"), ["en", "uk"]);
 
         model.act(use_languages(true));
         model.act(Action::Audio(AudioAction::PickNone("languages")));
@@ -516,7 +519,7 @@ pub(super) mod tests {
         model.act(Action::Audio(AudioAction::Choose("deepgram")));
 
         assert_eq!(languages(&model).chosen, [choice("en", "English")]);
-        assert_eq!(saved_languages(&model, "stt.echo"), ["uk"]);
+        assert_eq!(saved_languages(&model, "audio.echo"), ["uk"]);
     }
 
     #[test]
@@ -537,7 +540,7 @@ pub(super) mod tests {
 
         model.act(pick("uk"));
 
-        assert_eq!(saved_languages(&model, "stt.deepgram"), ["en", "uk"]);
+        assert_eq!(saved_languages(&model, "audio.deepgram"), ["en", "uk"]);
     }
 
     #[test]

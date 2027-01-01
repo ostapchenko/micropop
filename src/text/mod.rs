@@ -1,4 +1,4 @@
-//! Conversation services.
+//! Text services.
 
 mod rig;
 
@@ -45,7 +45,7 @@ impl fmt::Debug for Message {
     }
 }
 
-/// A conversation as one readable text, without the marks of Markdown.
+/// The messages as one readable text, without the marks of Markdown.
 #[must_use]
 pub fn transcript(messages: &[Message]) -> String {
     let parts: Vec<String> = messages
@@ -73,7 +73,7 @@ pub struct Request {
     pub model: String,
     /// The prompt's instructions; may be empty.
     pub instructions: String,
-    /// The conversation so far. The last message is the owner's, and none is empty.
+    /// The messages so far. The last message is the owner's, and none is empty.
     pub messages: Vec<Message>,
 }
 
@@ -102,7 +102,7 @@ impl Sending {
     }
 }
 
-/// A service that holds conversations.
+/// A service that answers messages.
 pub trait TextService: Send + Sync {
     /// The name it is saved under.
     fn id(&self) -> &'static str;

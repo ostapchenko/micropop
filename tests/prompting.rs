@@ -1,4 +1,4 @@
-//! The conversation pop-up with real `AppKit` objects, on the main thread.
+//! The prompt pop-up with real `AppKit` objects, on the main thread.
 //!
 //! The window is never visible and events go straight to it, so nothing reaches the screen, the
 //! keyboard or the clipboard. Cut and paste use the clipboard and are left to a check by hand.
@@ -15,13 +15,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use micropop::conversation::{Conversation, Cursor, Event, Selected};
 use micropop::keyboard::key_code_for;
 use micropop::level::Level;
 use micropop::notice::Notice;
+use micropop::prompting::{Cursor, Event, Prompting, Selected};
 use micropop::speech::core::SpeechEvent;
 use micropop::text::{Message, Role, TextEvent};
-use micropop::ui::conversation_popup::{ConversationPopup, Listening, Scene};
+use micropop::ui::prompting_popup::{Listening, PromptingPopup, Scene};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
@@ -52,12 +52,12 @@ fn message(role: Role, text: &str) -> Message {
     }
 }
 
-/// A hidden pop-up with the conversation behind it.
+/// A hidden pop-up with the prompt behind it.
 struct Fixture {
     mtm: MainThreadMarker,
-    popup: ConversationPopup,
+    popup: PromptingPopup,
     window: Retained<NSWindow>,
-    talk: Conversation,
+    talk: Prompting,
     listening: Listening,
     events: Rc<RefCell<Vec<Event>>>,
 }
@@ -67,7 +67,7 @@ impl Fixture {
         let events = Rc::<RefCell<Vec<Event>>>::default();
         let (popup, window) = with_window(mtm, || {
             let events = Rc::clone(&events);
-            ConversationPopup::new(
+            PromptingPopup::new(
                 mtm,
                 Level::default(),
                 move |event| events.borrow_mut().push(event),
@@ -79,7 +79,7 @@ impl Fixture {
             mtm,
             popup,
             window,
-            talk: Conversation::new(messages, draft.into()),
+            talk: Prompting::new(messages, draft.into()),
             listening: Listening::Off,
             events,
         };
@@ -102,7 +102,7 @@ impl Fixture {
     fn render(&self) {
         let scene = Scene {
             title: "Refine message",
-            conversation: &self.talk,
+            prompting: &self.talk,
             listening: self.listening,
         };
         self.popup.render(&scene, None);
@@ -474,7 +474,7 @@ fn copy_says_where_the_selection_is(mtm: MainThreadMarker) {
     assert_eq!(popup.sent(), [Event::Copy(part)]);
 
     popup.popup.hide();
-    popup.talk = Conversation::new(Vec::new(), "draft".into());
+    popup.talk = Prompting::new(Vec::new(), "draft".into());
     popup.render();
     let draft = popup.draft();
     popup.focus(&draft);
@@ -527,7 +527,7 @@ fn an_incomplete_answer_is_marked_and_offers_another_try(mtm: MainThreadMarker) 
     assert_eq!(popup.texts().len(), 2, "the old answer is gone");
 }
 
-fn a_long_conversation_scrolls_to_its_end_within_the_screen(mtm: MainThreadMarker) {
+fn a_long_exchange_scrolls_to_its_end_within_the_screen(mtm: MainThreadMarker) {
     let long = "A line of an answer.\n".repeat(200);
     let mut popup = Fixture::new(mtm, vec![message(Role::User, "one")], "");
     popup.on(Event::Retry);
@@ -576,7 +576,7 @@ fn hiding_forgets_everything(mtm: MainThreadMarker) {
     popup.render();
     assert_eq!(popup.texts().len(), 5, "brought back after an insert");
     popup.popup.hide();
-    popup.talk = Conversation::new(Vec::new(), "kept".into());
+    popup.talk = Prompting::new(Vec::new(), "kept".into());
     popup.render();
     assert_eq!(string(&popup.draft()), "kept");
 }
@@ -585,7 +585,7 @@ fn a_notice_is_shown(mtm: MainThreadMarker) {
     let popup = Fixture::answered(mtm);
     let scene = Scene {
         title: "Refine message",
-        conversation: &popup.talk,
+        prompting: &popup.talk,
         listening: Listening::Off,
     };
     let notice = Notice::Warning("Look out".into());
@@ -701,7 +701,7 @@ run_checks![
     copy_says_where_the_selection_is,
     spoken_words_appear_at_the_cursor_and_typing_waits,
     an_incomplete_answer_is_marked_and_offers_another_try,
-    a_long_conversation_scrolls_to_its_end_within_the_screen,
+    a_long_exchange_scrolls_to_its_end_within_the_screen,
     the_messages_get_all_the_height_they_need,
     hiding_forgets_everything,
     a_notice_is_shown,

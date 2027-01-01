@@ -183,9 +183,9 @@ impl<P: Platform> Controller<P> {
     fn passage(&self, passage: Passage) -> Option<&str> {
         match (&self.open.as_ref()?.work, passage) {
             (Work::Dictation { dictation, .. }, Passage::Dictation) => Some(dictation.text()),
-            (Work::Conversation(talk), Passage::Message(place)) => talk.message(place),
+            (Work::Prompting(talk), Passage::Message(place)) => talk.message(place),
             (Work::Translation(desk), Passage::Translation(side)) => Some(desk.text(side)),
-            (Work::Dictation { .. } | Work::Conversation(_) | Work::Translation(_), _) => None,
+            (Work::Dictation { .. } | Work::Prompting(_) | Work::Translation(_), _) => None,
         }
     }
 }
@@ -203,8 +203,8 @@ fn no_voice() -> Failure {
 mod tests {
     use super::super::tests::{Call, Rig};
     use super::*;
-    use crate::conversation;
     use crate::dictation::Event;
+    use crate::prompting;
     use crate::settings_model::Action;
     use crate::text::TextEvent;
     use tokio::sync::oneshot;
@@ -275,7 +275,10 @@ mod tests {
             .settings_action(Action::ChooseVoice("deepgram"));
         rig.calls();
         rig.popup(Event::Listen);
-        assert!(rig.calls().contains(&Call::ReadKey("stt.deepgram".into())));
+        assert!(
+            rig.calls()
+                .contains(&Call::ReadKey("audio.deepgram".into()))
+        );
         rig.key();
         assert_eq!(rig.calls(), [said("deepgram", TEXT, "en")]);
     }
@@ -330,7 +333,7 @@ mod tests {
     #[test]
     fn an_answer_is_read_until_another_one_or_the_microphone() {
         let mut rig = Rig::answered();
-        let listen = |place| conversation::Event::Listen(place);
+        let listen = |place| prompting::Event::Listen(place);
         rig.on(listen(1));
         assert!(
             rig.calls()
@@ -340,16 +343,14 @@ mod tests {
         let platform = &rig.controller.platform;
         assert_eq!(platform.voices.len(), 2);
         assert_eq!(platform.reading, Some(Passage::Message(0)));
-        rig.on(conversation::Event::Microphone(
-            conversation::Cursor::default(),
-        ));
+        rig.on(prompting::Event::Microphone(prompting::Cursor::default()));
         assert!(!is_heard(&mut rig));
     }
 
     #[test]
     fn asking_for_a_follow_up_goes_on_reading() {
         let mut rig = Rig::answered();
-        rig.on(conversation::Event::Listen(1));
+        rig.on(prompting::Event::Listen(1));
         rig.ask("more");
         rig.text(TextEvent::Piece("new".into()));
         assert!(is_heard(&mut rig));

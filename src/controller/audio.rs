@@ -13,7 +13,7 @@ use crate::services::{Failure, FailureKind, in_use};
 use crate::settings::{OptionValues, Settings, audio_account};
 use crate::speech::core::SpeechEvent;
 use crate::speech::microphone::MicAccess;
-use crate::ui::conversation_popup::Listening;
+use crate::ui::prompting_popup::Listening;
 
 use super::platform::Speech;
 use super::{Controller, Open, Platform, Session, Sound, TICK, Timer, Work, failure_notice};
@@ -96,7 +96,7 @@ impl<P: Platform> Controller<P> {
                 options: plan.service.listening_for(&plan.options, &desk.spoken()),
                 ..plan
             },
-            Some(Work::Dictation { .. } | Work::Conversation(_)) | None => plan,
+            Some(Work::Dictation { .. } | Work::Prompting(_)) | None => plan,
         })
     }
 

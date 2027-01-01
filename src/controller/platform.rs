@@ -7,25 +7,25 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::audio::AudioService;
 use crate::clipboard::CopyError;
-use crate::conversation::Cursor;
 use crate::dictation::Status;
 use crate::history_model::{Deletion, Load, View};
 use crate::microphones::{Device, Devices};
 use crate::notice::Notice;
+use crate::prompting::Cursor;
 use crate::prompts::Prompt;
 use crate::secrets::ApiKey;
 use crate::services::Switcher;
-use crate::settings::{OptionValues, Settings};
+use crate::settings::{OptionValues, Settings, Theme};
 use crate::settings_model::{Permission, SettingsModel, Test, TestedKey};
 use crate::shortcuts::ShortcutError;
 use crate::speech::microphone::MicAccess;
 use crate::store::{
-    ConversationEntry, DictationEntry, Record, SaveKind, Translated, TranslationEntry,
+    DictationEntry, PromptingEntry, Record, SaveKind, Translated, TranslationEntry,
 };
 use crate::text::{Request, Sending, TextService};
 use crate::typing::{Readiness, RunningApp, TypingError};
-use crate::ui::conversation_popup::Scene;
 use crate::ui::dictation_popup::Stage;
+use crate::ui::prompting_popup::Scene;
 use crate::ui::translation_popup::Scene as TranslationScene;
 use crate::voice::{Passage, Reading, VoiceService};
 
@@ -140,8 +140,8 @@ pub(crate) trait Popups {
     fn is_active(&mut self) -> bool;
     /// Shows a dictation in the pop-up.
     fn render(&mut self, stage: &Stage, text: &str, notice: Option<&Notice>);
-    /// Shows a conversation in its pop-up.
-    fn render_conversation(&mut self, scene: &Scene<'_>, notice: Option<&Notice>);
+    /// Shows a prompt in its pop-up.
+    fn render_prompting(&mut self, scene: &Scene<'_>, notice: Option<&Notice>);
     /// Shows a translation in its pop-up.
     fn render_translation(&mut self, scene: &TranslationScene<'_>, notice: Option<&Notice>);
     /// Whether this pop-up has the keyboard.
@@ -192,6 +192,8 @@ pub(crate) trait Preferences {
     fn load_settings(&mut self);
     /// Writes the settings. Answers with [`Answer::Stored`](crate::settings_model::Answer).
     fn store_settings(&mut self, settings: Settings);
+    /// Has every window and pop-up look like this, also the open ones.
+    fn use_theme(&mut self, theme: Theme);
     /// Opens the Settings window or brings it to the front, showing this.
     fn show_settings(&mut self, settings: &SettingsModel);
     /// Updates the Settings window.
@@ -242,12 +244,12 @@ pub(crate) trait Archive {
     fn discard(&mut self, entry: &DictationEntry);
     /// Notes, in order with the other changes to History, that the owner edited a dictation.
     fn note_edit(&mut self, entry: &DictationEntry);
-    /// Writes a conversation to History. Failures go to [`Controller::history_failed`].
-    fn save_conversation(&mut self, entry: &ConversationEntry, record: Record, kind: SaveKind);
+    /// Writes a prompt's messages to History. Failures go to [`Controller::history_failed`].
+    fn save_prompting(&mut self, entry: &PromptingEntry, record: Record, kind: SaveKind);
     /// Writes a translation to History. Failures go to [`Controller::history_failed`].
     fn save_translation(&mut self, entry: &TranslationEntry, translated: Translated);
-    /// Reads a conversation. Answers with [`Controller::conversation_loaded`].
-    fn load_conversation(&mut self, id: i64);
+    /// Reads a prompt's messages. Answers with [`Controller::prompting_loaded`].
+    fn load_prompting(&mut self, id: i64);
     /// Deletes what is in History from before this moment, in milliseconds since the Unix epoch. Calls [`Controller::history_purged`] if there were any.
     fn purge_history(&mut self, before_ms: i64);
     /// Deletes from History. Failures go to [`Controller::deletion_failed`].

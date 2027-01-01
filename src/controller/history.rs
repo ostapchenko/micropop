@@ -4,12 +4,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{Controller, Platform, Session, Timer};
 use crate::clipboard::CopyError;
+use crate::config::behavior::PURGE_INTERVAL;
 use crate::history_model::{Action, Deletion, Load};
 use crate::store::{EntryId, Page, StoreError, epoch_ms};
-
-/// How often old entries of History are looked for. Timers stand still while the Mac sleeps, so once
-/// a day could take a week.
-pub(super) const PURGE_INTERVAL: Duration = Duration::from_hours(1);
 
 impl<P: Platform> Controller<P> {
     /// Opens the History window, or brings it to the front.
@@ -35,10 +32,10 @@ impl<P: Platform> Controller<P> {
             Action::Select(id) => self.history.select(id),
             // Only what is on screen can be gone on with.
             Action::Open(id) => {
-                if let EntryId::Conversation(number) = id
+                if let EntryId::Prompting(number) = id
                     && self.history.text(id).is_some()
                 {
-                    self.platform.load_conversation(number);
+                    self.platform.load_prompting(number);
                 }
             }
             Action::ShowPage(page) => {
@@ -185,7 +182,7 @@ mod tests {
         /// Reads the pages asked for, as the storage thread does.
         fn answer_history(&mut self) {
             for load in mem::take(&mut self.controller.platform.loads) {
-                let store = &self.controller.platform.store;
+                let store = &mut self.controller.platform.store;
                 let page = load.read(store);
                 self.controller.history_loaded(load, page);
             }

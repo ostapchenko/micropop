@@ -8,7 +8,7 @@ use crate::settings::{audio_account, text_account};
 use crate::settings_model::{Action, Answer, Effect, Pane, Permission, Test, TestedKey};
 use crate::text::TextService;
 use crate::typing::Readiness;
-use crate::{conversation, dictation, translation};
+use crate::{dictation, prompting, translation};
 
 impl<P: Platform> Controller<P> {
     /// Opens the Settings window, or brings it to the front. Micropop stops listening then, as
@@ -21,7 +21,7 @@ impl<P: Platform> Controller<P> {
         self.platform.show_settings(&self.settings);
     }
 
-    /// Cancels a dictation that listens. A conversation only turns its microphone off, and keeps
+    /// Cancels a dictation that listens. A prompt only turns its microphone off, and keeps
     /// what was said.
     fn drop_listening(&mut self, now: Instant) {
         let Some(open) = self.open.as_ref().filter(|open| open.work.is_listening()) else {
@@ -29,8 +29,8 @@ impl<P: Platform> Controller<P> {
         };
         match &open.work {
             Work::Dictation { .. } => self.popup_event(dictation::Event::Escape, now),
-            Work::Conversation(talk) if talk.has_no_words() => self.dismiss(now),
-            Work::Conversation(_) => self.converse(conversation::Event::Away, now),
+            Work::Prompting(talk) if talk.has_no_words() => self.dismiss(now),
+            Work::Prompting(_) => self.prompt(prompting::Event::Away, now),
             Work::Translation(desk) if desk.is_wordless() => self.dismiss(now),
             Work::Translation(_) => self.translate(translation::Event::Away, now),
         }
@@ -97,6 +97,7 @@ impl<P: Platform> Controller<P> {
                 }
                 Effect::OpenPrivacySettings(permission) => self.open_privacy_settings(permission),
                 Effect::Store(settings) => {
+                    self.platform.use_theme(settings.theme);
                     self.platform.show_prompts(&settings.prompts);
                     self.platform.store_settings(settings);
                     self.show_languages();
@@ -240,8 +241,8 @@ mod tests {
         assert_eq!(
             deeds(&mut rig),
             [
-                Call::FindKey("stt.deepgram".into()),
-                Call::FindKey("chat.claude".into()),
+                Call::FindKey("audio.deepgram".into()),
+                Call::FindKey("text.claude".into()),
                 Call::ShowSettings
             ]
         );
@@ -334,7 +335,7 @@ mod tests {
     fn unreadable_settings_are_not_stored_until_the_owner_starts_over() {
         let mut rig = Rig::launched();
         rig.controller
-            .settings_loaded(Err(StoreError::Settings), rig.now);
+            .settings_loaded(Err(StoreError::UnknownVersion), rig.now);
         rig.controller.open_settings(rig.now);
         rig.calls();
 
@@ -441,7 +442,7 @@ mod tests {
         let [Call::TestKey(test, account, TestedKey::Typed(tested))] = calls.as_slice() else {
             panic!("{calls:?}");
         };
-        assert_eq!((account.as_str(), tested), ("stt.deepgram", &key));
+        assert_eq!((account.as_str(), tested), ("audio.deepgram", &key));
 
         rig.controller.settings_answer(Answer::AudioKeyTested {
             test: *test,
@@ -449,7 +450,10 @@ mod tests {
         });
         rig.controller
             .settings_action(Action::Audio(AudioAction::SaveKey(key.clone())));
-        assert_eq!(deeds(&mut rig), [Call::SaveKey("stt.deepgram".into(), key)]);
+        assert_eq!(
+            deeds(&mut rig),
+            [Call::SaveKey("audio.deepgram".into(), key)]
+        );
     }
 
     #[test]

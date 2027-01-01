@@ -1,9 +1,10 @@
 //! The choices for translations in Settings.
 
 use super::{Effect, SettingsModel, ShortcutView};
+use crate::config::behavior::{FEWEST_LANGUAGES, MOST_LANGUAGES};
 use crate::languages::{LANGUAGES, known};
 use crate::services::Choice;
-use crate::settings::{FEWEST_LANGUAGES, MOST_LANGUAGES, Tone};
+use crate::settings::Tone;
 use crate::shortcuts::TRANSLATION;
 
 /// The tones and what they are called.
@@ -119,10 +120,10 @@ impl SettingsModel {
         }
     }
 
-    /// Whether a conversation starts with the selected text.
+    /// Whether a prompt starts with the selected text.
     #[must_use]
-    pub fn conversation_takes_selection(&self) -> bool {
-        self.settings.conversation_takes_selection
+    pub fn prompts_take_selection(&self) -> bool {
+        self.settings.prompts_take_selection
     }
 }
 
@@ -145,10 +146,10 @@ mod tests {
     #[test]
     fn up_to_ten_languages_are_kept_in_the_order_they_were_added() {
         let mut model = opened(true);
-        for code in ["pl", "de", "fr", "de", "es", "it", "pt", "cs", "nl", "sv"] {
+        for code in ["pl", "de", "fr", "de", "it", "pt", "cs", "nl", "sv", "da"] {
             act(&mut model, TranslationAction::Add(code));
         }
-        let all = ["en", "uk", "pl", "de", "fr", "es", "it", "pt", "cs", "nl"];
+        let all = ["en", "es", "pl", "de", "fr", "it", "pt", "cs", "nl", "sv"];
         assert_eq!(codes(&model), all);
         assert_eq!(model.translation().more, []);
     }
@@ -160,7 +161,7 @@ mod tests {
         assert_eq!(act(&mut model, TranslationAction::Remove("en")), []);
         act(&mut model, TranslationAction::Add("de"));
         act(&mut model, TranslationAction::Remove("en"));
-        assert_eq!(codes(&model), ["uk", "de"]);
+        assert_eq!(codes(&model), ["es", "de"]);
     }
 
     #[test]
@@ -179,12 +180,12 @@ mod tests {
     #[test]
     fn the_last_languages_are_kept_even_while_nothing_can_be_stored() {
         let mut model = opened(true);
-        let effects = model.remember_languages(Some("uk".into()), "en".into());
+        let effects = model.remember_languages(Some("es".into()), "en".into());
         assert!(matches!(&effects[..], [Effect::Store(_)]));
         let mut model = unreadable();
-        assert_eq!(model.remember_languages(None, "uk".into()), []);
+        assert_eq!(model.remember_languages(None, "es".into()), []);
         let (_, to) = model.current().unwrap().translation.last_languages();
-        assert_eq!(to, "uk");
+        assert_eq!(to, "es");
     }
 
     #[test]

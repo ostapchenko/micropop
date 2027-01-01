@@ -1,7 +1,6 @@
 //! The Settings window. It shows a [`SettingsModel`] and reports what the owner does.
 
 mod audio;
-mod conversations;
 mod dictation;
 mod form;
 mod general;
@@ -10,6 +9,7 @@ mod model_field;
 mod model_row;
 mod option_row;
 mod permission_row;
+mod prompts;
 mod shortcut_row;
 mod sidebar;
 mod suggestions;
@@ -40,10 +40,10 @@ use super::settings_controls::{ActionButton, Send};
 use super::{TopDown, column, line, present};
 use crate::settings_model::{Action, Pane, SettingsModel};
 use audio::AudioPage;
-use conversations::ConversationsPage;
 use dictation::DictationPage;
 use form::{PAGE_WIDTH, notice_of_width, set_width};
 use general::GeneralPage;
+use prompts::PromptsPage;
 use sidebar::Sidebar;
 use text::TextPage;
 use translation::TranslationPage;
@@ -190,10 +190,7 @@ fn pages(mtm: MainThreadMarker, send: &Send) -> Vec<(Pane, Box<dyn Page>)> {
     vec![
         (Pane::General, Box::new(GeneralPage::new(mtm, send))),
         (Pane::Dictation, Box::new(DictationPage::new(mtm, send))),
-        (
-            Pane::Conversations,
-            Box::new(ConversationsPage::new(mtm, send)),
-        ),
+        (Pane::Prompts, Box::new(PromptsPage::new(mtm, send))),
         (Pane::Translation, Box::new(TranslationPage::new(mtm, send))),
         (Pane::Audio, Box::new(AudioPage::new(mtm, send))),
         (Pane::Text, Box::new(TextPage::new(mtm, send))),

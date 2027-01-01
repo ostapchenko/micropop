@@ -15,6 +15,7 @@ use objc2_foundation::{
 };
 
 use super::{column, present};
+use crate::config;
 
 const WIDTH: f64 = 340.0;
 const MARGIN: f64 = 24.0;
@@ -22,7 +23,6 @@ const ICON: f64 = 80.0;
 
 const PURPOSE: &str = "A tiny helper that pops up over any app,\nthen gets out of your way.";
 const FEATURES: &str = "Speak, write and ask with AI, right where you work.";
-const WEBSITE: &str = "ostapchen.com";
 
 define_class!(
     // SAFETY: NSObject puts no requirements on subclasses, and Delegate does not implement Drop.
@@ -119,7 +119,7 @@ fn content(mtm: MainThreadMarker) -> Retained<NSView> {
     version.setTextColor(Some(&NSColor::secondaryLabelColor()));
     let purpose = text(mtm, PURPOSE);
     let features = text(mtm, FEATURES);
-    let website = link(mtm, WEBSITE);
+    let website = link(mtm, config::app::WEBSITE);
 
     let rows = column(
         mtm,

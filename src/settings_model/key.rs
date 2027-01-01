@@ -337,7 +337,7 @@ mod tests {
 
     fn key_saved(result: Result<(), SecretError>) -> Answer {
         Answer::KeySaved {
-            account: "stt.deepgram".into(),
+            account: "audio.deepgram".into(),
             result,
         }
     }
@@ -346,12 +346,12 @@ mod tests {
     fn a_saved_key_shows_only_that_it_is_there() {
         let mut model = unopened();
         model.loaded(Ok(Settings::default()));
-        let account = String::from("stt.deepgram");
+        let account = String::from("audio.deepgram");
         assert_eq!(model.open(), [Effect::FindKey { account }]);
         assert_eq!(model.audio_key().placeholder, "");
         assert!(!model.audio_key().can_test);
 
-        find(&mut model, "stt.deepgram", Ok(true));
+        find(&mut model, "audio.deepgram", Ok(true));
 
         assert_eq!(model.audio_key().placeholder, "Saved");
         assert!(model.audio_key().can_test && !model.audio_key().can_save);
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(
             model.act(Action::Audio(AudioAction::SaveKey(ApiKey::new("")))),
             [Effect::SaveKey {
-                account: "stt.deepgram".into(),
+                account: "audio.deepgram".into(),
                 key: ApiKey::new("")
             }]
         );
@@ -403,7 +403,7 @@ mod tests {
         let before = model.audio_key().field;
         let key = ApiKey::new(KEY);
         let effects = model.act(Action::Audio(AudioAction::SaveKey(key.clone())));
-        let account = String::from("stt.deepgram");
+        let account = String::from("audio.deepgram");
         assert_eq!(effects, [Effect::SaveKey { account, key }]);
         assert!(!model.audio_key().can_edit && !model.can_choose_audio());
         assert_eq!(model.audio_key().field, before);
@@ -539,11 +539,11 @@ mod tests {
         typed(&mut model);
         let before = model.audio_key().field;
         let effects = model.act(Action::Audio(AudioAction::Choose("echo")));
-        let account = String::from("stt.echo");
+        let account = String::from("audio.echo");
         assert_eq!(effects.last(), Some(&Effect::FindKey { account }));
         assert_ne!(model.audio_key().field, before, "the typed key is cleared");
 
-        find(&mut model, "stt.deepgram", Ok(true));
+        find(&mut model, "audio.deepgram", Ok(true));
         assert_eq!(model.audio_key().placeholder, "");
     }
 
@@ -552,7 +552,7 @@ mod tests {
         let mut model = opened(false);
         find(
             &mut model,
-            "stt.deepgram",
+            "audio.deepgram",
             Err(SecretError::NoAccess("locked".into())),
         );
         assert!(key_notice(&model).contains("locked"));

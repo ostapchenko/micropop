@@ -5,7 +5,7 @@
 pub enum NoticeAction {
     /// Open the part of Micropop's settings that is about dictation.
     OpenAudioSettings,
-    /// Open the part of Micropop's settings that is about conversations.
+    /// Open the part of Micropop's settings that is about text providers.
     OpenTextSettings,
     /// Open the microphone permission in System Settings.
     OpenMicrophoneSettings,

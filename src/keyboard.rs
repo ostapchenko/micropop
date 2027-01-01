@@ -36,9 +36,11 @@ pub struct Key {
 }
 
 impl Key {
-    /// For a character that no key types.
-    pub(crate) const NONE: Key = Key {
-        code: NO_KEY,
+    /// For a character that no key of the layout types. It is a key that exists, as apps can
+    /// lose the character of one that does not, and one that does no harm in an app that looks
+    /// only at the key.
+    pub(crate) const SPACE: Key = Key {
+        code: 49,
         shift: false,
     };
 }
@@ -81,7 +83,7 @@ fn find_character(layout: &[Typed], character: char) -> Key {
             };
             Some(Key { code, shift })
         })
-        .unwrap_or(Key::NONE)
+        .unwrap_or(Key::SPACE)
 }
 
 /// The key code to use for Command and a lowercase letter in the active layout.
@@ -320,9 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn a_character_the_layout_lacks_has_no_key() {
-        assert_eq!(find_character(&us(), 'м'), Key::NONE);
-        assert_eq!(find_character(&[], 'v'), Key::NONE);
+    fn a_character_the_layout_lacks_is_sent_with_the_space_key() {
+        assert_eq!(find_character(&us(), 'м'), Key::SPACE);
+        assert_eq!(find_character(&[], 'v'), Key::SPACE);
     }
 
     #[test]

@@ -8,13 +8,13 @@ use crate::settings::{OwnModel, Settings, text_account};
 /// A feature that writes with AI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
-    /// Conversations.
-    Conversations,
+    /// Prompts.
+    Prompts,
     /// Translations.
     Translation,
 }
 
-const FEATURES: [Feature; 2] = [Feature::Conversations, Feature::Translation];
+const FEATURES: [Feature; 2] = [Feature::Prompts, Feature::Translation];
 
 /// What the owner did about a feature's model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,21 +41,21 @@ pub struct OwnModelView {
 /// What is known about the models of each feature's own provider.
 #[derive(Debug, Default)]
 pub(super) struct OwnModels {
-    conversations: Text,
+    prompts: Text,
     translation: Text,
 }
 
 impl OwnModels {
     fn of(&mut self, feature: Feature) -> &mut Text {
         match feature {
-            Feature::Conversations => &mut self.conversations,
+            Feature::Prompts => &mut self.prompts,
             Feature::Translation => &mut self.translation,
         }
     }
 
     fn seen(&self, feature: Feature) -> &Text {
         match feature {
-            Feature::Conversations => &self.conversations,
+            Feature::Prompts => &self.prompts,
             Feature::Translation => &self.translation,
         }
     }
@@ -63,14 +63,14 @@ impl OwnModels {
 
 fn saved(settings: &Settings, feature: Feature) -> Option<&OwnModel> {
     match feature {
-        Feature::Conversations => settings.conversation_model.as_ref(),
+        Feature::Prompts => settings.prompts_model.as_ref(),
         Feature::Translation => settings.translation.model.as_ref(),
     }
 }
 
 fn saved_mut(settings: &mut Settings, feature: Feature) -> &mut Option<OwnModel> {
     match feature {
-        Feature::Conversations => &mut settings.conversation_model,
+        Feature::Prompts => &mut settings.prompts_model,
         Feature::Translation => &mut settings.translation.model,
     }
 }
@@ -153,7 +153,7 @@ impl SettingsModel {
     /// Finds out about the own provider of the feature whose page is on screen.
     pub(super) fn look_up_page(&mut self) -> Vec<Effect> {
         match self.pane {
-            Pane::Conversations => self.look_up_own(Feature::Conversations),
+            Pane::Prompts => self.look_up_own(Feature::Prompts),
             Pane::Translation => self.look_up_own(Feature::Translation),
             Pane::General | Pane::Dictation | Pane::Audio | Pane::Text => Vec::new(),
         }
@@ -263,7 +263,7 @@ mod tests {
             text.list,
             ModelList::Ready(vec!["small".into(), "tiny".into()])
         );
-        let other = model.own_model(Feature::Conversations);
+        let other = model.own_model(Feature::Prompts);
         assert_eq!(other.provider, None, "each feature for itself");
 
         act(&mut model, OwnModelAction::UseCommon);
@@ -275,7 +275,7 @@ mod tests {
         let mut model = on_page();
         act(&mut model, OwnModelAction::Choose("claude"));
         model.answer(Answer::KeyFound {
-            account: "chat.claude".into(),
+            account: "text.claude".into(),
             found: Ok(false),
         });
         let text = model.own_model(TRANSLATION).text.unwrap();

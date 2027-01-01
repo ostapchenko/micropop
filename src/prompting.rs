@@ -1,7 +1,8 @@
-//! The states of one conversation, from the first message to closing.
+//! The states of a prompt in use, from the first message to closing.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use crate::config::behavior::SAVE_INTERVAL;
 use crate::draft::{Draft, Step};
 use crate::markdown::plain;
 use crate::speech::core::SpeechEvent;
@@ -9,9 +10,6 @@ use crate::store::SaveKind;
 use crate::text::{Message, Role, TextEvent};
 
 pub use crate::draft::{Cursor, Voice};
-
-/// The shortest time between two saves of an answer on its way.
-const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What is selected where the owner is working.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +22,7 @@ pub enum Selected {
     Message(String),
 }
 
-/// Something that happened to a conversation.
+/// Something that happened to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// Enter was pressed.
@@ -65,7 +63,7 @@ pub enum Event {
 /// What the controller has to do, in the order given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Show the conversation as it is now.
+    /// Show it as it is now.
     Render,
     /// Start listening.
     StartSpeech,
@@ -77,7 +75,7 @@ pub enum Effect {
     Send(Vec<Message>),
     /// Stop the answer and discard what is still coming.
     CancelSend,
-    /// Write the conversation to History.
+    /// Write the messages to History.
     Save(SaveKind),
     /// Put this text on the clipboard.
     CopyText(String),
@@ -89,8 +87,8 @@ pub enum Effect {
     Close,
 }
 
-/// One conversation.
-pub struct Conversation {
+/// One prompt in use, with its messages.
+pub struct Prompting {
     messages: Vec<Message>,
     draft: Draft,
     answering: bool,
@@ -99,8 +97,8 @@ pub struct Conversation {
     closed: bool,
 }
 
-impl Conversation {
-    /// A conversation with these messages so far and this unsent text.
+impl Prompting {
+    /// One with these messages so far and this unsent text.
     #[must_use]
     pub fn new(messages: Vec<Message>, draft: String) -> Self {
         Self {
@@ -388,16 +386,16 @@ mod tests {
     };
     const UPDATE: Effect = Effect::Save(SaveKind::Update);
 
-    /// A conversation with a clock that the test moves.
+    /// One with a clock that the test moves.
     struct Talk {
-        talk: Conversation,
+        talk: Prompting,
         now: Instant,
     }
 
     impl Talk {
         fn new() -> Self {
             Self {
-                talk: Conversation::new(Vec::new(), String::new()),
+                talk: Prompting::new(Vec::new(), String::new()),
                 now: Instant::now(),
             }
         }
@@ -625,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_without_messages_is_not_saved() {
+    fn a_prompt_without_messages_is_not_saved() {
         let mut talk = Talk::new();
         talk.write("unsent");
         assert_eq!(talk.on(Event::Escape), [Effect::Close]);

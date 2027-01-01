@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSColor, NSControlTextEditingDelegate, NSLayoutConstraint, NSScrollView, NSTableCellView,
     NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
-    NSView,
+    NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, ns_string,
@@ -17,16 +17,20 @@ use objc2_foundation::{
 
 use super::form::{label, small};
 use crate::settings_model::{Action, Pane};
-use crate::ui::controls::tile;
-use crate::ui::name;
+use crate::ui::controls::symbol_tile;
 use crate::ui::settings_controls::Send;
+use crate::ui::{logo, name};
 
 const ROW_HEIGHT: f64 = 34.0;
 const ICON_SIDE: f64 = 22.0;
+/// Larger than the pages, so that it does not look like one.
+const LOGO_HEIGHT: f64 = 48.0;
 
 /// A row of the list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
+    /// Whose settings these are.
+    Logo,
     /// What the pages below have in common.
     Heading(&'static str),
     /// A page.
@@ -34,11 +38,12 @@ enum Entry {
 }
 
 /// The list: what Micropop does, and below it who does the work.
-const ENTRIES: [Entry; 8] = [
+const ENTRIES: [Entry; 9] = [
+    Entry::Logo,
     Entry::Page(Pane::General),
     Entry::Heading("Features"),
     Entry::Page(Pane::Dictation),
-    Entry::Page(Pane::Conversations),
+    Entry::Page(Pane::Prompts),
     Entry::Page(Pane::Translation),
     Entry::Heading("Providers"),
     Entry::Page(Pane::Audio),
@@ -50,11 +55,7 @@ fn look(pane: Pane) -> (&'static str, &'static str, Retained<NSColor>) {
     match pane {
         Pane::General => ("General", "gearshape.fill", NSColor::systemGrayColor()),
         Pane::Dictation => ("Dictation", "mic.fill", NSColor::systemPinkColor()),
-        Pane::Conversations => (
-            "Conversations",
-            "text.bubble.fill",
-            NSColor::systemOrangeColor(),
-        ),
+        Pane::Prompts => ("Prompts", "text.bubble.fill", NSColor::systemOrangeColor()),
         Pane::Translation => ("Translation", "translate", NSColor::systemGreenColor()),
         Pane::Audio => ("Audio", "waveform", NSColor::systemTealColor()),
         Pane::Text => ("Text", "sparkles", NSColor::systemBlueColor()),
@@ -105,8 +106,17 @@ define_class!(
         ) -> Option<Retained<NSView>> {
             entry_at(row).map(|entry| match entry {
                 Entry::Page(pane) => Retained::into_super(cell(self.mtm(), pane)),
+                Entry::Logo => Retained::into_super(logo_cell(self.mtm())),
                 Entry::Heading(words) => Retained::into_super(heading(self.mtm(), words)),
             })
+        }
+
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height_of_row(&self, _table: &NSTableView, row: NSInteger) -> f64 {
+            match entry_at(row) {
+                Some(Entry::Logo) => LOGO_HEIGHT,
+                _ => ROW_HEIGHT,
+            }
         }
 
         #[unsafe(method(tableView:shouldSelectRow:))]
@@ -214,27 +224,45 @@ fn heading(mtm: MainThreadMarker, words: &str) -> Retained<NSTableCellView> {
     cell
 }
 
+/// The logo with Micropop's name.
+fn logo_cell(mtm: MainThreadMarker) -> Retained<NSTableCellView> {
+    let logo = logo::tile(mtm, logo::LARGE_SIDE);
+    beside(mtm, &logo, &logo::caption(mtm, "Micropop"))
+}
+
 /// A page's icon and name.
 fn cell(mtm: MainThreadMarker, pane: Pane) -> Retained<NSTableCellView> {
     let (words, image, color) = look(pane);
-    let tile = tile(mtm, image, &color, ICON_SIDE);
-    let caption = label(mtm, words);
+    beside(
+        mtm,
+        &symbol_tile(mtm, image, &color, ICON_SIDE),
+        &label(mtm, words),
+    )
+}
 
+/// A cell with an image and words.
+fn beside(
+    mtm: MainThreadMarker,
+    image: &NSView,
+    caption: &NSTextField,
+) -> Retained<NSTableCellView> {
     let cell = NSTableCellView::new(mtm);
-    for view in [&*tile as &NSView, &caption] {
+    for view in [image, caption] {
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         cell.addSubview(view);
     }
     // SAFETY: the cell holds the label strongly as its subview.
-    unsafe { cell.setTextField(Some(&caption)) };
+    unsafe { cell.setTextField(Some(caption)) };
     NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
-        tile.leadingAnchor()
+        image
+            .leadingAnchor()
             .constraintEqualToAnchor_constant(&cell.leadingAnchor(), 2.0),
-        tile.centerYAnchor()
+        image
+            .centerYAnchor()
             .constraintEqualToAnchor(&cell.centerYAnchor()),
         caption
             .leadingAnchor()
-            .constraintEqualToAnchor_constant(&tile.trailingAnchor(), 8.0),
+            .constraintEqualToAnchor_constant(&image.trailingAnchor(), 8.0),
         caption
             .centerYAnchor()
             .constraintEqualToAnchor(&cell.centerYAnchor()),

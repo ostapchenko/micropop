@@ -3,8 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-/// The Keychain service every Micropop item is filed under.
-const KEYCHAIN_SERVICE: &str = "com.ostapchen.micropop";
+use crate::config;
 
 /// Why a key could not be read or saved. It never carries the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +58,7 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// Where API keys are kept, one per service such as `stt.deepgram`.
+/// Where API keys are kept, one per service such as `audio.deepgram`.
 pub trait Secrets {
     /// The saved key of a service, if there is one.
     ///
@@ -96,7 +95,7 @@ pub struct KeychainSecrets;
 
 impl KeychainSecrets {
     fn entry(service: &str) -> Result<keyring::Entry, SecretError> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, service).map_err(|error| failure(&error))
+        keyring::Entry::new(config::keychain::SERVICE, service).map_err(|error| failure(&error))
     }
 }
 
@@ -182,23 +181,23 @@ mod tests {
     #[test]
     fn a_missing_key_is_none_and_a_saved_one_is_returned() {
         let secrets = MemorySecrets::default();
-        assert_eq!(secrets.get("stt.deepgram").unwrap(), None);
-        secrets.set("stt.deepgram", &ApiKey::new("abc")).unwrap();
-        secrets.set("stt.deepgram", &ApiKey::new("def")).unwrap();
+        assert_eq!(secrets.get("audio.deepgram").unwrap(), None);
+        secrets.set("audio.deepgram", &ApiKey::new("abc")).unwrap();
+        secrets.set("audio.deepgram", &ApiKey::new("def")).unwrap();
         assert_eq!(
-            secrets.get("stt.deepgram").unwrap(),
+            secrets.get("audio.deepgram").unwrap(),
             Some(ApiKey::new("def"))
         );
-        assert_eq!(secrets.get("stt.other").unwrap(), None);
+        assert_eq!(secrets.get("audio.other").unwrap(), None);
     }
 
     #[test]
     fn an_empty_key_deletes_and_deleting_a_missing_one_succeeds() {
         let secrets = MemorySecrets::default();
-        secrets.set("stt.deepgram", &ApiKey::new("abc")).unwrap();
-        secrets.set("stt.deepgram", &ApiKey::new("")).unwrap();
-        assert_eq!(secrets.get("stt.deepgram").unwrap(), None);
-        secrets.set("stt.deepgram", &ApiKey::new("")).unwrap();
+        secrets.set("audio.deepgram", &ApiKey::new("abc")).unwrap();
+        secrets.set("audio.deepgram", &ApiKey::new("")).unwrap();
+        assert_eq!(secrets.get("audio.deepgram").unwrap(), None);
+        secrets.set("audio.deepgram", &ApiKey::new("")).unwrap();
     }
 
     #[test]

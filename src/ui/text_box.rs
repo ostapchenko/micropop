@@ -16,7 +16,7 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString}
 use super::keys::EditCommand;
 use super::rich_text::rich;
 use super::shade;
-use crate::conversation::Cursor;
+use crate::prompting::Cursor;
 
 const FONT_SIZE: f64 = 15.0;
 const PLACEHOLDER_SHADE: f64 = 0.5;

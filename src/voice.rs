@@ -19,7 +19,7 @@ use crate::translation::Side;
 pub enum Passage {
     /// The text of a finished dictation.
     Dictation,
-    /// The message at this place of a conversation.
+    /// The message at this place of a prompt's.
     Message(usize),
     /// One side of a translation.
     Translation(Side),

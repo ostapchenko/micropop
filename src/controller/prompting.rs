@@ -1,4 +1,4 @@
-//! Runs the conversation in the pop-up.
+//! Runs the prompt in the pop-up.
 
 use std::time::{Instant, SystemTime};
 
@@ -6,14 +6,14 @@ use super::audio::{Microphone, listening};
 use super::inserting::Leaving;
 use super::selection::Opening;
 use super::{Controller, Open, Platform, Popup, Session, Work, failure_notice};
-use crate::conversation::{Conversation, Effect, Event, Voice};
 use crate::notice::NoticeAction;
+use crate::prompting::{Effect, Event, Prompting, Voice};
 use crate::prompts::Prompt;
 use crate::services::Failure;
-use crate::store::{ConversationEntry, Record, SaveKind, StoreError, epoch_ms};
+use crate::store::{PromptingEntry, Record, SaveKind, StoreError, epoch_ms};
 use crate::text::{Message, TextEvent};
 use crate::translation;
-use crate::ui::conversation_popup::Scene;
+use crate::ui::prompting_popup::Scene;
 use crate::voice::Passage;
 
 /// What the AI is told about how to write. No service has a setting for this.
@@ -24,22 +24,22 @@ const FORMAT: &str = "Unless you are told above to write plain text, format your
 /// What unsent text belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum DraftKey {
-    /// The next new conversation with the prompt of this ID.
+    /// The next time the prompt of this ID opens.
     Prompt(String),
-    /// The conversation started at this moment.
-    Conversation(i64),
+    /// The entry started at this moment.
+    Prompting(i64),
 }
 
-/// A conversation with what the app keeps about it.
+/// A prompt in use with what the app keeps about it.
 pub(super) struct Talk {
-    conversation: Conversation,
-    entry: ConversationEntry,
+    prompting: Prompting,
+    entry: PromptingEntry,
     /// What is saved, apart from the messages.
     record: Record,
 }
 
 impl Talk {
-    fn new(entry: ConversationEntry, record: Record, draft: String) -> Self {
+    fn new(entry: PromptingEntry, record: Record, draft: String) -> Self {
         let (messages, record) = (
             record.messages,
             Record {
@@ -48,33 +48,33 @@ impl Talk {
             },
         );
         Self {
-            conversation: Conversation::new(messages, draft),
+            prompting: Prompting::new(messages, draft),
             entry,
             record,
         }
     }
 
     pub(super) fn is_listening(&self) -> bool {
-        self.conversation.voice() == Voice::Listening
+        self.prompting.voice() == Voice::Listening
     }
 
     pub(super) fn is_finishing(&self) -> bool {
-        self.conversation.voice() == Voice::Finishing
+        self.prompting.voice() == Voice::Finishing
     }
 
     /// Whether nothing would be lost if it closed.
     pub(super) fn is_empty(&self) -> bool {
-        self.conversation.voice() == Voice::Off && self.has_no_words()
+        self.prompting.voice() == Voice::Off && self.has_no_words()
     }
 
     /// Whether nothing has been said or written in it so far.
     pub(super) fn has_no_words(&self) -> bool {
-        self.conversation.messages().is_empty() && self.conversation.draft().trim().is_empty()
+        self.prompting.messages().is_empty() && self.prompting.draft().trim().is_empty()
     }
 
     /// The text of the message at this place.
     pub(super) fn message(&self, place: usize) -> Option<&str> {
-        let message = self.conversation.messages().get(place)?;
+        let message = self.prompting.messages().get(place)?;
         Some(&message.text)
     }
 
@@ -82,69 +82,69 @@ impl Talk {
     pub(super) fn scene<S>(&self, microphone: &Microphone<S>) -> Scene<'_> {
         Scene {
             title: &self.record.title,
-            conversation: &self.conversation,
-            listening: listening(self.conversation.voice(), microphone),
+            prompting: &self.prompting,
+            listening: listening(self.prompting.voice(), microphone),
         }
     }
 
     fn draft_key(&self) -> DraftKey {
-        if self.conversation.messages().is_empty() {
+        if self.prompting.messages().is_empty() {
             DraftKey::Prompt(self.record.prompt.clone())
         } else {
-            DraftKey::Conversation(self.record.created_ms)
+            DraftKey::Prompting(self.record.created_ms)
         }
     }
 }
 
 impl<P: Platform> Controller<P> {
-    /// Opens a conversation with the prompt at this place of the owner's list.
-    pub(crate) fn start_listed_conversation(&mut self, place: usize, now: Instant) {
+    /// Opens the prompt at this place of the owner's list.
+    pub(crate) fn start_listed_prompt(&mut self, place: usize, now: Instant) {
         let prompts = self.settings.current().map(|settings| &settings.prompts);
         if let Some(prompt) = prompts.and_then(|prompts| prompts.get(place)).cloned() {
-            self.start_conversation(&prompt, None, now);
+            self.start_prompt(&prompt, None, now);
         }
     }
 
-    /// Opens a conversation with the prompt of this ID, and with what is selected, if wanted.
+    /// Opens the prompt of this ID, with what is selected, if wanted.
     pub(crate) fn prompt_pressed(&mut self, id: &str, now: Instant) {
         let wanted = self
             .settings
             .current()
-            .is_some_and(|settings| settings.conversation_takes_selection);
+            .is_some_and(|settings| settings.prompts_take_selection);
         if wanted && !self.talks_about(id) {
-            self.open_with_selection(Opening::Conversation(id.into()), now);
+            self.open_with_selection(Opening::Prompting(id.into()), now);
         } else {
-            self.converse_about(id, None, now);
+            self.start_prompt_of(id, None, now);
         }
     }
 
-    /// Whether a conversation with the prompt of this ID is open.
+    /// Whether the prompt of this ID is open.
     fn talks_about(&self, id: &str) -> bool {
         matches!(
             &self.open,
-            Some(Open { work: Work::Conversation(talk), .. }) if talk.record.prompt == id
+            Some(Open { work: Work::Prompting(talk), .. }) if talk.record.prompt == id
         )
     }
 
-    /// Opens a conversation with the prompt of this ID and this text in its box.
-    pub(super) fn converse_about(&mut self, id: &str, text: Option<String>, now: Instant) {
+    /// Opens the prompt of this ID with this text in its box.
+    pub(super) fn start_prompt_of(&mut self, id: &str, text: Option<String>, now: Instant) {
         let prompts = self.settings.current().map(|settings| &settings.prompts);
         let prompt = prompts.and_then(|prompts| prompts.iter().find(|prompt| prompt.id == id));
         if let Some(prompt) = prompt.cloned() {
-            self.start_conversation(&prompt, text, now);
+            self.start_prompt(&prompt, text, now);
         }
     }
 
-    /// Opens a new conversation, or returns to the open one with the same prompt.
-    fn start_conversation(&mut self, prompt: &Prompt, text: Option<String>, now: Instant) {
+    /// Opens a prompt anew, or returns to it if it is open.
+    fn start_prompt(&mut self, prompt: &Prompt, text: Option<String>, now: Instant) {
         if let Some(Open {
-            work: Work::Conversation(talk),
+            work: Work::Prompting(talk),
             leaving: Leaving::No | Leaving::WhenEnterIsUp,
             ..
         }) = &self.open
             && talk.record.prompt == prompt.id
         {
-            return self.platform.focus(Popup::Conversation);
+            return self.platform.focus(Popup::Prompting);
         }
         if self.make_room(now) {
             let started = epoch_ms(SystemTime::now());
@@ -156,12 +156,12 @@ impl<P: Platform> Controller<P> {
                 instructions: prompt.instructions.clone(),
                 messages: Vec::new(),
             };
-            self.open_conversation(ConversationEntry::default(), record, text);
+            self.open_prompting(PromptingEntry::default(), record, text);
         }
     }
 
-    /// Goes on with a conversation from History.
-    pub(crate) fn conversation_loaded(
+    /// Goes on with a prompt from History.
+    pub(crate) fn prompting_loaded(
         &mut self,
         id: i64,
         loaded: Result<Option<Record>, StoreError>,
@@ -172,25 +172,24 @@ impl<P: Platform> Controller<P> {
             // Deleted meanwhile, which the refreshed list shows.
             Ok(None) => return self.refresh_history(),
             Err(error) => {
-                return self
-                    .report_history(&format!("The conversation could not be read: {error}"));
+                return self.report_history(&format!("The entry could not be read: {error}"));
             }
         };
         if let Some(Open {
-            work: Work::Conversation(talk),
+            work: Work::Prompting(talk),
             leaving: Leaving::No | Leaving::WhenEnterIsUp,
             ..
         }) = &self.open
             && talk.record.created_ms == record.created_ms
         {
-            return self.platform.focus(Popup::Conversation);
+            return self.platform.focus(Popup::Prompting);
         }
         if self.make_room(now) {
-            self.open_conversation(ConversationEntry::saved(id), record, None);
+            self.open_prompting(PromptingEntry::saved(id), record, None);
         }
     }
 
-    /// Closes the open pop-up for a conversation. Returns whether that was possible: a live
+    /// Closes the open pop-up for another. Returns whether that was possible: a live
     /// dictation is brought forward instead, and typing goes on undisturbed.
     pub(super) fn make_room(&mut self, now: Instant) -> bool {
         let Some(open) = &self.open else { return true };
@@ -203,44 +202,39 @@ impl<P: Platform> Controller<P> {
                 return false;
             }
             Work::Dictation { .. } => self.popup_event(crate::dictation::Event::Escape, now),
-            Work::Conversation(_) | Work::Translation(_) => self.dismiss(now),
+            Work::Prompting(_) | Work::Translation(_) => self.dismiss(now),
         }
         self.open.is_none()
     }
 
-    fn open_conversation(
-        &mut self,
-        entry: ConversationEntry,
-        record: Record,
-        text: Option<String>,
-    ) {
+    fn open_prompting(&mut self, entry: PromptingEntry, record: Record, text: Option<String>) {
         let mut talk = Talk::new(entry, record, String::new());
         let draft = self.drafts.remove(&talk.draft_key());
         // The text comes after what was left unsent.
         let parts: Vec<String> = draft.into_iter().chain(text).collect();
         if !parts.is_empty() {
             let draft = parts.join("\n\n");
-            let messages = talk.conversation.messages().to_vec();
-            talk.conversation = Conversation::new(messages, draft);
+            let messages = talk.prompting.messages().to_vec();
+            talk.prompting = Prompting::new(messages, draft);
         }
         let session = self.next_session();
-        self.open = Some(Open::new(session, Work::Conversation(Box::new(talk))));
+        self.open = Some(Open::new(session, Work::Prompting(Box::new(talk))));
         self.render();
-        self.platform.show(Popup::Conversation);
+        self.platform.show(Popup::Prompting);
     }
 
-    /// Saves and closes an open conversation or translation.
+    /// Saves and closes an open prompt or translation.
     pub(super) fn dismiss(&mut self, now: Instant) {
-        self.converse(Event::Dismiss, now);
+        self.prompt(Event::Dismiss, now);
         self.translate(translation::Event::Dismiss, now);
     }
 
-    /// Whether the dictation shortcut is for the open conversation or translation: while it has
+    /// Whether the dictation shortcut is for the open prompt or translation: while it has
     /// the keyboard, or has the microphone on.
     pub(super) fn toggles_microphone(&mut self) -> bool {
         match &self.open {
             Some(Open {
-                work: work @ (Work::Conversation(_) | Work::Translation(_)),
+                work: work @ (Work::Prompting(_) | Work::Translation(_)),
                 leaving: Leaving::No,
                 ..
             }) => work.is_live() || self.platform.has_keyboard(work.popup()),
@@ -251,12 +245,12 @@ impl<P: Platform> Controller<P> {
     pub(super) fn toggle_microphone(&mut self, now: Instant) {
         let Some(open) = &self.open else { return };
         let cursor = self.platform.cursor(open.work.popup());
-        self.converse(Event::Microphone(cursor.clone()), now);
+        self.prompt(Event::Microphone(cursor.clone()), now);
         self.translate(translation::Event::Microphone(cursor), now);
     }
 
-    /// Takes in what the owner did in the conversation pop-up.
-    pub(crate) fn conversation_event(&mut self, event: Event, now: Instant) {
+    /// Takes in what the owner did in the prompt pop-up.
+    pub(crate) fn prompting_event(&mut self, event: Event, now: Instant) {
         let Some(open) = &self.open else { return };
         let wanted = match open.leaving {
             Leaving::No => true,
@@ -265,14 +259,14 @@ impl<P: Platform> Controller<P> {
             Leaving::Hidden { .. } | Leaving::Typing { .. } => false,
         };
         if wanted {
-            self.converse(event, now);
+            self.prompt(event, now);
         }
     }
 
-    /// Tells the open conversation, if there is one.
-    pub(super) fn converse(&mut self, event: Event, now: Instant) {
+    /// Tells the open prompt, if there is one.
+    pub(super) fn prompt(&mut self, event: Event, now: Instant) {
         let Some(talk) = self.talk() else { return };
-        for effect in talk.conversation.handle(event, now) {
+        for effect in talk.prompting.handle(event, now) {
             self.carry_out_talk(effect, now);
         }
         self.stop_outdated_reading();
@@ -286,7 +280,7 @@ impl<P: Platform> Controller<P> {
     fn talk(&mut self) -> Option<&mut Talk> {
         match &mut self.open {
             Some(Open {
-                work: Work::Conversation(talk),
+                work: Work::Prompting(talk),
                 ..
             }) => Some(talk),
             Some(_) | None => None,
@@ -313,7 +307,7 @@ impl<P: Platform> Controller<P> {
             Effect::Insert(text) => self.insert(text, now),
             Effect::Close => {
                 if let Some(talk) = self.talk() {
-                    let (key, draft) = (talk.draft_key(), talk.conversation.draft().to_owned());
+                    let (key, draft) = (talk.draft_key(), talk.prompting.draft().to_owned());
                     if !draft.trim().is_empty() {
                         self.drafts.insert(key, draft);
                     }
@@ -326,7 +320,7 @@ impl<P: Platform> Controller<P> {
     fn save_talk(&mut self, kind: SaveKind) {
         // Not through `talk`, as the platform is needed at the same time.
         let Some(Open {
-            work: Work::Conversation(talk),
+            work: Work::Prompting(talk),
             ..
         }) = &mut self.open
         else {
@@ -336,10 +330,10 @@ impl<P: Platform> Controller<P> {
             talk.record.active_ms = epoch_ms(SystemTime::now());
         }
         let record = Record {
-            messages: talk.conversation.messages().to_vec(),
+            messages: talk.prompting.messages().to_vec(),
             ..talk.record.clone()
         };
-        self.platform.save_conversation(&talk.entry, record, kind);
+        self.platform.save_prompting(&talk.entry, record, kind);
     }
 
     /// Takes in what a service reports about an answer.
@@ -362,14 +356,14 @@ impl<P: Platform> Controller<P> {
 
     /// Hands what was written to the work the pop-up is open for.
     fn pass_on_text(&mut self, event: TextEvent, now: Instant) {
-        self.converse(Event::Text(event.clone()), now);
+        self.prompt(Event::Text(event.clone()), now);
         self.translate(translation::Event::Text(event), now);
     }
 
     fn ask(&mut self, messages: Vec<Message>, now: Instant) {
         let session = self.next_session();
         let Some(open) = &mut self.open else { return };
-        let Work::Conversation(talk) = &open.work else {
+        let Work::Prompting(talk) = &open.work else {
             return;
         };
         open.notice = None;
@@ -379,7 +373,7 @@ impl<P: Platform> Controller<P> {
             self.settings.current(),
             self.settings
                 .current()
-                .and_then(|settings| settings.conversation_model.as_ref()),
+                .and_then(|settings| settings.prompts_model.as_ref()),
             format!("{}\n\n{FORMAT}", talk.record.instructions)
                 .trim_start()
                 .to_owned(),
@@ -411,15 +405,15 @@ mod tests {
     use super::*;
     use crate::clipboard::CopyError;
 
+    use crate::config::behavior::PURGE_INTERVAL;
     use crate::controller::Timer;
-    use crate::controller::history::PURGE_INTERVAL;
 
     use crate::controller::inserting::SWITCH_LIMIT;
 
-    use crate::conversation::Cursor;
-    use crate::conversation::{Event, Selected};
     use crate::dictation::Status;
     use crate::history_model::Action;
+    use crate::prompting::Cursor;
+    use crate::prompting::{Event, Selected};
 
     use crate::notice::Notice;
     use crate::secrets::ApiKey;
@@ -432,11 +426,11 @@ mod tests {
 
     use crate::speech::core::SpeechEvent;
 
-    use crate::store::EntryId;
+    use crate::store::{EntryId, Kind};
     use crate::text::Request;
     use crate::text::Role;
 
-    use crate::ui::conversation_popup::Listening;
+    use crate::ui::prompting_popup::Listening;
 
     use std::time::Duration;
 
@@ -460,7 +454,7 @@ mod tests {
             self.controller.selection_read(session, text, self.now);
         }
 
-        /// An open conversation with this prompt, and nothing recorded in the log.
+        /// This prompt, open, and nothing recorded in the log.
         pub(in crate::controller) fn talking(id: &str) -> Self {
             let mut rig = Self::idle();
             rig.press(id);
@@ -468,7 +462,7 @@ mod tests {
             rig
         }
 
-        /// A conversation whose question has been answered.
+        /// A prompt whose question has been answered.
         pub(in crate::controller) fn answered() -> Self {
             let mut rig = Self::talking("refine");
             rig.ask("question");
@@ -479,7 +473,7 @@ mod tests {
         }
 
         pub(in crate::controller) fn on(&mut self, event: Event) {
-            self.controller.conversation_event(event, self.now);
+            self.controller.prompting_event(event, self.now);
         }
 
         /// Types and sends this.
@@ -516,12 +510,17 @@ mod tests {
             self.controller.speech_event(session, event, self.now);
         }
 
-        fn saved(&self) -> Vec<(i64, String)> {
-            let page = self.controller.platform.store.conversations(0).unwrap();
+        fn saved(&mut self) -> Vec<(i64, String)> {
+            let page = self
+                .controller
+                .platform
+                .store
+                .page(Some(Kind::Prompt), 0)
+                .unwrap();
             let entries = page.entries.into_iter();
             entries
                 .filter_map(|entry| match entry.id {
-                    EntryId::Conversation(id) => Some((id, entry.text)),
+                    EntryId::Prompting(id) => Some((id, entry.text)),
                     EntryId::Dictation(_) | EntryId::Translation(_) => None,
                 })
                 .collect()
@@ -555,46 +554,40 @@ mod tests {
     // Opening
 
     #[test]
-    fn a_prompt_s_shortcut_opens_an_empty_conversation() {
+    fn a_prompt_s_shortcut_opens_it_empty() {
         let mut rig = Rig::idle();
         rig.press("question");
         assert_eq!(rig.calls(), [Call::ReadSelection, Call::Render, Call::Show]);
-        assert_eq!(rig.controller.platform.popup, Some(Popup::Conversation));
+        assert_eq!(rig.controller.platform.popup, Some(Popup::Prompting));
         let scene = rig.scene();
         assert_eq!(scene.title, "Quick question");
         assert_eq!(scene.messages, []);
     }
 
     #[test]
-    fn a_prompt_s_shortcut_only_brings_its_conversation_back_from_behind_another_app() {
+    fn the_shortcut_of_an_open_prompt_only_gives_it_the_keyboard() {
         let mut asked = Rig::talking("refine");
         asked.ask("question");
         let mut listening = Rig::talking("refine");
         listening.on(Event::Microphone(Cursor::default()));
         for mut rig in [Rig::talking("refine"), Rig::answered(), asked, listening] {
-            rig.calls();
-            rig.controller.platform.chat_focused = false;
-            rig.controller.prompt_pressed("refine", rig.now);
-            assert_eq!(rig.calls(), [Call::Focus]);
+            for focused in [true, false] {
+                rig.calls();
+                rig.controller.platform.chat_focused = focused;
+                rig.controller.prompt_pressed("refine", rig.now);
+                assert_eq!(rig.calls(), [Call::Focus], "and nothing else happens");
+            }
         }
     }
 
     #[test]
-    fn the_same_prompt_again_returns_to_the_conversation() {
-        let mut rig = Rig::answered();
-        rig.press("refine");
-        assert_eq!(rig.calls(), [Call::Focus]);
-        assert_eq!(rig.scene().messages.len(), 2);
-    }
-
-    #[test]
-    fn another_prompt_saves_and_replaces_the_conversation() {
+    fn another_prompt_saves_and_replaces_the_open_one() {
         let mut rig = Rig::talking("refine");
         rig.ask("question");
         rig.text(TextEvent::Piece("half".into()));
         let old = rig.answer_session();
 
-        rig.controller.start_listed_conversation(1, rig.now);
+        rig.controller.start_listed_prompt(1, rig.now);
 
         assert!(rig.controller.platform.sent[0].try_recv().is_err());
         assert_eq!(rig.scene().title, "Quick question");
@@ -617,7 +610,7 @@ mod tests {
         let mut rig = Rig::finished("words");
         rig.press("refine");
         assert_eq!(rig.scene().title, "Refine message");
-        assert_eq!(rig.controller.platform.popup, Some(Popup::Conversation));
+        assert_eq!(rig.controller.platform.popup, Some(Popup::Prompting));
     }
 
     #[test]
@@ -641,11 +634,11 @@ mod tests {
     // Answers
 
     #[test]
-    fn enter_sends_the_instructions_and_the_conversation_with_the_saved_key() {
+    fn enter_sends_the_instructions_and_the_messages_with_the_saved_key() {
         let mut rig = Rig::talking("refine");
         rig.on(Event::DraftEdited("question".into()));
         rig.on(ENTER);
-        assert!(rig.calls().contains(&Call::ReadKey("chat.claude".into())));
+        assert!(rig.calls().contains(&Call::ReadKey("text.claude".into())));
         assert_eq!(rig.saved().len(), 1, "saved before it is sent");
 
         rig.chat_key();
@@ -655,7 +648,7 @@ mod tests {
             panic!("expected one request");
         };
         assert_eq!(key.as_str(), ANSWER_KEY);
-        assert_eq!(request.model, "claude-opus-5-6");
+        assert_eq!(request.model, crate::config::ai::CLAUDE_MODEL);
         assert!(request.instructions.starts_with("Improve the clarity"));
         assert!(request.instructions.ends_with(FORMAT));
         assert_eq!(request.messages.len(), 1);
@@ -709,7 +702,7 @@ mod tests {
         let notice = rig.scene().notice;
         assert!(format!("{notice:?}").contains("No model is chosen for Ollama"));
 
-        // Put right in Settings, the same conversation goes on, without a key.
+        // Put right in Settings, the same prompt goes on, without a key.
         let model = SettingsAction::Text(TextAction::SetModel("gemma4".into()));
         rig.controller.settings_action(model);
         rig.calls();
@@ -784,14 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn an_insert_that_fails_brings_the_conversation_back() {
+    fn an_insert_that_fails_brings_the_prompt_back() {
         let mut rig = Rig::answered();
         rig.on(ENTER);
         rig.controller.platform.active = true;
         rig.pass(SWITCH_LIMIT);
         rig.timer(Timer::Insert);
         assert!(rig.calls().contains(&Call::BringBack));
-        assert_eq!(rig.controller.platform.popup, Some(Popup::Conversation));
+        assert_eq!(rig.controller.platform.popup, Some(Popup::Prompting));
         assert_eq!(rig.scene().messages.len(), 2);
         assert!(rig.scene().notice.is_some());
     }
@@ -812,7 +805,7 @@ mod tests {
     // Microphone
 
     #[test]
-    fn the_dictation_shortcut_is_the_microphone_button_of_a_focused_conversation() {
+    fn the_dictation_shortcut_is_the_microphone_button_of_a_focused_prompt() {
         let mut rig = Rig::talking("refine");
         rig.controller.platform.cursor.before = "Hi".into();
         rig.press_shortcut();
@@ -835,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn dictating_into_another_app_closes_the_conversation_and_keeps_its_text() {
+    fn dictating_into_another_app_closes_the_prompt_and_keeps_its_text() {
         let mut rig = Rig::answered();
         rig.on(Event::DraftEdited("unsent".into()));
         rig.controller.platform.chat_focused = false;
@@ -844,8 +837,8 @@ mod tests {
 
         rig.popup(crate::dictation::Event::Escape);
         let id = rig.saved()[0].0;
-        let record = rig.controller.platform.store.conversation(id);
-        rig.controller.conversation_loaded(id, record, rig.now);
+        let record = rig.controller.platform.store.prompting(id);
+        rig.controller.prompting_loaded(id, record, rig.now);
         assert_eq!(rig.scene().draft, "unsent");
         assert_eq!(rig.scene().messages.len(), 2);
     }
@@ -877,7 +870,7 @@ mod tests {
     }
 
     #[test]
-    fn locking_the_mac_stops_the_microphone_and_keeps_the_conversation() {
+    fn locking_the_mac_stops_the_microphone_and_keeps_the_prompt() {
         let mut rig = Rig::talking("refine");
         rig.press_shortcut();
         rig.key();
@@ -914,13 +907,13 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_from_history_goes_on_where_it_was() {
+    fn a_prompt_from_history_goes_on_where_it_was() {
         let mut rig = Rig::answered();
         rig.on(Event::Escape);
         let id = rig.saved()[0].0;
-        let record = || Rig::answered().controller.platform.store.conversation(1);
+        let record = || Rig::answered().controller.platform.store.prompting(1);
 
-        rig.controller.conversation_loaded(id, record(), rig.now);
+        rig.controller.prompting_loaded(id, record(), rig.now);
         rig.ask("more");
 
         let (_, request) = requests(&rig.calls()).remove(0);
@@ -935,11 +928,11 @@ mod tests {
         rig.controller.open_history(rig.now);
         rig.calls();
         rig.controller
-            .history_action(Action::Open(EntryId::Conversation(1)));
+            .history_action(Action::Open(EntryId::Prompting(1)));
         rig.controller
-            .history_action(Action::Delete(EntryId::Conversation(1)));
+            .history_action(Action::Delete(EntryId::Prompting(1)));
         assert_eq!(rig.saved().len(), 1, "nothing is listed yet");
-        assert!(!rig.calls().contains(&Call::LoadConversation(1)));
+        assert!(!rig.calls().contains(&Call::LoadPrompting(1)));
     }
 
     #[test]
@@ -949,37 +942,37 @@ mod tests {
         let day = Duration::from_hours(24);
         let old = epoch_ms(SystemTime::now() - 7 * day - Duration::from_mins(1));
         let store = &mut rig.controller.platform.store;
-        let mut record = store.conversation(1).unwrap().unwrap();
+        let mut record = store.prompting(1).unwrap().unwrap();
         record.active_ms = old;
-        ConversationEntry::default()
+        PromptingEntry::default()
             .save(store, &record, SaveKind::Sent)
             .unwrap();
         let dictation = store.create_dictation(old, "old").unwrap();
         store
             .update_dictation(dictation, "old", Status::Completed)
             .unwrap();
-        let entries = |rig: &Rig| {
-            let store = &rig.controller.platform.store;
-            store.everything(0).unwrap().entries.len()
+        let entries = |rig: &mut Rig| {
+            let store = &mut rig.controller.platform.store;
+            store.page(None, 0).unwrap().entries.len()
         };
 
         rig.controller.timer(Session(0), Timer::Purge, rig.now);
-        assert_eq!(entries(&rig), 3, "forever");
+        assert_eq!(entries(&mut rig), 3, "forever");
 
         let general = |action| SettingsAction::General(action);
         rig.controller
             .settings_action(general(GeneralAction::Keep(Some(7))));
-        assert_eq!(entries(&rig), 3, "only asked so far");
+        assert_eq!(entries(&mut rig), 3, "only asked so far");
         rig.controller
             .settings_action(general(GeneralAction::ConfirmKeep));
-        assert_eq!(entries(&rig), 1, "at once");
+        assert_eq!(entries(&mut rig), 1, "at once");
 
         let store = &mut rig.controller.platform.store;
-        ConversationEntry::default()
+        PromptingEntry::default()
             .save(store, &record, SaveKind::Sent)
             .unwrap();
         rig.controller.timer(Session(0), Timer::Purge, rig.now);
-        assert_eq!(entries(&rig), 1);
+        assert_eq!(entries(&mut rig), 1);
         assert_eq!(
             rig.calls().last(),
             Some(&Call::After(PURGE_INTERVAL, Timer::Purge))
@@ -987,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_settings_closes_only_an_empty_conversation() {
+    fn opening_settings_closes_only_an_empty_prompt() {
         let mut rig = Rig::talking("refine");
         rig.controller.open_settings(rig.now);
         assert!(!rig.is_open());
@@ -999,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_settings_turns_the_microphone_of_a_conversation_off() {
+    fn opening_settings_turns_the_microphone_of_a_prompt_off() {
         for words in [false, true] {
             let mut rig = if words {
                 Rig::answered()

@@ -9,18 +9,19 @@ use super::form::{Card, entry, hint, label, notice, page, row, section, title};
 use super::permission_row::PermissionRow;
 use super::switch::Switch;
 use crate::settings_model::{
-    Action, GeneralAction, KEEP_CHOICES, LoginAction, Permission, SettingsModel,
+    Action, GeneralAction, KEEP_CHOICES, LoginAction, Permission, SettingsModel, THEMES,
 };
 use crate::ui::notice::NoticeView;
 use crate::ui::settings_controls::{ActionButton, PopUp, Send};
 use crate::ui::{line, name};
 
-/// The controls for opening Micropop, for its sounds and permissions, and for how long History is kept.
+/// The controls for opening Micropop, for its looks, sounds and permissions, and for how long History is kept.
 pub(super) struct GeneralPage {
     view: Retained<NSStackView>,
     login: Switch,
     login_notice: NoticeView,
     system_settings: ActionButton,
+    theme: PopUp,
     sounds: Switch,
     permissions: [PermissionRow; 2],
     keep: PopUp,
@@ -41,6 +42,8 @@ impl GeneralPage {
         let sounds = Switch::new(mtm, send, "Play sounds", |on| {
             Action::General(GeneralAction::PlaySounds(on))
         });
+        let theme = PopUp::choice(mtm, send);
+        name(theme.view(), "Theme");
         let keep = PopUp::choice(mtm, send);
         name(keep.view(), "Keep history");
         let question = notice(mtm);
@@ -72,22 +75,14 @@ impl GeneralPage {
                 ),
             ],
         );
-        let permissions = [
-            PermissionRow::new(
+        let looks = Card::new(
+            mtm,
+            &[&row(
                 mtm,
-                send,
-                Permission::Microphone,
-                "Microphone",
-                "Lets Micropop hear you, only while it listens.",
-            ),
-            PermissionRow::new(
-                mtm,
-                send,
-                Permission::Accessibility,
-                "Accessibility",
-                "Lets Micropop type text into the app you came from.",
-            ),
-        ];
+                &[&entry(mtm, &label(mtm, "Theme"), &[theme.view()])],
+            )],
+        );
+        let permissions = permission_rows(mtm, send);
         let allowed = Card::new(mtm, &permissions.each_ref().map(PermissionRow::view));
         let history = Card::new(
             mtm,
@@ -99,8 +94,8 @@ impl GeneralPage {
                     &answers,
                     &hint(
                         mtm,
-                        "Applies to dictations, conversations and translations. Older ones are \
-                         deleted; a conversation's time starts again with each message.",
+                        "Applies to dictations, prompts and translations. Older ones are \
+                         deleted; a prompt's time starts again with each message.",
                     ),
                 ],
             )],
@@ -110,6 +105,7 @@ impl GeneralPage {
             &[
                 &title(mtm, "General"),
                 &section(mtm, "", opening.view(), ""),
+                &section(mtm, "Appearance", looks.view(), ""),
                 &section(mtm, "Permissions", allowed.view(), ""),
                 &section(mtm, "History", history.view(), ""),
             ],
@@ -119,6 +115,7 @@ impl GeneralPage {
             login,
             login_notice,
             system_settings,
+            theme,
             sounds,
             permissions,
             keep,
@@ -128,6 +125,25 @@ impl GeneralPage {
             answers,
         }
     }
+}
+
+fn permission_rows(mtm: MainThreadMarker, send: &Send) -> [PermissionRow; 2] {
+    [
+        PermissionRow::new(
+            mtm,
+            send,
+            Permission::Microphone,
+            "Microphone",
+            "Lets Micropop hear you, only while it listens.",
+        ),
+        PermissionRow::new(
+            mtm,
+            send,
+            Permission::Accessibility,
+            "Accessibility",
+            "Lets Micropop type text into the app you came from.",
+        ),
+    ]
 }
 
 impl Page for GeneralPage {
@@ -149,6 +165,14 @@ impl Page for GeneralPage {
 
         let general = model.general();
         let can_change = model.can_change();
+        self.theme.set(
+            THEMES
+                .iter()
+                .map(|(theme, title)| (*title, Action::General(GeneralAction::Theme(*theme))))
+                .collect(),
+        );
+        self.theme.select(general.theme);
+        self.theme.view().setEnabled(can_change);
         self.sounds.set(general.plays_sounds, can_change);
         self.keep.set(
             KEEP_CHOICES

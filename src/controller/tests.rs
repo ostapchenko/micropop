@@ -2,6 +2,7 @@
 
 use crate::audio::AudioService;
 use crate::clipboard::CopyError;
+use crate::config::behavior::TYPE_DELAY;
 use crate::controller::Controller;
 use crate::controller::Popup;
 use crate::controller::Session;
@@ -10,7 +11,6 @@ use crate::controller::TICK;
 use crate::controller::Timer;
 use crate::controller::inserting::ENTER_CHECK;
 use crate::controller::inserting::FOCUS_DELAY;
-use crate::controller::inserting::TYPE_DELAY;
 use crate::controller::platform::Archive;
 use crate::controller::platform::Asking;
 use crate::controller::platform::GlobalShortcuts;
@@ -20,7 +20,6 @@ use crate::controller::platform::Popups;
 use crate::controller::platform::Preferences;
 use crate::controller::platform::Speech;
 use crate::controller::platform::Typing;
-use crate::conversation::Cursor;
 use crate::dictation::Event;
 use crate::dictation::State;
 use crate::dictation::Status;
@@ -31,6 +30,7 @@ use crate::microphones::Device;
 use crate::microphones::Devices;
 use crate::notice::Notice;
 use crate::notice::NoticeAction;
+use crate::prompting::Cursor;
 use crate::prompts::Prompt;
 use crate::secrets::ApiKey;
 use crate::secrets::SecretError;
@@ -38,17 +38,17 @@ use crate::services::Failure;
 use crate::services::FailureKind;
 use crate::services::Switcher;
 use crate::settings::OptionValues;
-use crate::settings::Settings;
-use crate::settings_model::Permission;
+use crate::settings::{Settings, Theme};
 use crate::settings_model::SettingsModel;
 use crate::settings_model::Test;
 use crate::settings_model::TestedKey;
+use crate::settings_model::{Action, GeneralAction, Permission};
 use crate::shortcuts;
 use crate::shortcuts::ShortcutError;
 use crate::speech::core::SpeechEvent;
 use crate::speech::microphone::MicAccess;
-use crate::store::ConversationEntry;
 use crate::store::DictationEntry;
+use crate::store::PromptingEntry;
 use crate::store::Record;
 use crate::store::SaveKind;
 use crate::store::StoreError;
@@ -58,8 +58,8 @@ use crate::text::TextService;
 use crate::typing::Readiness;
 use crate::typing::RunningApp;
 use crate::typing::TypingError;
-use crate::ui::conversation_popup::Scene;
 use crate::ui::dictation_popup::Stage;
+use crate::ui::prompting_popup::Scene;
 use crate::ui::translation_popup::Scene as TranslationScene;
 use global_hotkey::hotkey::HotKey;
 use std::cell::RefCell;
@@ -75,9 +75,9 @@ use tempfile::TempDir;
 use super::*;
 use crate::audio;
 use crate::dictation::Next;
-use crate::store::{About, Store, Translated, TranslationEntry};
+use crate::store::{About, Kind, Store, Translated, TranslationEntry};
 use crate::text::{self, Role};
-use crate::ui::conversation_popup;
+use crate::ui::prompting_popup;
 use crate::voice::{Passage, Reading};
 use tokio::sync::oneshot;
 
@@ -115,7 +115,7 @@ pub(super) enum Call {
     LoadModels(String),
     RemoveShortcut(String),
     Send(ApiKey, Request),
-    LoadConversation(i64),
+    LoadPrompting(i64),
     PauseShortcuts,
     ResumeShortcuts,
     Render,
@@ -159,7 +159,7 @@ impl VoiceService for FakeVoice {
     }
 
     fn account(&self) -> Option<String> {
-        (self.0 == "deepgram").then(|| "stt.deepgram".into())
+        (self.0 == "deepgram").then(|| "audio.deepgram".into())
     }
 
     fn speaks(&self, language: &str) -> bool {
@@ -230,12 +230,12 @@ pub(super) struct FakePlatform {
     front_app: Option<RunningApp>,
     /// The pop-up the calls were about last.
     pub(super) popup: Option<Popup>,
-    /// Whether the conversation pop-up has the keyboard.
+    /// Whether the prompt pop-up has the keyboard.
     pub(super) chat_focused: bool,
     pub(super) cursor: Cursor,
     /// What the translation pop-up shows.
     pub(super) desk: Option<DeskShown>,
-    /// What the conversation pop-up shows.
+    /// What the prompt pop-up shows.
     pub(super) scene: Option<SceneShown>,
     /// Tells for each answer asked for whether it still runs.
     pub(super) sent: Vec<oneshot::Receiver<()>>,
@@ -247,6 +247,7 @@ pub(super) struct FakePlatform {
     pub(super) menu: Vec<String>,
     /// What the language menu offers.
     pub(super) languages: Option<Switcher>,
+    pub(super) theme: Theme,
 }
 
 /// A scene without what it borrows.
@@ -255,7 +256,7 @@ pub(super) struct SceneShown {
     pub(super) title: String,
     pub(super) messages: Vec<(Role, String, bool)>,
     pub(super) draft: String,
-    pub(super) listening: conversation_popup::Listening,
+    pub(super) listening: prompting_popup::Listening,
     pub(super) answering: bool,
     pub(super) notice: Option<Notice>,
 }
@@ -275,7 +276,7 @@ impl FakePlatform {
         let folder = tempfile::tempdir().unwrap();
         Self {
             log: Log::default(),
-            store: Store::open(&folder.path().join("history.sqlite")).unwrap(),
+            store: Store::open(&folder.path().join(crate::config::app::DATABASE)).unwrap(),
             loads: Vec::new(),
             _folder: folder,
             access: MicAccess::Allowed,
@@ -302,6 +303,7 @@ impl FakePlatform {
             reading: None,
             menu: Vec::new(),
             languages: None,
+            theme: Theme::default(),
         }
     }
 
@@ -450,18 +452,18 @@ impl Popups for FakePlatform {
         self.log(Call::Render);
     }
 
-    fn render_conversation(&mut self, scene: &Scene<'_>, notice: Option<&Notice>) {
-        let conversation = scene.conversation;
+    fn render_prompting(&mut self, scene: &Scene<'_>, notice: Option<&Notice>) {
+        let prompting = scene.prompting;
         self.scene = Some(SceneShown {
             title: scene.title.into(),
-            messages: conversation
+            messages: prompting
                 .messages()
                 .iter()
                 .map(|one| (one.role, one.text.clone(), one.complete))
                 .collect(),
-            draft: conversation.draft().into(),
+            draft: prompting.draft().into(),
             listening: scene.listening,
-            answering: conversation.is_answering(),
+            answering: prompting.is_answering(),
             notice: notice.cloned(),
         });
         self.log(Call::Render);
@@ -561,6 +563,10 @@ impl Preferences for FakePlatform {
         self.log(Call::StoreSettings(settings));
     }
 
+    fn use_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
     fn show_settings(&mut self, _settings: &SettingsModel) {
         self.log(Call::ShowSettings);
     }
@@ -635,10 +641,10 @@ impl Archive for FakePlatform {
     }
 
     fn note_edit(&mut self, entry: &DictationEntry) {
-        entry.edited(&self.store).unwrap();
+        entry.edited(&mut self.store).unwrap();
     }
 
-    fn save_conversation(&mut self, entry: &ConversationEntry, record: Record, kind: SaveKind) {
+    fn save_prompting(&mut self, entry: &PromptingEntry, record: Record, kind: SaveKind) {
         entry.save(&mut self.store, &record, kind).unwrap();
     }
 
@@ -646,8 +652,8 @@ impl Archive for FakePlatform {
         entry.save(&mut self.store, &translated).unwrap();
     }
 
-    fn load_conversation(&mut self, id: i64) {
-        self.log(Call::LoadConversation(id));
+    fn load_prompting(&mut self, id: i64) {
+        self.log(Call::LoadPrompting(id));
     }
 
     fn purge_history(&mut self, before_ms: i64) {
@@ -878,14 +884,19 @@ impl Rig {
     }
 
     /// History, oldest first.
-    fn history(&self) -> Vec<(String, Status)> {
-        let page = self.controller.platform.store.dictations(0).unwrap();
+    fn history(&mut self) -> Vec<(String, Status)> {
+        let page = self
+            .controller
+            .platform
+            .store
+            .page(Some(Kind::Dictation), 0)
+            .unwrap();
         page.entries
             .into_iter()
             .rev()
             .map(|entry| match entry.about {
                 About::Dictation(status) => (entry.text, status),
-                About::Conversation { .. } | About::Translation { .. } => panic!("not a dictation"),
+                About::Prompting { .. } | About::Translation { .. } => panic!("not a dictation"),
             })
             .collect()
     }
@@ -957,7 +968,7 @@ fn loaded_settings_set_the_shortcut_and_open_the_first_dictation() {
             Call::Render,
             Call::Show,
             tick(),
-            Call::ReadKey("stt.deepgram".into()),
+            Call::ReadKey("audio.deepgram".into()),
         ]
     );
     assert_eq!(rig.notice(), None);
@@ -993,6 +1004,20 @@ fn opening_micropop_starts_no_dictation_if_the_owner_prefers_to_wait() {
     rig.open();
     rig.load(waiting());
     assert!(rig.is_open(), "asked for while loading");
+}
+
+#[test]
+fn the_theme_is_there_from_the_start_and_changes_at_once() {
+    let mut rig = Rig::launched();
+    rig.load(Settings {
+        theme: Theme::Dark,
+        ..Settings::default()
+    });
+    assert_eq!(rig.controller.platform.theme, Theme::Dark);
+    rig.controller.open_settings(rig.now);
+    let light = Action::General(GeneralAction::Theme(Theme::Light));
+    rig.controller.settings_action(light);
+    assert_eq!(rig.controller.platform.theme, Theme::Light);
 }
 
 /// The sounds played, in order.
@@ -1046,19 +1071,19 @@ fn unreadable_settings_give_the_defaults_and_a_warning() {
     rig.calls();
 
     rig.controller
-        .settings_loaded(Err(StoreError::Settings), rig.now);
+        .settings_loaded(Err(StoreError::UnknownVersion), rig.now);
 
     assert!(rig.notice_text().contains("default settings"));
     let calls = rig.calls();
     assert!(matches!(&calls[0], Call::SetShortcut(name, _) if name == "dictation"));
-    assert_eq!(calls.last(), Some(&Call::ReadKey("stt.deepgram".into())));
+    assert_eq!(calls.last(), Some(&Call::ReadKey("audio.deepgram".into())));
 }
 
 #[test]
 fn a_warning_is_shown_in_one_pop_up_only() {
     let mut rig = Rig::launched();
     rig.controller
-        .settings_loaded(Err(StoreError::Settings), rig.now);
+        .settings_loaded(Err(StoreError::UnknownVersion), rig.now);
 
     rig.popup(Event::Escape);
     rig.open();
@@ -1070,7 +1095,7 @@ fn a_warning_is_shown_in_one_pop_up_only() {
 fn a_failure_does_not_hide_a_warning() {
     let mut rig = Rig::launched();
     rig.controller
-        .settings_loaded(Err(StoreError::Settings), rig.now);
+        .settings_loaded(Err(StoreError::UnknownVersion), rig.now);
 
     rig.key_result(Ok(None));
 
@@ -1117,7 +1142,7 @@ fn the_pop_up_is_visible_before_the_microphone_is_opened() {
             Call::Render,
             Call::Show,
             tick(),
-            Call::ReadKey("stt.deepgram".into()),
+            Call::ReadKey("audio.deepgram".into()),
             Call::StartSpeech(OptionValues::new()),
         ]
     );
@@ -1129,7 +1154,7 @@ fn the_options_of_the_service_are_passed_on() {
     let mut settings = Settings::default();
     settings
         .options
-        .insert("stt.deepgram".into(), options.clone());
+        .insert("audio.deepgram".into(), options.clone());
     let mut rig = Rig::launched();
     rig.load(settings);
 
@@ -1222,7 +1247,7 @@ fn listening_starts_whenever_permission_is_given() {
         [
             Call::Focus,
             Call::Render,
-            Call::ReadKey("stt.deepgram".into()),
+            Call::ReadKey("audio.deepgram".into()),
             Call::StartSpeech(OptionValues::new()),
             Call::Render,
         ]
@@ -1995,37 +2020,27 @@ fn shortcut(rig: &mut Rig) {
 }
 
 #[test]
-fn the_shortcut_opens_then_finishes_and_inserts() {
-    let mut rig = Rig::idle();
-    shortcut(&mut rig);
-    assert!(rig.is_open());
-    rig.key();
-    rig.started();
-    rig.say("hello");
-    rig.calls();
+fn the_shortcut_opens_a_dictation_then_finishes_and_inserts_it_from_any_app() {
+    for focused in [true, false] {
+        let mut rig = Rig::idle();
+        shortcut(&mut rig);
+        assert!(rig.is_open());
+        rig.key();
+        rig.started();
+        rig.say("hello");
+        rig.calls();
 
-    shortcut(&mut rig);
-    assert!(rig.calls().contains(&Call::FinishSpeech));
-    rig.speech(SpeechEvent::Finished);
-    rig.insert();
+        rig.controller.platform.chat_focused = focused;
+        shortcut(&mut rig);
+        let calls = rig.calls();
+        assert!(calls.contains(&Call::FinishSpeech) && !calls.contains(&Call::Show));
+        assert_eq!(calls[0] == Call::Focus, !focused);
+        rig.speech(SpeechEvent::Finished);
+        rig.insert();
 
-    assert_eq!(typed(&rig.calls()), "hello");
-    assert!(!rig.is_open());
-}
-
-#[test]
-fn the_shortcut_returns_to_a_listening_dictation_from_another_app_and_finishes_it() {
-    let mut rig = Rig::listening();
-    rig.say("hello");
-    rig.calls();
-    rig.controller.platform.chat_focused = false;
-    shortcut(&mut rig);
-    let calls = rig.calls();
-    assert_eq!(calls[..2], [Call::Focus, Call::FinishSpeech]);
-    assert!(!calls.contains(&Call::Show), "it is not a new one");
-    rig.speech(SpeechEvent::Finished);
-    rig.insert();
-    assert_eq!(typed(&rig.calls()), "hello");
+        assert_eq!(typed(&rig.calls()), "hello");
+        assert!(!rig.is_open());
+    }
 }
 
 #[test]

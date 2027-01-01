@@ -1,10 +1,10 @@
-//! Micropop, a menu bar app for dictation, translation and conversations with AI.
+//! Micropop, a menu bar app for dictation, translation and prompts for AI.
 
 pub mod app;
 pub mod audio;
 pub mod clipboard;
+mod config;
 mod controller;
-pub mod conversation;
 mod deepgram;
 pub mod dictation;
 pub mod draft;
@@ -16,6 +16,7 @@ pub mod login;
 pub mod markdown;
 pub mod microphones;
 pub mod notice;
+pub mod prompting;
 pub mod prompts;
 pub mod secrets;
 mod selection;

@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSLineBreakMode, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStackView,
     NSStackViewGravity, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTextField, NSTextView, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
@@ -21,6 +21,7 @@ use objc2_foundation::{
 };
 
 use super::controls::{ComputedButton, Target};
+use super::logo;
 use super::notice::NoticeView;
 use super::text_box::selected_text;
 use super::{column, line, name, present};
@@ -39,7 +40,7 @@ const COLUMNS: [(&str, f64); 3] = [("Time", 130.0), ("Status", 150.0), ("Text", 
 const TABS: [(Tab, &str); 4] = [
     (Tab::All, "All"),
     (Tab::Dictations, "Dictations"),
-    (Tab::Conversations, "Conversations"),
+    (Tab::Prompts, "Prompts"),
     (Tab::Translations, "Translations"),
 ];
 
@@ -54,8 +55,8 @@ struct Words {
 fn words(tab: Tab) -> Words {
     match tab {
         Tab::All => Words {
-            question: "Delete all dictations, conversations and translations? This can't be undone.",
-            empty: "Nothing here yet. Your dictations, conversations and translations will appear here.",
+            question: "Delete all dictations, prompts and translations in History? This can't be undone.",
+            empty: "Nothing here yet. Your dictations, prompts and translations will appear here.",
             label: "Kind",
         },
         Tab::Dictations => Words {
@@ -63,9 +64,9 @@ fn words(tab: Tab) -> Words {
             empty: "No dictations yet. What you dictate will appear here.",
             label: "Status",
         },
-        Tab::Conversations => Words {
-            question: "Delete all conversations? This can't be undone.",
-            empty: "No conversations yet. What you ask and the answers will appear here.",
+        Tab::Prompts => Words {
+            question: "Delete all prompts in History? This can't be undone.",
+            empty: "No prompts yet. What you ask and the answers will appear here.",
             label: "Prompt",
         },
         Tab::Translations => Words {
@@ -320,7 +321,7 @@ impl HistoryWindow {
         let clear = button("Clear All…", "Delete all entries", |_| {
             Some(Action::AskToClear)
         });
-        let open = button("Open", "Go on with this conversation", |shown| {
+        let open = button("Open", "Go on with this prompt", |shown| {
             shown.entry.map(Action::Open)
         });
         let copy = button("Copy", "Copy the full text", |shown| {
@@ -423,8 +424,8 @@ impl HistoryWindow {
             }
         };
         self.render_entries(entries, shown.entry, view.tab());
-        let is_conversation = matches!(shown.entry, Some(EntryId::Conversation(_)));
-        self.open.view().setHidden(!is_conversation);
+        let is_prompting = matches!(shown.entry, Some(EntryId::Prompting(_)));
+        self.open.view().setHidden(!is_prompting);
         self.unreadable.set(unreadable);
         self.notice.set(view.notice.as_ref());
         self.message.setStringValue(&NSString::from_str(message));
@@ -520,7 +521,8 @@ impl Tabs {
                 }
             }
         });
-        let row = line(mtm, &[]);
+        let heading = logo::caption(mtm, "History");
+        let row = line(mtm, &[&logo::tile(mtm, logo::LARGE_SIDE), &heading]);
         row.addView_inGravity(&view, NSStackViewGravity::Center);
         Self {
             view,
@@ -580,6 +582,9 @@ fn set_up_window(window: &KeyWindow, content: &NSView, message: &NSView, delegat
     // SAFETY: closing must not release the window, which `HistoryWindow` owns.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Micropop History"));
+    // The heading beside the tabs says it.
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
     window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
     // macOS would keep a picture of the window, and so of the texts, on disk.
     window.setRestorable(false);

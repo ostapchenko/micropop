@@ -44,15 +44,27 @@ fn entry(id: i64, status: Status, text: &str) -> Entry {
     }
 }
 
-fn conversation() -> Entry {
+fn prompting() -> Entry {
     Entry {
-        id: EntryId::Conversation(9),
+        id: EntryId::Prompting(9),
         created_ms: 1_577_880_000_000,
-        about: About::Conversation {
+        about: About::Prompting {
             title: "Refine message".into(),
             first: "hey sam".into(),
         },
         text: "You: hey sam\n\nAI: Hi Sam".into(),
+    }
+}
+
+fn translated() -> Entry {
+    Entry {
+        id: EntryId::Translation(9),
+        created_ms: 1_577_880_000_000,
+        about: About::Translation {
+            from: Some("en".into()),
+            to: "de".into(),
+        },
+        text: "English: Hi\n\nGerman: Hallo".into(),
     }
 }
 
@@ -331,7 +343,7 @@ fn another_entry_with_the_same_text_starts_without_a_selection(mtm: MainThreadMa
 
 fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThreadMarker) {
     const QUESTION: &str =
-        "Delete all dictations, conversations and translations? This can't be undone.";
+        "Delete all dictations, prompts and translations in History? This can't be undone.";
     let mut history = Fixture::new(mtm, Ok(middle_page()));
     assert!(!history.shows(QUESTION));
     for cancel in [(RETURN, "\r"), (ESCAPE, "\u{1b}")] {
@@ -360,9 +372,10 @@ fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThread
 
 fn an_empty_history_says_so(mtm: MainThreadMarker) {
     let history = Fixture::new(mtm, Ok(single_page(vec![])));
-    assert!(history.shows(
-        "Nothing here yet. Your dictations, conversations and translations will appear here."
-    ));
+    assert!(
+        history
+            .shows("Nothing here yet. Your dictations, prompts and translations will appear here.")
+    );
     assert!(!is_visible(&history.table()));
     assert!(!is_visible(&history.button("Clear All…")));
     history.press_command_c();
@@ -379,14 +392,14 @@ fn deleted_texts_do_not_stay_in_hidden_views(mtm: MainThreadMarker) {
 
 fn a_history_that_cannot_be_read_shows_the_problem(mtm: MainThreadMarker) {
     let mut history = Fixture::new(mtm, Ok(middle_page()));
-    history.load(Err(StoreError::UnknownStatus));
-    assert!(history.shows("History could not be read: a history entry has an unknown status."));
+    history.load(Err(StoreError::UnknownEntry));
+    assert!(history.shows("History could not be read: a history entry could not be understood."));
     assert!(!is_visible(&history.table()));
 
     history.model.report("It broke");
     history.render();
     assert!(history.shows("It broke."));
-    assert!(history.shows("History could not be read: a history entry has an unknown status."));
+    assert!(history.shows("History could not be read: a history entry could not be understood."));
 
     history.load(Ok(middle_page()));
     assert!(is_visible(&history.table()));
@@ -469,53 +482,81 @@ fn a_closed_window_is_freed_and_keeps_no_text(mtm: MainThreadMarker) {
     assert_eq!(text.string().length(), 0);
 }
 
-fn dictations_and_conversations_share_one_list(mtm: MainThreadMarker) {
-    let page = vec![conversation(), entry(9, Status::Completed, "nine")];
-    let mut history = Fixture::new(mtm, Ok(single_page(page)));
+/// Chooses this tab as a click does, and lets its page arrive.
+fn turn_to(history: &mut Fixture, place: isize, tab: Tab, entry: Entry) {
     let tabs = views::<NSSegmentedControl>(&history.window).remove(0);
-    assert_eq!(tabs.selectedSegment(), 0);
-    assert_eq!(history.row(0)[1..], ["Refine message", "hey sam"]);
-    assert_eq!(history.row(1)[1..], ["Dictation", "nine"]);
-    assert!(is_visible(&history.button("Open")));
-
-    history.model.select(EntryId::Dictation(9));
-    history.render();
-    assert_eq!(history.table().selectedRow(), 1);
-    assert_eq!(history.text().string().to_string(), "nine");
-    assert!(!is_visible(&history.button("Open")));
-}
-
-fn conversations_have_a_tab_with_their_prompt_and_first_message(mtm: MainThreadMarker) {
-    let mut history = Fixture::new(mtm, Ok(middle_page()));
-    assert!(!is_visible(&history.button("Open")));
-    let tabs = views::<NSSegmentedControl>(&history.window).remove(0);
-    tabs.setSelectedSegment(2);
+    tabs.setSelectedSegment(place);
     // SAFETY: the action is the one the control sends itself, with itself as the sender.
     unsafe { tabs.sendAction_to(tabs.action(), tabs.target().as_deref()) };
-    assert!(history.sent(&[Action::ShowTab(Tab::Conversations)]));
-
-    let load = history.model.show_tab(Tab::Conversations).unwrap();
+    assert!(history.sent(&[Action::ShowTab(tab)]));
+    let load = history.model.show_tab(tab).unwrap();
     history.render();
-    assert!(!is_visible(&history.table()), "nothing of the other part");
-    let page = single_page(vec![conversation()]);
-    history.model.loaded(load, Ok(page));
+    assert!(!is_visible(&history.table()), "nothing of the other tab");
+    history.model.loaded(load, Ok(single_page(vec![entry])));
     history.render();
+}
 
-    assert_eq!(history.row(0)[1..], ["Refine message", "hey sam"]);
-    assert_eq!(
-        history.text().string().to_string(),
-        "You: hey sam\n\nAI: Hi Sam"
-    );
+fn everything_is_in_one_list_and_only_a_prompt_can_be_opened(mtm: MainThreadMarker) {
+    let page = vec![
+        prompting(),
+        entry(9, Status::Completed, "nine"),
+        translated(),
+    ];
+    let mut history = Fixture::new(mtm, Ok(single_page(page)));
+    let expected = [
+        (EntryId::Prompting(9), ["Refine message", "hey sam"], true),
+        (EntryId::Dictation(9), ["Dictation", "nine"], false),
+        (
+            EntryId::Translation(9),
+            ["English → German", "Hi German: Hallo"],
+            false,
+        ),
+    ];
+    for (row, (id, shown, opens)) in (0..).zip(expected) {
+        history.model.select(id);
+        history.render();
+        assert_eq!(history.row(row)[1..], shown);
+        assert_eq!(history.table().selectedRow(), row);
+        assert_eq!(is_visible(&history.button("Open")), opens);
+    }
+    history.model.select(EntryId::Prompting(9));
+    history.render();
     history.click("Open");
-    assert!(history.sent(&[Action::Open(EntryId::Conversation(9))]));
-    history.model.ask_to_clear();
-    history.render();
-    assert!(history.shows("Delete all conversations? This can't be undone."));
+    assert!(history.sent(&[Action::Open(EntryId::Prompting(9))]));
+}
+
+fn each_kind_has_a_tab_that_shows_and_deletes_only_it(mtm: MainThreadMarker) {
+    let mut history = Fixture::new(mtm, Ok(middle_page()));
+    let dictation = entry(9, Status::Completed, "nine");
+    for (place, tab, entry, text, kind) in [
+        (
+            2,
+            Tab::Prompts,
+            prompting(),
+            "You: hey sam\n\nAI: Hi Sam",
+            "prompts in History",
+        ),
+        (
+            3,
+            Tab::Translations,
+            translated(),
+            "English: Hi\n\nGerman: Hallo",
+            "translations",
+        ),
+        (1, Tab::Dictations, dictation, "nine", "dictations"),
+    ] {
+        turn_to(&mut history, place, tab, entry);
+        assert_eq!(history.text().string().to_string(), text);
+        history.model.ask_to_clear();
+        history.render();
+        let question = format!("Delete all {kind}? This can't be undone.");
+        assert!(history.shows(&question), "{question}");
+    }
 }
 
 run_checks![
-    dictations_and_conversations_share_one_list,
-    conversations_have_a_tab_with_their_prompt_and_first_message,
+    everything_is_in_one_list_and_only_a_prompt_can_be_opened,
+    each_kind_has_a_tab_that_shows_and_deletes_only_it,
     entries_are_listed_and_the_selected_one_is_shown_in_full,
     the_arrow_keys_select_another_entry,
     the_table_gets_the_keyboard_once_there_are_entries,

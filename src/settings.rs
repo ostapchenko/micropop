@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
+use crate::config::{defaults, keychain};
 use crate::microphones::Device;
 use crate::prompts::{self, Prompt};
 use crate::shortcuts::DICTATION;
@@ -13,60 +12,79 @@ use crate::{languages, translation};
 pub type OptionValues = BTreeMap<String, Vec<String>>;
 
 /// Everything Settings stores, apart from API keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Shortcut name to key combination.
     pub shortcuts: BTreeMap<String, String>,
-    /// The chosen STT service.
-    #[serde(rename = "stt")]
+    /// The chosen audio provider.
     pub audio: String,
-    /// The options of each service, such as `stt.deepgram`.
+    /// The options of each service, such as `audio.deepgram`.
     pub options: BTreeMap<String, OptionValues>,
     /// The chosen microphone; `None` follows the system default.
-    #[serde(default)]
     pub microphone: Option<Device>,
     /// The chosen text provider.
-    #[serde(rename = "chat", default = "default_text")]
     pub text: String,
     /// The chosen voice provider.
-    #[serde(default = "default_voice")]
     pub voice: String,
     /// The prompts, in the owner's order.
-    #[serde(default = "prompts::ready_made")]
     pub prompts: Vec<Prompt>,
-    /// The model conversations use; `None` for the one chosen for the text provider.
-    #[serde(default)]
-    pub conversation_model: Option<OwnModel>,
-    /// Whether a conversation starts with the text selected in the app in front.
-    #[serde(default = "yes")]
-    pub conversation_takes_selection: bool,
+    /// The model prompts use; `None` for the one chosen for the text provider.
+    pub prompts_model: Option<OwnModel>,
+    /// Whether a prompt starts with the text selected in the app in front.
+    pub prompts_take_selection: bool,
     /// Everything about translating.
-    #[serde(default)]
     pub translation: Translating,
     /// Whether opening Micropop starts a dictation.
-    #[serde(default = "yes")]
     pub dictate_when_opened: bool,
+    /// Whether Micropop is light or dark.
+    pub theme: Theme,
     /// Whether a sound says that listening starts or stops.
-    #[serde(default)]
     pub sounds: bool,
     /// After how many days something in History is deleted; `None` keeps it forever.
-    #[serde(default)]
     pub keep_days: Option<u32>,
 }
 
+/// How Micropop's windows and pop-ups look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Theme {
+    /// As macOS does.
+    #[default]
+    System,
+    /// Always light.
+    Light,
+    /// Always dark.
+    Dark,
+}
+
+impl Theme {
+    /// The text it is saved as.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// The one that is saved as this text.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [Self::System, Self::Light, Self::Dark]
+            .into_iter()
+            .find(|one| one.name() == name)
+    }
+}
+
 /// A provider and model that a feature uses in place of the common ones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnModel {
     /// The ID of the text provider.
     pub provider: String,
     /// The model's ID; `None` for the one chosen for that provider.
-    #[serde(default)]
     pub model: Option<String>,
 }
 
 /// How a translation addresses the reader.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tone {
     /// As the text does.
     #[default]
@@ -77,14 +95,26 @@ pub enum Tone {
     Informal,
 }
 
-/// How many languages can be offered for translating.
-pub const MOST_LANGUAGES: usize = 10;
-/// It takes two to translate.
-pub const FEWEST_LANGUAGES: usize = 2;
+impl Tone {
+    /// The text it is saved as.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Formal => "formal",
+            Self::Informal => "informal",
+        }
+    }
+
+    /// The one that is saved as this text.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [Self::Automatic, Self::Formal, Self::Informal]
+            .into_iter()
+            .find(|one| one.name() == name)
+    }
+}
 
 /// What is chosen for translations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translating {
     /// The key combination that opens one.
     pub shortcut: Option<String>,
@@ -98,19 +128,19 @@ pub struct Translating {
     pub while_typing: bool,
     /// How it addresses the reader.
     pub tone: Tone,
-    /// As [`Settings::conversation_model`].
+    /// As [`Settings::prompts_model`].
     pub model: Option<OwnModel>,
-    /// As [`Settings::conversation_takes_selection`].
+    /// As [`Settings::prompts_take_selection`].
     pub takes_selection: bool,
 }
 
 impl Default for Translating {
     fn default() -> Self {
         Self {
-            shortcut: Some("ctrl+shift+KeyT".into()),
-            languages: vec!["en".into(), "uk".into()],
+            shortcut: Some(defaults::TRANSLATION_SHORTCUT.into()),
+            languages: defaults::LANGUAGES.map(Into::into).into(),
             from: None,
-            to: None,
+            to: Some(defaults::INTO.into()),
             while_typing: true,
             tone: Tone::default(),
             model: None,
@@ -181,44 +211,33 @@ impl Settings {
 /// The option a text provider's model is saved under.
 const MODEL: &str = "model";
 
-fn yes() -> bool {
-    true
-}
-
-fn default_text() -> String {
-    "claude".into()
-}
-
-fn default_voice() -> String {
-    "macos".into()
-}
-
 /// The name the options and key of a text provider are saved under.
 #[must_use]
 pub fn text_account(service: &str) -> String {
-    format!("chat.{service}")
+    format!("{}.{service}", keychain::TEXT)
 }
 
-/// The name the options and key of an STT service are saved under.
+/// The name the options and key of an audio provider are saved under.
 #[must_use]
 pub fn audio_account(service: &str) -> String {
-    format!("stt.{service}")
+    format!("{}.{service}", keychain::AUDIO)
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            shortcuts: BTreeMap::from([(DICTATION.into(), "ctrl+shift+KeyM".into())]),
-            audio: "deepgram".into(),
+            shortcuts: BTreeMap::from([(DICTATION.into(), defaults::DICTATION_SHORTCUT.into())]),
+            audio: defaults::AUDIO.into(),
             options: BTreeMap::new(),
             microphone: None,
-            text: default_text(),
-            voice: default_voice(),
+            text: defaults::TEXT.into(),
+            voice: defaults::VOICE.into(),
             prompts: prompts::ready_made(),
-            conversation_model: None,
-            conversation_takes_selection: true,
+            prompts_model: None,
+            prompts_take_selection: true,
             translation: Translating::default(),
             dictate_when_opened: true,
+            theme: Theme::default(),
             sounds: false,
             keep_days: None,
         }
@@ -228,38 +247,25 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn settings_from_before_conversations_get_the_ready_made_prompts() {
-        let old = r#"{"shortcuts":{"dictation":"ctrl+shift+KeyD"},"stt":"deepgram","options":{}}"#;
-        let settings: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(settings.shortcuts[DICTATION], "ctrl+shift+KeyD");
-        assert_eq!(settings.text, "claude");
-        assert_eq!(settings.prompts, prompts::ready_made());
-        assert_eq!(settings.voice, "macos");
-        assert!(settings.dictate_when_opened && !settings.sounds);
-        assert_eq!(settings.keep_days, None, "nothing is deleted unasked");
-    }
-
-    #[test]
-    fn settings_from_before_translations_get_the_shortcut_and_two_languages() {
-        let old = r#"{"shortcuts":{},"stt":"deepgram","options":{}}"#;
-        let settings: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(settings.translation, Translating::default());
-        let (from, to) = settings.translation.last_languages();
-        assert_eq!((from, &*to), (None, "en"));
-    }
+    use crate::{audio, text, voice};
 
     #[test]
     fn a_translation_begins_with_the_last_languages_that_are_still_offered() {
         let last = |from: &str, to: &str| {
             let chosen = Translating {
+                languages: vec!["en".into(), "uk".into()],
                 from: Some(from.into()),
                 to: Some(to.into()),
                 ..Translating::default()
             };
             chosen.last_languages()
         };
+        let (from, to) = Translating::default().last_languages();
+        assert_eq!(
+            (from, &*to),
+            (None, defaults::INTO),
+            "the text is not in it yet"
+        );
         assert_eq!(last("uk", "en"), (Some("uk".into()), "en".into()));
         assert_eq!(last("de", "uk"), (None, "uk".into()));
         assert_eq!(last("en", "de"), (Some("en".into()), "uk".into()));
@@ -285,31 +291,11 @@ mod tests {
     }
 
     #[test]
-    fn providers_keep_the_names_they_are_saved_under() {
-        let old = r#"{"shortcuts":{},"stt":"one","chat":"two","options":{}}"#;
-        let settings: Settings = serde_json::from_str(old).unwrap();
-        assert_eq!(
-            (settings.audio.as_str(), settings.text.as_str()),
-            ("one", "two")
-        );
-        let saved = serde_json::to_value(&settings).unwrap();
-        assert_eq!(
-            (&saved["stt"], &saved["chat"]),
-            (&"one".into(), &"two".into())
-        );
-        // Saved keys are found by these.
-        assert_eq!(audio_account("one"), "stt.one");
-        assert_eq!(text_account("two"), "chat.two");
-    }
-
-    #[test]
-    fn deleted_prompts_do_not_come_back() {
-        let none = Settings {
-            prompts: Vec::new(),
-            ..Settings::default()
-        };
-        let json = serde_json::to_string(&none).unwrap();
-        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), none);
+    fn the_providers_chosen_at_first_exist() {
+        let chosen = Settings::default();
+        assert!(audio::all().iter().any(|one| one.id() == chosen.audio));
+        assert!(text::all().iter().any(|one| one.id() == chosen.text));
+        assert!(voice::all().iter().any(|one| one.id() == chosen.voice));
     }
 
     #[test]

@@ -1,15 +1,11 @@
 //! The rules of one speech session: its live text and its time limits.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::audio::AudioEvent;
+use crate::config::behavior::{IDLE_LIMIT, LAST_WORDS_LIMIT};
 use crate::services::{Failure, FailureKind};
 use crate::speech::transcript::Transcript;
-
-/// How long the last words may take.
-const LAST_WORDS_LIMIT: Duration = Duration::from_secs(2);
-/// How long listening goes on without new words.
-const IDLE_LIMIT: Duration = Duration::from_secs(120);
 
 /// What a speech session tells the workflow using it.
 #[derive(Debug, Clone, PartialEq, Eq)]

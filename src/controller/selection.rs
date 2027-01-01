@@ -7,8 +7,8 @@ use crate::typing::Readiness;
 
 /// What opens once the selected text is known.
 pub(super) enum Opening {
-    /// A conversation with the prompt of this ID.
-    Conversation(String),
+    /// The prompt of this ID.
+    Prompting(String),
     /// A translation.
     Translation,
 }
@@ -44,7 +44,7 @@ impl<P: Platform> Controller<P> {
 
     fn open_opening(&mut self, opening: Opening, text: Option<String>, now: Instant) {
         match opening {
-            Opening::Conversation(id) => self.converse_about(&id, text, now),
+            Opening::Prompting(id) => self.start_prompt_of(&id, text, now),
             Opening::Translation => self.start_translation(text, now),
         }
     }

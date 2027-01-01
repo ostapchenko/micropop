@@ -13,6 +13,7 @@ use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSString};
 use super::controls::{IconButton, listen_button, rounded, small_label};
 use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
 use super::listening::{Listening, microphone_button, motion, status};
+use super::logo;
 use super::menu_bar::Command;
 use super::motion::{Ticker, is_reduced, typed_further};
 use super::notice::NoticeView;
@@ -156,12 +157,13 @@ struct Half {
 impl Half {
     fn new(
         mtm: MainThreadMarker,
+        corner: &[&NSView],
         language: &NSView,
         text: TextBox,
         listen: IconButton,
         buttons: &[&NSView],
     ) -> Self {
-        let head = line(mtm, &[]);
+        let head = line(mtm, corner);
         head.addView_inGravity(language, NSStackViewGravity::Center);
         let symbols = line(mtm, buttons);
         symbols.setSpacing(14.0);
@@ -244,7 +246,15 @@ impl Parts {
         let listen = icon(|_| Event::Listen(Side::Source));
         let source = {
             let (microphone, listen_view) = (microphone.view(), listen.view().retain());
-            Half::new(mtm, from.view(), text, listen, &[microphone, &listen_view])
+            let buttons: [&NSView; 2] = [microphone, &listen_view];
+            Half::new(
+                mtm,
+                &[&logo::tile(mtm, logo::SIDE)],
+                from.view(),
+                text,
+                listen,
+                &buttons,
+            )
         };
 
         let text = TextBox::new(mtm, MOST_LINES, "Translation", || {});
@@ -261,7 +271,7 @@ impl Parts {
         let result = {
             let listen_view = listen.view().retain();
             let below: [&NSView; 4] = [copy.view(), insert.view(), &listen_view, waiting.view()];
-            Half::new(mtm, to.view(), text, listen, &below)
+            Half::new(mtm, &[], to.view(), text, listen, &below)
         };
 
         let swap = icon(|_| Event::Swap);
@@ -276,16 +286,7 @@ impl Parts {
         for row in [notice.view(), &bottom] {
             set_width(row, WIDTH - 2.0 * PADDING);
         }
-        let rows = column(mtm, &[notice.view(), &bottom]);
-        rows.setSpacing(10.0);
-        rows.setEdgeInsets(NSEdgeInsets {
-            top: 10.0,
-            bottom: 6.0,
-            ..around(PADDING)
-        });
-        let content = column(mtm, &[&sides, &rows]);
-        content.setSpacing(0.0);
-        content.setEdgeInsets(around(MARGIN));
+        let content = above_each_other(mtm, &sides, &[notice.view(), &bottom]);
         let panel = Panel::for_reading(mtm, &content, {
             let this = this.clone();
             move |press| this.upgrade().is_some_and(|parts| parts.key(press))
@@ -511,6 +512,25 @@ fn set_width(view: &NSView, width: f64) {
     view.widthAnchor()
         .constraintEqualToConstant(width)
         .setActive(true);
+}
+
+/// The two sides, which reach almost to the edge, with these rows below.
+fn above_each_other(
+    mtm: MainThreadMarker,
+    sides: &NSView,
+    below: &[&NSView],
+) -> Retained<NSStackView> {
+    let rows = column(mtm, below);
+    rows.setSpacing(10.0);
+    rows.setEdgeInsets(NSEdgeInsets {
+        top: 10.0,
+        bottom: 6.0,
+        ..around(PADDING)
+    });
+    let content = column(mtm, &[sides, &rows]);
+    content.setSpacing(0.0);
+    content.setEdgeInsets(around(MARGIN));
+    content
 }
 
 /// The two sides, the left one on a soft shade, with the round button where they meet.

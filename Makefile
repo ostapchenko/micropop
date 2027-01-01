@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install open build check test lint format packages clean
+.PHONY: help install open build check test lint format packages clean reset
 
 help: ## Show these commands
 	@awk -F ':.*## ' '/^[a-z]+:.*## / { printf "  make %-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -31,3 +31,6 @@ packages: ## Check packages for vulnerabilities, age and source (needs a network
 
 clean: ## Delete the build files, which can take several GB
 	cargo clean
+
+reset: ## Delete your History, settings and saved API keys, after asking (quit Micropop first)
+	scripts/reset.sh

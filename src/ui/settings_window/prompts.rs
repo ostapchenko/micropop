@@ -1,4 +1,4 @@
-//! The page about conversations: the prompts they start with, or the editor for one of them in
+//! The page about prompts: all of them, or the editor for one of them in
 //! its place.
 
 use std::cell::RefCell;
@@ -80,7 +80,7 @@ impl Fields {
 }
 
 /// The list of prompts and the editor.
-pub(super) struct ConversationsPage {
+pub(super) struct PromptsPage {
     mtm: MainThreadMarker,
     view: Retained<NSStackView>,
     /// Everything but the editor.
@@ -94,7 +94,7 @@ pub(super) struct ConversationsPage {
     send: Send,
 }
 
-impl ConversationsPage {
+impl PromptsPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
         let card = Card::new(mtm, &[]);
         let add = ActionButton::push(mtm, send);
@@ -102,7 +102,7 @@ impl ConversationsPage {
             mtm,
             send,
             "Start with selected text",
-            Action::ConversationTakesSelection,
+            Action::PromptsTakeSelection,
         );
         let opening = Card::new(
             mtm,
@@ -118,17 +118,17 @@ impl ConversationsPage {
                 ],
             )],
         );
-        let model = OwnModelCard::new(mtm, send, Feature::Conversations);
+        let model = OwnModelCard::new(mtm, send, Feature::Prompts);
         let overview = page(
             mtm,
             &[
-                &title(mtm, "Conversations"),
+                &title(mtm, "Prompts"),
                 &section(
                     mtm,
-                    "Prompts",
+                    "",
                     card.view(),
-                    "Every conversation starts with one of these, which tells the AI what to do \
-                     with what you write. Its shortcut opens a new conversation in any app.",
+                    "A prompt tells the AI what to do with what you write. Its shortcut opens it \
+                     in any app.",
                 ),
                 add.view(),
                 &section(mtm, "Opening", opening.view(), ""),
@@ -169,7 +169,7 @@ impl ConversationsPage {
     }
 }
 
-impl Page for ConversationsPage {
+impl Page for PromptsPage {
     fn view(&self) -> &NSView {
         &self.view
     }
@@ -184,7 +184,7 @@ impl Page for ConversationsPage {
             .set(Some(("Add Prompt", Action::Prompt(PromptAction::Add))));
         self.add.view().setEnabled(model.can_change());
         self.takes_selection
-            .set(model.conversation_takes_selection(), model.can_change());
+            .set(model.prompts_take_selection(), model.can_change());
         self.model.render(model);
         self.editor.render(editor.as_ref(), model.can_change());
     }
@@ -311,7 +311,7 @@ impl EditorView {
                     &scroll,
                     &hint(
                         mtm,
-                        "Saved as you type. An open conversation keeps the instructions it \
+                        "Saved as you type. An open prompt keeps the instructions it \
                          started with.",
                     ),
                 ],

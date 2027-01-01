@@ -31,7 +31,7 @@ use prompts::Editing;
 use text::Text;
 
 pub use audio::{AudioAction, AudioInfo, OptionView};
-pub use general::{GeneralAction, GeneralView, KEEP_CHOICES};
+pub use general::{GeneralAction, GeneralView, KEEP_CHOICES, THEMES};
 pub use key::{KeyView, Test, TestFailure, TestedKey};
 pub use login::{LoginAction, LoginView};
 pub use own_model::{Feature, OwnModelAction, OwnModelView};
@@ -49,8 +49,8 @@ pub enum Pane {
     General,
     /// The feature for dictating.
     Dictation,
-    /// The feature for conversations, with its prompts.
-    Conversations,
+    /// The feature for asking AI with prompts.
+    Prompts,
     /// The feature for translating.
     Translation,
     /// The providers that turn speech into text, and text into speech.
@@ -81,8 +81,8 @@ pub enum Action {
     Translation(TranslationAction),
     /// Something about the model of a feature.
     OwnModel(Feature, OwnModelAction),
-    /// Start conversations with the selected text, or empty.
-    ConversationTakesSelection(bool),
+    /// Start prompts with the selected text, or empty.
+    PromptsTakeSelection(bool),
     /// Something about the audio provider.
     Audio(AudioAction),
     /// Something about the text provider.
@@ -464,8 +464,8 @@ impl SettingsModel {
             Action::Prompt(action) => self.act_on_prompts(action),
             Action::Translation(action) => self.act_on_translation(action),
             Action::OwnModel(feature, action) => self.act_on_own_model(feature, action),
-            Action::ConversationTakesSelection(on) => {
-                self.change(|settings| settings.conversation_takes_selection = on)
+            Action::PromptsTakeSelection(on) => {
+                self.change(|settings| settings.prompts_take_selection = on)
             }
             Action::Audio(action) => self.act_on_audio(action),
             Action::Text(action) => self.act_on_text(action),
@@ -936,16 +936,16 @@ mod tests {
         let mut model = unopened();
         model.loaded(Ok(settings));
         model.open();
-        find(&mut model, "stt.deepgram", Ok(has_key));
+        find(&mut model, "audio.deepgram", Ok(has_key));
         model
     }
 
     /// Open, while the stored settings could not be read.
     pub(super) fn unreadable() -> SettingsModel {
         let mut model = unopened();
-        model.loaded(Err(StoreError::Settings));
+        model.loaded(Err(StoreError::UnknownVersion));
         model.open();
-        find(&mut model, "stt.deepgram", Ok(false));
+        find(&mut model, "audio.deepgram", Ok(false));
         model
     }
 
@@ -1187,7 +1187,7 @@ mod tests {
         assert_eq!(model.act(pick("en")), []);
         assert_eq!(model.act(Action::Record), []);
 
-        let account = String::from("stt.deepgram");
+        let account = String::from("audio.deepgram");
         let effects = model.loaded(Ok(Settings::default()));
 
         assert_eq!(effects, [Effect::FindKey { account }]);
@@ -1242,7 +1242,7 @@ mod tests {
 
         model.answer(Answer::Stored(Err(StoreError::UnknownVersion)));
 
-        assert!(said(model.banner().map(|banner| banner.notice)).contains("different version"));
+        assert!(said(model.banner().map(|banner| banner.notice)).contains("newer version"));
         assert!(matches!(
             model.act(pick("en")).as_slice(),
             [Effect::Store(_)]
@@ -1253,7 +1253,10 @@ mod tests {
     fn a_change_that_was_not_stored_is_shown_until_one_is() {
         let mut model = opened(false);
         model.act(pick("en"));
-        assert_eq!(model.answer(Answer::Stored(Err(StoreError::Settings))), []);
+        assert_eq!(
+            model.answer(Answer::Stored(Err(StoreError::UnknownVersion))),
+            []
+        );
         assert!(said(model.banner().map(|banner| banner.notice)).contains("not saved"));
 
         model.act(pick("uk"));
@@ -1261,7 +1264,7 @@ mod tests {
         assert_eq!(model.banner(), None);
 
         model.act(Action::Close);
-        let effects = model.answer(Answer::Stored(Err(StoreError::Settings)));
+        let effects = model.answer(Answer::Stored(Err(StoreError::UnknownVersion)));
         assert!(matches!(effects.as_slice(), [Effect::Warn(_)]));
     }
 }

@@ -446,7 +446,9 @@ fn only_text_that_can_be_edited_is_in_a_field(mtm: MainThreadMarker) {
     let popup = Fixture::new(mtm);
     let has_field = || {
         let boxes = views::<NSBox>(&popup.window);
-        boxes.iter().any(|one| !one.isHiddenOrHasHiddenAncestor())
+        // The logo has one too, but a small one.
+        let mut fields = boxes.iter().filter(|one| one.frame().size.width > 100.0);
+        fields.any(|one| !one.isHiddenOrHasHiddenAncestor())
     };
     let render = |state| popup.popup.render(&Stage::Running(state), "hello", None);
     render(State::Listening);

@@ -37,14 +37,14 @@ impl<P: Platform> Controller<P> {
         }
     }
 
-    /// Opens a dictation in place of any conversation, or returns to the open one.
+    /// Opens a dictation in place of anything else, or returns to the open one.
     pub(crate) fn start_dictation(&mut self, now: Instant) {
         if let Some(open) = &self.open {
             match (&open.leaving, &open.work) {
                 // Showing the pop-up now would make it the target of its own typing.
                 (Leaving::Hidden { .. } | Leaving::Typing { .. }, _) => return,
                 (_, Work::Dictation { .. }) => return self.platform.focus(Popup::Dictation),
-                (_, Work::Conversation(_) | Work::Translation(_)) => self.dismiss(now),
+                (_, Work::Prompting(_) | Work::Translation(_)) => self.dismiss(now),
             }
         }
         // Until the settings are loaded it can only be noted.

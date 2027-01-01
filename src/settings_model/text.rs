@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn models_are_looked_up_once_a_key_is_known() {
         let (mut model, effects) = opened();
-        let account = "chat.claude".to_owned();
+        let account = "text.claude".to_owned();
         assert!(effects.contains(&Effect::FindKey {
             account: account.clone()
         }));
@@ -483,8 +483,8 @@ mod tests {
     #[test]
     fn the_keys_of_both_services_are_kept_apart() {
         let (mut model, _) = opened();
-        find(&mut model, "stt.deepgram", Ok(true));
-        find(&mut model, "chat.claude", Ok(false));
+        find(&mut model, "audio.deepgram", Ok(true));
+        find(&mut model, "text.claude", Ok(false));
         assert_eq!(model.audio_key().placeholder, "Saved");
         let chat_key = |model: &SettingsModel| model.text().unwrap().key.unwrap();
         assert_eq!(chat_key(&model).placeholder, "Paste a key");
@@ -492,7 +492,7 @@ mod tests {
         act(&mut model, TextAction::EditKey { empty: false });
         assert!(!model.audio_key().can_save);
         let key = ApiKey::new("new");
-        let account = "chat.claude".to_owned();
+        let account = "text.claude".to_owned();
         assert_eq!(
             act(&mut model, TextAction::SaveKey(key.clone())),
             [Effect::SaveKey {
@@ -554,12 +554,12 @@ mod tests {
     #[test]
     fn a_key_saved_after_closing_warns_only_if_it_failed() {
         let (mut model, _) = opened();
-        find(&mut model, "chat.claude", Ok(false));
+        find(&mut model, "text.claude", Ok(false));
         act(&mut model, TextAction::EditKey { empty: false });
         act(&mut model, TextAction::SaveKey(ApiKey::new("new")));
         model.act(Action::Close);
         let effects = model.answer(Answer::KeySaved {
-            account: "chat.claude".into(),
+            account: "text.claude".into(),
             result: Err(SecretError::NoAccess("locked".into())),
         });
         assert!(matches!(&effects[..], [Effect::Warn(_)]));
@@ -573,13 +573,13 @@ mod tests {
             (text.list, text.hint)
         };
         assert!(row(&model).1.contains("Keychain"));
-        find(&mut model, "chat.claude", Ok(false));
+        find(&mut model, "text.claude", Ok(false));
         let (list, hint) = row(&model);
         assert_eq!(list, ModelList::NeedsKey);
         assert!(hint.contains("Save your claude key"), "{hint}");
         assert_eq!(act(&mut model, TextAction::ReloadModels), []);
 
-        find(&mut model, "chat.claude", Ok(true));
+        find(&mut model, "text.claude", Ok(true));
         let (list, hint) = row(&model);
         assert_eq!(list, ModelList::Loading);
         assert!(hint.contains("from claude"), "{hint}");
@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn a_list_that_failed_can_be_loaded_again() {
         let (mut model, _) = opened();
-        find(&mut model, "chat.claude", Ok(true));
+        find(&mut model, "text.claude", Ok(true));
         model.answer(Answer::ModelsLoaded {
             service: "claude",
             result: Err(TestFailure::Keychain(SecretError::Unreadable)),

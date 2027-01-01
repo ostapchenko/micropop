@@ -14,13 +14,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::player::{Piece, play};
 use super::{OnEnd, Reading, VoiceService};
-use crate::deepgram::{CONNECT_LIMIT, connect, connection_lost, failure};
+use crate::config::deepgram::{CONNECT_LIMIT, SPEAK_URL};
+use crate::deepgram::{connect, connection_lost, failure};
 use crate::languages::base;
 use crate::secrets::ApiKey;
 use crate::services::{Failure, FailureKind};
 use crate::settings::audio_account;
 
-const URL: &str = "wss://api.deepgram.com/v2/speak";
 /// Samples per second.
 const RATE: u32 = 24_000;
 /// The longest text in one message, in characters. Deepgram has a limit but does not say which.
@@ -147,7 +147,7 @@ impl DeepgramVoice {
 
 impl Default for DeepgramVoice {
     fn default() -> Self {
-        Self::new(URL.into(), CONNECT_LIMIT)
+        Self::new(SPEAK_URL.into(), CONNECT_LIMIT)
     }
 }
 

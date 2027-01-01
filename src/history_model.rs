@@ -14,7 +14,7 @@ use objc2_foundation::{
 use crate::dictation::Status;
 use crate::languages;
 use crate::notice::Notice;
-use crate::store::{About, Entry, EntryId, Page, Store, StoreError};
+use crate::store::{About, Entry, EntryId, Kind, Page, Store, StoreError};
 
 /// How many characters of the text a preview shows.
 const PREVIEW_LENGTH: usize = 80;
@@ -32,9 +32,21 @@ pub enum Tab {
     /// What was dictated.
     Dictations,
     /// What was said to AI.
-    Conversations,
+    Prompts,
     /// What was translated.
     Translations,
+}
+
+impl Tab {
+    /// The kind of entry it is about; `None` for every one.
+    fn kind(self) -> Option<Kind> {
+        match self {
+            Self::All => None,
+            Self::Dictations => Some(Kind::Dictation),
+            Self::Prompts => Some(Kind::Prompt),
+            Self::Translations => Some(Kind::Translation),
+        }
+    }
 }
 
 /// What the owner did in the window. Each names what was on screen at that moment.
@@ -44,7 +56,7 @@ pub enum Action {
     ShowTab(Tab),
     /// Show the whole text of the entry with this ID.
     Select(EntryId),
-    /// Go on with the conversation with this ID.
+    /// Go on with the prompt entry with this ID.
     Open(EntryId),
     /// Show the page with this number.
     ShowPage(usize),
@@ -80,17 +92,10 @@ impl Deletion {
     /// If the database cannot be written.
     pub fn carry_out(self, store: &mut Store) -> Result<(), StoreError> {
         match self {
-            Self::Entry(EntryId::Dictation(id)) => store.delete_dictation(id),
-            Self::Entry(EntryId::Conversation(id)) => store.delete_conversation(id),
-            Self::Entry(EntryId::Translation(id)) => store.delete_translation(id),
-            Self::All(Tab::Translations) => store.clear_translations(),
-            Self::All(Tab::Dictations) => store.clear_dictations(),
-            Self::All(Tab::Conversations) => store.clear_conversations(),
-            Self::All(Tab::All) => {
-                store.clear_dictations()?;
-                store.clear_conversations()?;
-                store.clear_translations()
-            }
+            Self::Entry(
+                EntryId::Dictation(id) | EntryId::Prompting(id) | EntryId::Translation(id),
+            ) => store.delete(id),
+            Self::All(tab) => store.clear(tab.kind()),
         }
     }
 }
@@ -111,13 +116,8 @@ impl Load {
     ///
     /// # Errors
     /// If the database cannot be read.
-    pub fn read(self, store: &Store) -> Result<Page, StoreError> {
-        match self.tab {
-            Tab::All => store.everything(self.page),
-            Tab::Dictations => store.dictations(self.page),
-            Tab::Conversations => store.conversations(self.page),
-            Tab::Translations => store.translations(self.page),
-        }
+    pub fn read(self, store: &mut Store) -> Result<Page, StoreError> {
+        store.page(self.tab.kind(), self.page)
     }
 }
 
@@ -357,7 +357,7 @@ pub fn label(entry: &Entry, tab: Tab) -> (Cow<'_, str>, &str) {
     match &entry.about {
         About::Dictation(status) if tab == Tab::All => (kind(*status).into(), &entry.text),
         About::Dictation(status) => (status_word(*status).into(), &entry.text),
-        About::Conversation { title, first } => (title.into(), first),
+        About::Prompting { title, first } => (title.into(), first),
         About::Translation { from, to } => {
             let from = from.as_deref().map_or("?", languages::name);
             (
@@ -500,7 +500,7 @@ mod tests {
     /// The number and entries of the page on screen, and the selected entry.
     fn shown(history: &HistoryModel) -> (usize, Vec<i64>, Option<i64>) {
         let number = |id| match id {
-            EntryId::Dictation(id) | EntryId::Conversation(id) | EntryId::Translation(id) => id,
+            EntryId::Dictation(id) | EntryId::Prompting(id) | EntryId::Translation(id) => id,
         };
         let Contents::Page { page, selected } = contents(history) else {
             panic!("no page is shown");
@@ -664,16 +664,16 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_is_not_taken_for_the_dictation_with_its_number() {
+    fn a_prompt_entry_is_not_taken_for_the_dictation_with_its_number() {
         let mut both = page(0, 1, &[1]);
         both.entries.push(Entry {
-            id: EntryId::Conversation(1),
+            id: EntryId::Prompting(1),
             text: "chat".into(),
             ..entry(1)
         });
         let mut history = showing(both);
-        history.select(EntryId::Conversation(1));
-        assert_eq!(history.text(EntryId::Conversation(1)), Some("chat"));
+        history.select(EntryId::Prompting(1));
+        assert_eq!(history.text(EntryId::Prompting(1)), Some("chat"));
         assert_eq!(history.text(EntryId::Dictation(1)), Some("text 1"));
         let load = history.refresh().unwrap();
         history.loaded(load, Ok(page(0, 1, &[1])));
@@ -690,7 +690,7 @@ mod tests {
         history.loaded(outdated, Ok(page(1, 3, &[8])));
         assert_eq!(shown(&history).0, 0);
         history.loaded(wanted, Ok(page(2, 3, &[7])));
-        history.loaded(outdated, Err(StoreError::UnknownStatus));
+        history.loaded(outdated, Err(StoreError::UnknownEntry));
         assert_eq!(shown(&history).0, 2);
     }
 
@@ -735,8 +735,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "History could not be read: the history database is from a different version of \
-             Micropop."
+            "History could not be read: the database is from a newer version of Micropop."
         );
 
         let load = history.refresh().unwrap();

@@ -21,7 +21,7 @@ use micropop::level::Level;
 use micropop::notice::Notice;
 use micropop::text::TextEvent;
 use micropop::translation::{Event, Selected, Side, Translation};
-use micropop::ui::conversation_popup::Listening;
+use micropop::ui::prompting_popup::Listening;
 use micropop::ui::translation_popup::{Scene, TranslationPopup};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;

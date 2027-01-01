@@ -2,19 +2,29 @@
 
 use super::{Effect, SettingsModel};
 use crate::notice::Notice;
+use crate::settings::Theme;
+
+/// The themes and what they are called.
+pub const THEMES: &[(Theme, &str)] = &[
+    (Theme::System, "System"),
+    (Theme::Light, "Light"),
+    (Theme::Dark, "Dark"),
+];
 
 /// How long History can be kept, in days, and what that is called. `None` is forever.
 pub const KEEP_CHOICES: &[(Option<u32>, &str)] = &[
-    (None, "Forever"),
-    (Some(365), "1 year"),
-    (Some(90), "90 days"),
-    (Some(30), "30 days"),
     (Some(7), "7 days"),
+    (Some(30), "30 days"),
+    (Some(90), "90 days"),
+    (Some(365), "1 year"),
+    (None, "Forever"),
 ];
 
 /// What the owner did on the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneralAction {
+    /// Be light or dark, or as macOS is.
+    Theme(Theme),
     /// Play sounds when listening starts and stops, or stay silent.
     PlaySounds(bool),
     /// Keep History for this many days; `None` is forever.
@@ -28,6 +38,8 @@ pub enum GeneralAction {
 /// What the page shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneralView {
+    /// The place in [`THEMES`] of the chosen one.
+    pub theme: Option<usize>,
     /// Whether listening can be heard to start and stop.
     pub plays_sounds: bool,
     /// The place in [`KEEP_CHOICES`] of how long History is kept, or would be.
@@ -40,6 +52,7 @@ impl SettingsModel {
     pub(super) fn act_on_general(&mut self, action: GeneralAction) -> Vec<Effect> {
         let asked = self.shorter_keep.take();
         match action {
+            GeneralAction::Theme(theme) => self.change(|settings| settings.theme = theme),
             GeneralAction::PlaySounds(on) => self.change(|settings| settings.sounds = on),
             GeneralAction::Keep(days) => {
                 let forever = u32::MAX;
@@ -71,7 +84,9 @@ impl SettingsModel {
         let days = self.shorter_keep.or(self.settings.keep_days);
         let keep = KEEP_CHOICES.iter().position(|(known, _)| *known == days);
         let time = keep.and_then(|place| KEEP_CHOICES.get(place));
+        let theme = self.settings.theme;
         GeneralView {
+            theme: THEMES.iter().position(|(known, _)| *known == theme),
             plays_sounds: self.settings.sounds,
             keep,
             question: self.shorter_keep.and(time).map(|(_, time)| {
@@ -94,6 +109,19 @@ mod tests {
         model.act(Action::General(action))
     }
 
+    /// The place of this time in the menu.
+    fn kept(days: Option<u32>) -> Option<usize> {
+        KEEP_CHOICES.iter().position(|(known, _)| *known == days)
+    }
+
+    #[test]
+    fn the_times_to_keep_history_go_from_the_shortest_to_forever() {
+        let days = KEEP_CHOICES
+            .iter()
+            .map(|(days, _)| days.unwrap_or(u32::MAX));
+        assert!(days.is_sorted());
+    }
+
     fn keeping(days: Option<u32>) -> Settings {
         Settings {
             keep_days: days,
@@ -102,27 +130,25 @@ mod tests {
     }
 
     #[test]
-    fn history_is_kept_forever_and_a_dictation_starts_without_a_sound_at_first() {
-        let view = opened(true).general();
-        assert!(!view.plays_sounds && opened(true).dictates_when_opened());
-        assert_eq!((view.keep, view.question), (Some(0), None));
-    }
-
-    #[test]
-    fn the_switches_are_stored() {
+    fn the_page_shows_what_is_stored_and_stores_each_choice() {
         let mut model = opened(true);
-        let silent = Settings {
-            dictate_when_opened: false,
-            ..Settings::default()
+        let mut stored = Settings::default();
+        let shown = |model: &SettingsModel| {
+            let view = model.general();
+            (view.theme, view.plays_sounds, view.keep, view.question)
         };
-        let effects = model.act(Action::DictateWhenOpened(false));
-        assert_eq!(effects, [Effect::Store(silent.clone())]);
+        assert_eq!(shown(&model), (Some(0), false, kept(None), None));
+
+        for (place, (theme, _)) in THEMES.iter().enumerate().rev() {
+            stored.theme = *theme;
+            let effects = act(&mut model, GeneralAction::Theme(*theme));
+            assert_eq!(effects, [Effect::Store(stored.clone())]);
+            assert_eq!(model.general().theme, Some(place));
+        }
+        stored.sounds = true;
         let effects = act(&mut model, GeneralAction::PlaySounds(true));
-        let both = Settings {
-            sounds: true,
-            ..silent
-        };
-        assert_eq!(effects, [Effect::Store(both)]);
+        assert_eq!(effects, [Effect::Store(stored)]);
+        assert!(model.general().plays_sounds);
     }
 
     #[test]
@@ -134,10 +160,10 @@ mod tests {
             panic!("nothing is asked");
         };
         assert!(text.contains("older than 30 days"), "{text}");
-        assert_eq!(model.general().keep, Some(3));
+        assert_eq!(model.general().keep, kept(Some(30)));
 
         assert_eq!(act(&mut model, GeneralAction::CancelKeep), []);
-        assert_eq!(model.general().keep, Some(0));
+        assert_eq!(model.general().keep, kept(None));
         assert_eq!(act(&mut model, GeneralAction::ConfirmKeep), []);
 
         act(&mut model, GeneralAction::Keep(Some(30)));
@@ -165,7 +191,7 @@ mod tests {
 
     #[test]
     fn leaving_the_page_or_closing_answers_the_question_with_no() {
-        for leave in [Action::ShowPane(Pane::Conversations), Action::Close] {
+        for leave in [Action::ShowPane(Pane::Prompts), Action::Close] {
             let mut model = opened(true);
             act(&mut model, GeneralAction::Keep(Some(7)));
             model.act(leave);
@@ -179,6 +205,6 @@ mod tests {
         let mut model = unreadable();
         assert_eq!(act(&mut model, GeneralAction::Keep(Some(7))), []);
         assert_eq!(act(&mut model, GeneralAction::ConfirmKeep), []);
-        assert_eq!(model.general().keep, Some(0));
+        assert_eq!(model.general().keep, kept(None));
     }
 }

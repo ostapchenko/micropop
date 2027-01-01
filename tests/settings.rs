@@ -19,7 +19,7 @@ use global_hotkey::hotkey::Modifiers;
 use micropop::login::{LoginError, OpenAtLogin};
 use micropop::secrets::ApiKey;
 use micropop::services::{Choice, ModeText, OptionKind, OptionSpec};
-use micropop::settings::{Settings, Tone};
+use micropop::settings::{Settings, Theme, Tone};
 use micropop::settings_model::{
     Action, Answer, AudioAction, AudioInfo, Feature, GeneralAction, LoginAction, OwnModelAction,
     Pane, Permission, PromptAction, SettingsModel, TestFailure, TextAction, TextInfo,
@@ -124,7 +124,7 @@ impl Fixture {
         model.open();
         model.show_pane(Pane::Audio);
         model.answer(Answer::KeyFound {
-            account: "stt.deepgram".into(),
+            account: "audio.deepgram".into(),
             found: Ok(has_key),
         });
 
@@ -317,7 +317,7 @@ fn once_saved_the_key_is_gone_from_the_field_and_undo_does_not_bring_it_back(
     settings.settle();
     settings.click("Save");
     settings.model.answer(Answer::KeySaved {
-        account: "stt.deepgram".into(),
+        account: "audio.deepgram".into(),
         result: Ok(()),
     });
     settings.render();
@@ -502,7 +502,7 @@ fn another_service_brings_its_own_options(mtm: MainThreadMarker) {
 }
 
 fn unreadable_settings_lock_the_window_until_confirmed(mtm: MainThreadMarker) {
-    let mut settings = Fixture::new(mtm, Err(StoreError::Settings), false);
+    let mut settings = Fixture::new(mtm, Err(StoreError::UnknownVersion), false);
     assert!(settings.shows("left as they are"));
     for title in ["Anything", "Mix up to 2", "One at a time"] {
         assert!(!settings.button(title).isEnabled(), "{title}");
@@ -533,7 +533,7 @@ fn macos_keeps_no_picture_of_the_window(mtm: MainThreadMarker) {
 fn macos_accepts_the_window_on_a_screen(mtm: MainThreadMarker) {
     show_unseen(&Fixture::ready(mtm, true).window, || {});
     show_unseen(
-        &Fixture::new(mtm, Err(StoreError::Settings), false).window,
+        &Fixture::new(mtm, Err(StoreError::UnknownVersion), false).window,
         || {},
     );
 }
@@ -592,12 +592,12 @@ fn about_says_what_micropop_is_and_links_to_the_website(mtm: MainThreadMarker) {
 }
 
 /// The places of the pages in the sidebar.
-const GENERAL: usize = 0;
-const DICTATION: usize = 2;
-const CONVERSATIONS: usize = 3;
-const TRANSLATION: usize = 4;
-const AUDIO: usize = 6;
-const TEXT: usize = 7;
+const GENERAL: usize = 1;
+const DICTATION: usize = 3;
+const PROMPTS: usize = 4;
+const TRANSLATION: usize = 5;
+const AUDIO: usize = 7;
+const TEXT: usize = 8;
 
 /// The window on the page at this place.
 fn on_page(mtm: MainThreadMarker, place: usize) -> Fixture {
@@ -644,7 +644,7 @@ fn type_into(settings: &Fixture, view: &NSView, text: &str) {
 fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, true);
     let sidebar = views::<NSTableView>(&settings.window).remove(0);
-    assert_eq!(sidebar.numberOfRows(), 8);
+    assert_eq!(sidebar.numberOfRows(), 9);
     assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(AUDIO));
     assert!(settings.shows("Turns what you say into text"));
     assert_eq!(settings.sent(), [], "showing a page is not choosing it");
@@ -652,7 +652,7 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
     for (place, pane, words) in [
         (GENERAL, Pane::General, "Keep history"),
         (DICTATION, Pane::Dictation, "Speak instead of typing"),
-        (CONVERSATIONS, Pane::Conversations, "Refine message"),
+        (PROMPTS, Pane::Prompts, "Refine message"),
         (TRANSLATION, Pane::Translation, "Translate while typing"),
         (AUDIO, Pane::Audio, "Turns what you say into text"),
         (TEXT, Pane::Text, "Writes the answers"),
@@ -733,7 +733,7 @@ fn headings_in_the_sidebar_are_no_pages(mtm: MainThreadMarker) {
     assert!(settings.shows("Features") && settings.shows("Providers"));
     assert!(settings.window.makeFirstResponder(Some(&sidebar)));
     // The arrow key passes over the heading.
-    for place in [TRANSLATION, CONVERSATIONS, DICTATION, GENERAL] {
+    for place in [TRANSLATION, PROMPTS, DICTATION, GENERAL] {
         settings.press(UP, NONE);
         assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(place));
     }
@@ -802,7 +802,7 @@ fn permissions_say_whether_they_are_given_and_help_to_give_them(mtm: MainThreadM
     assert!(settings.find_button("Allow…").is_none());
 }
 
-fn the_general_page_changes_sounds_and_history(mtm: MainThreadMarker) {
+fn the_general_page_changes_the_theme_sounds_and_history(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, GENERAL);
     let general = Action::General;
     let sounds = field_named::<NSSwitch>(&settings, "Play sounds");
@@ -810,6 +810,9 @@ fn the_general_page_changes_sounds_and_history(mtm: MainThreadMarker) {
     unsafe { sounds.performClick(None) };
     let on = general(GeneralAction::PlaySounds(true));
     assert_eq!(settings.settle(), [on]);
+
+    let dark = general(GeneralAction::Theme(Theme::Dark));
+    assert_eq!(settings.choose("Theme", "Dark"), [dark]);
 
     let keep = general(GeneralAction::Keep(Some(30)));
     assert_eq!(settings.choose("Keep history", "30 days"), [keep]);
@@ -836,7 +839,7 @@ fn getting_the_keyboard_is_reported(mtm: MainThreadMarker) {
 }
 
 fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
-    let mut settings = on_page(mtm, CONVERSATIONS);
+    let mut settings = on_page(mtm, PROMPTS);
     settings.click("Edit");
     let name = field_named::<NSTextField>(&settings, "Prompt name");
     assert_eq!(name.stringValue().to_string(), "Refine message");
@@ -861,7 +864,7 @@ fn a_prompt_is_edited_in_place(mtm: MainThreadMarker) {
 }
 
 fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
-    let mut settings = on_page(mtm, CONVERSATIONS);
+    let mut settings = on_page(mtm, PROMPTS);
     settings.click("Edit");
     settings.click("All Prompts");
     settings.click("Add Prompt");
@@ -873,7 +876,7 @@ fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
 }
 
 fn recording_a_prompt_s_shortcut_takes_the_keys(mtm: MainThreadMarker) {
-    let mut settings = on_page(mtm, CONVERSATIONS);
+    let mut settings = on_page(mtm, PROMPTS);
     settings.click("Edit");
     let recording = settings.click("Record");
     assert_eq!(recording, [Action::Prompt(PromptAction::Record)]);
@@ -890,7 +893,7 @@ fn recording_a_prompt_s_shortcut_takes_the_keys(mtm: MainThreadMarker) {
 fn with_models(mtm: MainThreadMarker) -> (Fixture, Retained<NSComboBox>) {
     let mut settings = on_page(mtm, TEXT);
     settings.model.answer(Answer::KeyFound {
-        account: "chat.claude".into(),
+        account: "text.claude".into(),
         found: Ok(true),
     });
     settings.model.answer(Answer::ModelsLoaded {
@@ -1044,7 +1047,7 @@ fn a_model_is_picked_with_the_mouse(mtm: MainThreadMarker) {
 fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, TEXT);
     let found = |found| Answer::KeyFound {
-        account: "chat.claude".into(),
+        account: "text.claude".into(),
         found: Ok(found),
     };
     let fields = |settings: &Fixture| {
@@ -1116,7 +1119,7 @@ fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
     assert_eq!(settings.click("Save"), [saved]);
 
     settings.model.answer(Answer::KeySaved {
-        account: "chat.claude".into(),
+        account: "text.claude".into(),
         result: Ok(()),
     });
     settings
@@ -1127,11 +1130,11 @@ fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
 }
 
 fn every_page_is_accepted_on_a_screen_and_fits_its_width(mtm: MainThreadMarker) {
-    for place in [GENERAL, DICTATION, CONVERSATIONS, AUDIO, TEXT] {
+    for place in [GENERAL, DICTATION, PROMPTS, AUDIO, TEXT] {
         let mut settings = on_page(mtm, place);
         let window = settings.window.clone();
         show_unseen(&window, || {
-            if place == CONVERSATIONS {
+            if place == PROMPTS {
                 settings.click("Edit");
                 settings.click("Delete…");
             }
@@ -1163,7 +1166,7 @@ fn a_page_starts_at_its_top(mtm: MainThreadMarker) {
     clip.scrollToPoint(NSPoint::new(0.0, top + 40.0));
     settings.render();
     assert!((scroll.documentVisibleRect().origin.y - top - 40.0).abs() < 1.0);
-    turn_to(&mut settings, CONVERSATIONS);
+    turn_to(&mut settings, PROMPTS);
     assert!((scroll.documentVisibleRect().origin.y - top).abs() < 1.0);
 }
 
@@ -1178,7 +1181,7 @@ fn audio_fits_with_every_language_chosen(mtm: MainThreadMarker) {
     model.act(Action::ChooseVoice("deepgram"));
     model.show_pane(Pane::Audio);
     model.answer(Answer::KeyFound {
-        account: "stt.deepgram".into(),
+        account: "audio.deepgram".into(),
         found: Ok(true),
     });
     for value in ["en", "uk", "de"] {
@@ -1208,7 +1211,7 @@ fn page_of(window: &NSWindow) -> Retained<NSScrollView> {
 run_checks![
     headings_in_the_sidebar_are_no_pages,
     opening_micropop_can_start_a_dictation,
-    the_general_page_changes_sounds_and_history,
+    the_general_page_changes_the_theme_sounds_and_history,
     opening_at_login_is_a_switch,
     permissions_say_whether_they_are_given_and_help_to_give_them,
     getting_the_keyboard_is_reported,

@@ -15,6 +15,7 @@ use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSPoint, NSString, ns_st
 use super::controls::{IconButton, listen_button, rounded};
 use super::keys::{KeyAction, KeyPress, edit_command, key_action};
 use super::language_menu::LanguageMenu;
+use super::logo;
 use super::menu_bar::Command;
 use super::microphone_menu::MicrophoneMenu;
 use super::notice::NoticeView;
@@ -209,7 +210,11 @@ impl Parts {
             NSFont::systemFontSize(),
             weight,
         )));
-        let status_row = line(mtm, &[&status_icon, &status_label]);
+        let logo = logo::tile(mtm, logo::SIDE);
+        let status_row = line(mtm, &[&logo, &status_icon, &status_label]);
+        // The icon belongs to the words, and not to the logo.
+        status_row.setCustomSpacing_afterView(12.0, &logo);
+        status_row.setCustomSpacing_afterView(5.0, &status_icon);
         let on_menu = Rc::new(on_menu);
         let languages = LanguageMenu::new(mtm, {
             let on_menu = Rc::clone(&on_menu);

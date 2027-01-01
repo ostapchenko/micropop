@@ -1,12 +1,10 @@
 //! The states of one dictation, from listening to closing.
 
-use std::time::{Duration, Instant};
+use crate::config::behavior::SAVE_INTERVAL;
+use std::time::Instant;
 
 use crate::services::Failure;
 use crate::speech::core::SpeechEvent;
-
-/// The shortest time between two saves of live text.
-const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How a dictation is recorded in History.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

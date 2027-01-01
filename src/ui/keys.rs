@@ -279,11 +279,12 @@ mod tests {
     }
 
     #[test]
-    fn command_a_x_v_and_z_edit() {
+    fn the_editing_keys_need_command_and_nothing_else() {
         for (key, command) in [
             (Key::A, EditCommand::SelectAll),
             (Key::X, EditCommand::Cut),
             (Key::V, EditCommand::Paste),
+            (Key::Y, EditCommand::Redo),
             (Key::Z, EditCommand::Undo),
         ] {
             assert_eq!(edit_command(key, COMMAND), Some(command));
