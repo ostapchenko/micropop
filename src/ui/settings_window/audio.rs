@@ -11,7 +11,7 @@ use super::Page;
 use super::controls::{Send, menu};
 use super::key_row::{KeyActions, KeyRow};
 use super::option_row::OptionRow;
-use crate::settings_model::{Action, AudioAction, SettingsModel, VoiceAction};
+use crate::settings_model::{Action, AudioAction, SettingsModel, VoiceAction, VoiceKey};
 use crate::ui::components::card::{Card, entry, hint, page, row, section};
 use crate::ui::components::label::Label;
 use crate::ui::components::layout::column;
@@ -21,6 +21,12 @@ const KEY_ACTIONS: KeyActions = KeyActions {
     edit: |empty| Action::Audio(AudioAction::EditKey { empty }),
     test: |key| Action::Audio(AudioAction::TestKey(key)),
     save: |key| Action::Audio(AudioAction::SaveKey(key)),
+};
+
+const VOICE_KEY_ACTIONS: KeyActions = KeyActions {
+    edit: |empty| Action::Voice(VoiceAction::EditKey { empty }),
+    test: |key| Action::Voice(VoiceAction::TestKey(key)),
+    save: |key| Action::Voice(VoiceAction::SaveKey(key)),
 };
 
 /// The controls for the audio provider, its key and its options, and for the voice provider.
@@ -34,6 +40,9 @@ pub(super) struct AudioPage {
     options: RefCell<Vec<OptionRow>>,
     voice: Picker<Action>,
     voice_help: Label,
+    voice_key: KeyRow,
+    /// Says where the key is set if it has no row here.
+    shared_key: Label,
     /// The row to choose a voice for a language.
     speaker_row: Retained<NSStackView>,
     speaker_language: Picker<Action>,
@@ -58,6 +67,8 @@ impl AudioPage {
         let card = Card::new(mtm, &[&provider_row, key.view(), &options_view]);
         let voice = menu(mtm, send, "Voice provider");
         let voice_help = hint(mtm, "");
+        let voice_key = KeyRow::new(mtm, send, VOICE_KEY_ACTIONS);
+        let shared_key = hint(mtm, "Uses the key saved under Speech to Text.");
         let speaker_language = menu(mtm, send, "Language of the voice");
         let speaker = menu(mtm, send, "Voice");
         let speaker_row = row(
@@ -76,9 +87,10 @@ impl AudioPage {
             &[
                 &entry(mtm, Label::new(mtm, "Provider").view(), &[voice.view()]),
                 voice_help.view(),
+                shared_key.view(),
             ],
         );
-        let voice_card = Card::new(mtm, &[&provider_row, &speaker_row]);
+        let voice_card = Card::new(mtm, &[&provider_row, voice_key.view(), &speaker_row]);
         let view = page(
             mtm,
             &[
@@ -107,6 +119,8 @@ impl AudioPage {
             options: RefCell::new(Vec::new()),
             voice,
             voice_help,
+            voice_key,
+            shared_key,
             speaker_row,
             speaker_language,
             speaker,
@@ -131,9 +145,19 @@ impl AudioPage {
         let id = chosen.map(|voice| voice.id);
         let place = voices.iter().position(|voice| Some(voice.id) == id);
         self.voice.select(place);
-        self.voice.view().setEnabled(model.can_change());
+        self.voice.view().setEnabled(model.can_choose_voice());
         let help = chosen.map_or("", |voice| voice.help);
         self.voice_help.set_or_hide(help);
+
+        let key = model.voice_key();
+        let shared = key == VoiceKey::Shared;
+        self.shared_key.view().setHidden(!shared);
+        self.voice_key
+            .view()
+            .setHidden(!matches!(key, VoiceKey::Own(_)));
+        if let VoiceKey::Own(key) = &key {
+            self.voice_key.render(key);
+        }
 
         let choices = model.voice_choices();
         self.speaker_row.setHidden(choices.is_none());

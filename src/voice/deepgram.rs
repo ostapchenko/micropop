@@ -117,8 +117,7 @@ impl VoiceService for DeepgramVoice {
 
     fn help(&self) -> &'static str {
         "Sounds more natural. Each text you listen to is sent to Deepgram, which charges for it. \
-         To save its key, choose Deepgram under Speech to Text for a moment. macOS reads the \
-         languages that Deepgram has no voice for."
+         macOS reads the languages that Deepgram has no voice for."
     }
 
     fn account(&self) -> Option<String> {

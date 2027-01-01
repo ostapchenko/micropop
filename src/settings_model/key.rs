@@ -98,6 +98,14 @@ impl Default for Key {
 }
 
 impl Key {
+    /// A key whose tests have numbers above this, so that those of another are no answer.
+    pub(super) fn counting_tests_from(tests: u64) -> Self {
+        Self {
+            tests,
+            ..Self::default()
+        }
+    }
+
     /// What the row shows. `usable` says whether keys can be used at all.
     pub(super) fn view(&self, usable: bool) -> KeyView {
         KeyView {

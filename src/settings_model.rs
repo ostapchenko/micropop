@@ -28,6 +28,7 @@ use login::Login;
 use own_model::OwnModels;
 use permissions::Permissions;
 use text::Text;
+use voice::Voice;
 
 pub use audio::{AudioAction, AudioInfo, OptionView};
 pub use general::{GeneralAction, GeneralView, KEEP_CHOICES, THEMES};
@@ -38,7 +39,7 @@ pub use permissions::{Permission, PermissionView};
 pub use prompts::{Editor, PromptAction, PromptRow};
 pub use text::{ModelList, TextAction, TextInfo, TextView, best, found, matching, search_hint};
 pub use translation::{TONES, TranslationAction, TranslationView};
-pub use voice::{VoiceAction, VoiceInfo, VoicesView};
+pub use voice::{VoiceAction, VoiceInfo, VoiceKey, VoicesView};
 
 /// A page of the window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -307,9 +308,7 @@ pub struct SettingsModel {
     audio: Audio,
     text: Text,
     own_models: OwnModels,
-    voices: Vec<VoiceInfo>,
-    /// The language whose voices are shown, once the owner has chosen one.
-    voice_language: Option<&'static str>,
+    voice: Voice,
     login: Login,
     permissions: Permissions,
     /// How many days the owner wants to keep History, while asked whether to delete the rest.
@@ -334,8 +333,7 @@ impl SettingsModel {
             audio: Audio::new(services),
             text: Text::default(),
             own_models: OwnModels::default(),
-            voices: Vec::new(),
-            voice_language: None,
+            voice: Voice::default(),
             login: Login::default(),
             permissions: Permissions::default(),
             shorter_keep: None,
@@ -439,6 +437,9 @@ impl SettingsModel {
         if !self.audio.key.is_saving() {
             self.audio.key.start_afresh();
         }
+        if !self.voice.key.is_saving() {
+            self.voice.key.start_afresh();
+        }
         if !self.text.key.is_saving() {
             self.text.start_afresh();
         }
@@ -452,6 +453,7 @@ impl SettingsModel {
         } else {
             self.find_key()
         };
+        effects.extend(self.find_voice_key());
         if let Some(service) = self.text_service().copied()
             && !self.text.key.is_saving()
         {
@@ -548,6 +550,8 @@ impl SettingsModel {
                 let mut effects = self.own_key_found(&account, &found);
                 if self.account().as_ref() == Some(&account) {
                     self.audio.key.found(found);
+                } else if self.own_account().as_ref() == Some(&account) {
+                    self.voice.key.found(found);
                 } else if let Some(service) = self.text_service().copied()
                     && text_account(service.id) == account
                 {
@@ -577,7 +581,9 @@ impl SettingsModel {
                 let name = self
                     .audio_service()
                     .map_or("The service", |service| service.name);
-                self.audio.key.tested(test, result, name);
+                self.audio.key.tested(test, result.clone(), name);
+                let name = self.voice().map_or("The service", |voice| voice.name);
+                self.voice.key.tested(test, result, name);
                 Vec::new()
             }
         }
@@ -695,6 +701,8 @@ impl SettingsModel {
     fn key_saved(&mut self, account: &str, result: Result<(), SecretError>) -> Vec<Effect> {
         let (mut effects, trouble) = if self.account().as_deref() == Some(account) {
             (Vec::new(), self.audio.key.saved(result))
+        } else if self.own_account().as_deref() == Some(account) {
+            (Vec::new(), self.voice.key.saved(result))
         } else if let Some(service) = self.text_service().copied() {
             self.text.key_saved(&service, result, self.open)
         } else {
@@ -858,6 +866,7 @@ impl SettingsModel {
         // Also stops recording.
         let effects = self.edit(None);
         self.audio.key.close();
+        self.voice.key.close();
         self.text.key.close();
         self.login.close();
         self.shorter_keep = None;

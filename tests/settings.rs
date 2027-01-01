@@ -130,6 +130,7 @@ impl Fixture {
             id,
             name,
             help,
+            account: (id == "echo").then(|| "audio.second".into()),
             voices: if id == "echo" { VOICES } else { &[] },
         };
         let mut model = SettingsModel::new(vec![
@@ -452,6 +453,20 @@ fn the_voice_is_chosen_below_the_audio_provider(mtm: MainThreadMarker) {
     assert_eq!(chosen_in(&settings, "Voice"), "Luc");
     settings.choose("Language of the voice", "English");
     assert_eq!(chosen_in(&settings, "Voice"), "Ann");
+}
+
+fn the_key_of_a_voice_has_a_row_unless_it_is_shown_above(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, AUDIO);
+    settings.choose("Voice provider", "Echo");
+    let field = views::<NSSecureTextField>(&settings.window).remove(1);
+    assert!(!field.isHiddenOrHasHiddenAncestor());
+    type_into(&settings, &field, SECRET);
+    let edited = Action::Voice(VoiceAction::EditKey { empty: false });
+    assert_eq!(settings.settle(), [edited]);
+
+    settings.choose("Audio provider", "Second");
+    assert!(field.isHiddenOrHasHiddenAncestor());
+    assert!(settings.shows("Uses the key saved under Speech to Text."));
 }
 
 fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
@@ -1216,10 +1231,11 @@ fn the_model_row_says_what_is_going_on(mtm: MainThreadMarker) {
 fn each_service_has_a_key_field_of_its_own(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, TEXT);
     let fields = views::<NSSecureTextField>(&settings.window);
-    let [dictation, text] = &*fields else {
-        panic!("expected two key fields");
+    let [dictation, voice, text] = &*fields else {
+        panic!("expected three key fields");
     };
     assert!(dictation.isHiddenOrHasHiddenAncestor());
+    assert!(voice.isHiddenOrHasHiddenAncestor());
     type_into(&settings, text, SECRET);
     let edited = Action::Text(TextAction::EditKey { empty: false });
     assert_eq!(settings.settle(), [edited]);
@@ -1378,6 +1394,7 @@ run_checks![
     keys_are_recorded_only_while_recording,
     losing_the_keyboard_and_closing_are_reported,
     the_voice_is_chosen_below_the_audio_provider,
+    the_key_of_a_voice_has_a_row_unless_it_is_shown_above,
     an_option_with_one_choice_is_a_menu,
     several_choices_are_added_from_a_menu_up_to_the_limit,
     a_choice_is_removed_with_a_click_or_the_keyboard,

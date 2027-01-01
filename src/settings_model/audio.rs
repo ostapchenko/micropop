@@ -163,7 +163,8 @@ impl SettingsModel {
     /// Whether another service can be chosen now. The key of this one may still be on its way.
     #[must_use]
     pub fn can_choose_audio(&self) -> bool {
-        self.can_change() && !self.audio.key.is_saving()
+        // The key of the voice would get this row, or one of its own.
+        self.can_change() && !self.audio.key.is_saving() && !self.voice.key.is_saving()
     }
 
     /// The rows of the chosen service's options.
@@ -241,6 +242,7 @@ impl SettingsModel {
             self.audio.picking.clear();
             self.audio.key.start_afresh();
             effects.extend(self.find_key());
+            effects.extend(self.start_voice_key());
         }
         effects
     }
