@@ -34,11 +34,12 @@ enum Entry {
 }
 
 /// The list: what Micropop does, and below it who does the work.
-const ENTRIES: [Entry; 7] = [
+const ENTRIES: [Entry; 8] = [
     Entry::Page(Pane::General),
     Entry::Heading("Features"),
     Entry::Page(Pane::Dictation),
     Entry::Page(Pane::Conversations),
+    Entry::Page(Pane::Translation),
     Entry::Heading("Providers"),
     Entry::Page(Pane::Audio),
     Entry::Page(Pane::Text),
@@ -54,6 +55,7 @@ fn look(pane: Pane) -> (&'static str, &'static str, Retained<NSColor>) {
             "text.bubble.fill",
             NSColor::systemOrangeColor(),
         ),
+        Pane::Translation => ("Translation", "translate", NSColor::systemGreenColor()),
         Pane::Audio => ("Audio", "waveform", NSColor::systemTealColor()),
         Pane::Text => ("Text", "sparkles", NSColor::systemBlueColor()),
     }

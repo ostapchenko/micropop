@@ -39,6 +39,7 @@ use crate::services::FailureKind;
 use crate::services::Switcher;
 use crate::settings::OptionValues;
 use crate::settings::Settings;
+use crate::settings_model::Permission;
 use crate::settings_model::SettingsModel;
 use crate::settings_model::Test;
 use crate::settings_model::TestedKey;
@@ -59,6 +60,7 @@ use crate::typing::RunningApp;
 use crate::typing::TypingError;
 use crate::ui::conversation_popup::Scene;
 use crate::ui::dictation_popup::Stage;
+use crate::ui::translation_popup::Scene as TranslationScene;
 use global_hotkey::hotkey::HotKey;
 use std::cell::RefCell;
 use std::mem;
@@ -73,9 +75,10 @@ use tempfile::TempDir;
 use super::*;
 use crate::audio;
 use crate::dictation::Next;
-use crate::store::{About, Store};
+use crate::store::{About, Store, Translated, TranslationEntry};
 use crate::text::{self, Role};
 use crate::ui::conversation_popup;
+use crate::voice::{Passage, Reading};
 use tokio::sync::oneshot;
 
 const ENTER: Event = Event::Enter { repeat: false };
@@ -83,6 +86,7 @@ const KEY: &str = "secret-key";
 
 /// What the controller had done, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "a test keeps a handful")]
 pub(super) enum Call {
     Show,
     BringBack,
@@ -103,6 +107,7 @@ pub(super) enum Call {
     FindLogin,
     ChangeLogin(bool),
     OpenLoginItems,
+    OpenPrivacySettings(Permission),
     FindKey(String),
     SaveKey(String, ApiKey),
     TestKey(Test, String, TestedKey),
@@ -114,6 +119,9 @@ pub(super) enum Call {
     PauseShortcuts,
     ResumeShortcuts,
     Render,
+    ReadSelection,
+    /// The provider, the text and the language.
+    ReadAloud(&'static str, String, String),
     ReadKey(String),
     RequestMicrophone,
     StartSpeech(OptionValues),
@@ -132,6 +140,47 @@ pub(super) enum Call {
     Discard,
     Flush,
     After(Duration, Timer),
+}
+
+/// A voice provider. Only `macos` speaks Hebrew, and nobody speaks Japanese.
+struct FakeVoice(&'static str);
+
+impl VoiceService for FakeVoice {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn help(&self) -> &'static str {
+        ""
+    }
+
+    fn account(&self) -> Option<String> {
+        (self.0 == "deepgram").then(|| "stt.deepgram".into())
+    }
+
+    fn speaks(&self, language: &str) -> bool {
+        match language {
+            "ja" => false,
+            "he" => self.0 == "macos",
+            _ => true,
+        }
+    }
+
+    fn read(
+        &self,
+        _mtm: objc2::MainThreadMarker,
+        _rt: &tokio::runtime::Handle,
+        _key: ApiKey,
+        _text: String,
+        _language: &str,
+        _on_end: crate::voice::OnEnd,
+    ) -> Reading {
+        unreachable!("the platform is fake")
+    }
 }
 
 type Log = Rc<RefCell<Vec<Call>>>;
@@ -165,8 +214,9 @@ pub(super) struct FakePlatform {
     /// Pages of History asked for and not answered yet.
     pub(super) loads: Vec<Load>,
     _folder: TempDir,
-    access: MicAccess,
-    readiness: Readiness,
+    pub(super) access: MicAccess,
+    pub(super) readiness: Readiness,
+    pub(super) opens_links: bool,
     pub(super) copy_result: Result<(), CopyError>,
     typing_result: Result<(), TypingError>,
     pub(super) shortcut_result: Result<(), ShortcutError>,
@@ -183,10 +233,17 @@ pub(super) struct FakePlatform {
     /// Whether the conversation pop-up has the keyboard.
     pub(super) chat_focused: bool,
     pub(super) cursor: Cursor,
+    /// What the translation pop-up shows.
+    pub(super) desk: Option<DeskShown>,
     /// What the conversation pop-up shows.
     pub(super) scene: Option<SceneShown>,
     /// Tells for each answer asked for whether it still runs.
     pub(super) sent: Vec<oneshot::Receiver<()>>,
+    /// Tells for each text read aloud whether it still is.
+    pub(super) voices: Vec<oneshot::Receiver<()>>,
+    pub(super) voice: Option<Session>,
+    /// What the pop-up shows as being read aloud.
+    pub(super) reading: Option<Passage>,
     pub(super) menu: Vec<String>,
     /// What the language menu offers.
     pub(super) languages: Option<Switcher>,
@@ -203,6 +260,16 @@ pub(super) struct SceneShown {
     pub(super) notice: Option<Notice>,
 }
 
+/// As [`SceneShown`], for a translation.
+#[derive(Debug, Clone)]
+pub(super) struct DeskShown {
+    pub(super) source: String,
+    pub(super) result: String,
+    pub(super) from: Option<String>,
+    pub(super) to: String,
+    pub(super) notice: Option<Notice>,
+}
+
 impl FakePlatform {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
@@ -213,6 +280,7 @@ impl FakePlatform {
             _folder: folder,
             access: MicAccess::Allowed,
             readiness: Readiness::Ready,
+            opens_links: true,
             copy_result: Ok(()),
             typing_result: Ok(()),
             shortcut_result: Ok(()),
@@ -226,8 +294,12 @@ impl FakePlatform {
             popup: None,
             chat_focused: true,
             cursor: Cursor::default(),
+            desk: None,
             scene: None,
             sent: Vec::new(),
+            voices: Vec::new(),
+            voice: None,
+            reading: None,
             menu: Vec::new(),
             languages: None,
         }
@@ -313,6 +385,33 @@ impl Asking for FakePlatform {
     }
 }
 
+impl Speaking for FakePlatform {
+    fn read_aloud(
+        &mut self,
+        session: Session,
+        service: Arc<dyn VoiceService>,
+        _key: ApiKey,
+        text: String,
+        language: &str,
+    ) -> Reading {
+        self.voice = Some(session);
+        self.log(Call::ReadAloud(service.id(), text, language.into()));
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        self.voices.push(cancelled);
+        Reading::new(cancel)
+    }
+
+    fn show_reading(&mut self, passage: Option<Passage>) {
+        self.reading = passage;
+    }
+}
+
+impl Selection for FakePlatform {
+    fn read_selection(&mut self, _session: Session) {
+        self.log(Call::ReadSelection);
+    }
+}
+
 impl Popups for FakePlatform {
     fn show(&mut self, popup: Popup) {
         self.popup = Some(popup);
@@ -368,11 +467,23 @@ impl Popups for FakePlatform {
         self.log(Call::Render);
     }
 
-    fn conversation_has_keyboard(&mut self) -> bool {
+    fn render_translation(&mut self, scene: &TranslationScene<'_>, notice: Option<&Notice>) {
+        let translation = scene.translation;
+        self.desk = Some(DeskShown {
+            source: translation.source().into(),
+            result: translation.result().into(),
+            from: translation.from().map(str::to_owned),
+            to: translation.to().into(),
+            notice: notice.cloned(),
+        });
+        self.log(Call::Render);
+    }
+
+    fn has_keyboard(&mut self, _popup: Popup) -> bool {
         self.chat_focused
     }
 
-    fn draft_cursor(&mut self) -> Cursor {
+    fn cursor(&mut self, _popup: Popup) -> Cursor {
         self.cursor.clone()
     }
 
@@ -474,6 +585,11 @@ impl Preferences for FakePlatform {
         self.log(Call::OpenLoginItems);
     }
 
+    fn open_privacy_settings(&mut self, permission: Permission) -> bool {
+        self.log(Call::OpenPrivacySettings(permission));
+        self.opens_links
+    }
+
     fn find_key(&mut self, account: String) {
         self.log(Call::FindKey(account));
     }
@@ -524,6 +640,10 @@ impl Archive for FakePlatform {
 
     fn save_conversation(&mut self, entry: &ConversationEntry, record: Record, kind: SaveKind) {
         entry.save(&mut self.store, &record, kind).unwrap();
+    }
+
+    fn save_translation(&mut self, entry: &TranslationEntry, translated: Translated) {
+        entry.save(&mut self.store, &translated).unwrap();
     }
 
     fn load_conversation(&mut self, id: i64) {
@@ -587,7 +707,15 @@ impl Rig {
     }
 
     fn launched_by(login: bool) -> Self {
-        let mut controller = Controller::new(FakePlatform::new(), audio::all(), text::all());
+        let mut controller = Controller::new(
+            FakePlatform::new(),
+            audio::all(),
+            text::all(),
+            vec![
+                Arc::new(FakeVoice("macos")),
+                Arc::new(FakeVoice("deepgram")),
+            ],
+        );
         controller.launch(login);
         Self {
             controller,
@@ -757,7 +885,7 @@ impl Rig {
             .rev()
             .map(|entry| match entry.about {
                 About::Dictation(status) => (entry.text, status),
-                About::Conversation { .. } => panic!("not a dictation"),
+                About::Conversation { .. } | About::Translation { .. } => panic!("not a dictation"),
             })
             .collect()
     }
@@ -822,8 +950,9 @@ fn loaded_settings_set_the_shortcut_and_open_the_first_dictation() {
         rig.calls(),
         [
             sets("dictation", "ctrl+shift+KeyM"),
-            sets("prompt.refine", "ctrl+shift+KeyR"),
-            sets("prompt.question", "ctrl+shift+KeyA"),
+            sets("translation", "ctrl+shift+KeyT"),
+            sets("prompt.refine", "ctrl+shift+KeyE"),
+            sets("prompt.question", "ctrl+shift+KeyQ"),
             Call::After(Duration::from_hours(1), Timer::Purge),
             Call::Render,
             Call::Show,
@@ -1882,6 +2011,21 @@ fn the_shortcut_opens_then_finishes_and_inserts() {
 
     assert_eq!(typed(&rig.calls()), "hello");
     assert!(!rig.is_open());
+}
+
+#[test]
+fn the_shortcut_returns_to_a_listening_dictation_from_another_app_and_finishes_it() {
+    let mut rig = Rig::listening();
+    rig.say("hello");
+    rig.calls();
+    rig.controller.platform.chat_focused = false;
+    shortcut(&mut rig);
+    let calls = rig.calls();
+    assert_eq!(calls[..2], [Call::Focus, Call::FinishSpeech]);
+    assert!(!calls.contains(&Call::Show), "it is not a new one");
+    rig.speech(SpeechEvent::Finished);
+    rig.insert();
+    assert_eq!(typed(&rig.calls()), "hello");
 }
 
 #[test]

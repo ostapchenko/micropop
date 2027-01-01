@@ -72,12 +72,12 @@ func appIcon(_ pixels: Int) -> Data {
             roundedRect: CGRect(x: margin, y: margin, width: tile, height: tile),
             cornerWidth: corner, cornerHeight: corner, transform: nil))
     context.clip()
-    let violet = [
-        NSColor(red: 0.46, green: 0.40, blue: 1, alpha: 1).cgColor,
-        NSColor(red: 0.20, green: 0.14, blue: 0.52, alpha: 1).cgColor,
+    let graphite = [
+        NSColor(red: 0.44, green: 0.44, blue: 0.44, alpha: 1).cgColor,
+        NSColor(red: 0.13, green: 0.13, blue: 0.13, alpha: 1).cgColor,
     ]
     let gradient = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: violet as CFArray, locations: [0, 1])!
+        colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: graphite as CFArray, locations: [0, 1])!
     context.drawLinearGradient(
         gradient, start: CGPoint(x: 0, y: canvas), end: CGPoint(x: canvas, y: 0), options: [])
 

@@ -11,7 +11,7 @@ use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 /// Seconds between two pictures. Smooth enough for soft movement, at half the display's work.
 pub(super) const FRAME: f64 = 1.0 / 30.0;
 
-/// From the violet of the app icon to pink, as red, green and blue.
+/// From violet to pink, as red, green and blue.
 const FIRST_COLOR: [f64; 3] = [0.46, 0.40, 1.0];
 const LAST_COLOR: [f64; 3] = [0.93, 0.38, 0.80];
 
@@ -85,4 +85,44 @@ fn timer(
     // keep things moving while a menu is open.
     unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
     timer
+}
+
+/// The part of `whole` to show after `shown`. The further behind, the bigger the step, so that
+/// the typing is never late by much.
+pub(super) fn typed_further<'a>(shown: &str, whole: &'a str) -> &'a str {
+    let Some(rest) = whole.strip_prefix(shown) else {
+        return whole;
+    };
+    let step = rest.chars().count().div_ceil(6);
+    let end = rest
+        .char_indices()
+        .nth(step)
+        .map_or(rest.len(), |(place, _)| place);
+    whole.get(..shown.len() + end).unwrap_or(whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_moves_on_faster_the_further_it_is_behind() {
+        assert_eq!(typed_further("", "Hello"), "H");
+        assert_eq!(typed_further("Hell", "Hello"), "Hello");
+        assert_eq!(typed_further("", &"a".repeat(600)).len(), 100);
+        assert_eq!(typed_further("é", "éß👋"), "éß");
+        assert_eq!(typed_further("old", "new"), "new", "another text");
+    }
+
+    #[test]
+    fn even_a_long_answer_is_typed_out_within_seconds() {
+        let whole = "word ".repeat(2_000);
+        let mut shown = "";
+        let mut frames = 0;
+        while shown != whole {
+            shown = typed_further(shown, &whole);
+            frames += 1;
+        }
+        assert!(frames < 90, "{frames}");
+    }
 }

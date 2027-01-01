@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::audio::AudioService;
+use crate::draft::Voice;
 use crate::microphones::Device;
 use crate::notice::NoticeAction;
 use crate::secrets::{ApiKey, SecretError};
@@ -12,9 +13,10 @@ use crate::services::{Failure, FailureKind, in_use};
 use crate::settings::{OptionValues, Settings, audio_account};
 use crate::speech::core::SpeechEvent;
 use crate::speech::microphone::MicAccess;
+use crate::ui::conversation_popup::Listening;
 
 use super::platform::Speech;
-use super::{Controller, Open, Platform, Session, Sound, TICK, Timer, failure_notice};
+use super::{Controller, Open, Platform, Session, Sound, TICK, Timer, Work, failure_notice};
 
 /// What a dictation needs to start recording, as chosen when it was opened.
 #[derive(Clone)]
@@ -67,6 +69,8 @@ impl<S> Recording<S> {
 impl<P: Platform> Controller<P> {
     /// Starts a recording for the open pop-up with the provider chosen now.
     pub(super) fn start_listening(&mut self, now: Instant) {
+        // The microphone would hear the voice.
+        self.stop_reading();
         let plan = self.wanted_plan();
         let session = self.next_session();
         let Some(open) = &mut self.open else { return };
@@ -86,7 +90,14 @@ impl<P: Platform> Controller<P> {
 
     /// How to record with what is chosen now.
     pub(super) fn wanted_plan(&self) -> Option<Plan> {
-        plan(self.settings.current()?, &self.audio_services)
+        let plan = plan(self.settings.current()?, &self.audio_services)?;
+        Some(match self.open.as_ref().map(|open| &open.work) {
+            Some(Work::Translation(desk)) => Plan {
+                options: plan.service.listening_for(&plan.options, &desk.spoken()),
+                ..plan
+            },
+            Some(Work::Dictation { .. } | Work::Conversation(_)) | None => plan,
+        })
     }
 
     /// Goes on with the key that a recording waits for.
@@ -151,6 +162,9 @@ impl<P: Platform> Controller<P> {
 
     /// Goes on after the owner has decided about the microphone.
     pub(crate) fn microphone_answered(&mut self, session: Session, granted: bool, now: Instant) {
+        if self.settings.is_open() {
+            self.find_permissions();
+        }
         let Some(open) = recording(&mut self.open, session) else {
             return;
         };
@@ -273,6 +287,17 @@ impl<P: Platform> Controller<P> {
                 Sound::Stopped
             });
         }
+    }
+}
+
+/// What a text box shows of the microphone that writes into it.
+pub(super) fn listening<S>(voice: Voice, microphone: &Microphone<S>) -> Listening {
+    match (voice, microphone) {
+        (Voice::Off, _) => Listening::Off,
+        (Voice::Listening, Microphone::Asking(_)) => Listening::WaitingForPermission,
+        (Voice::Listening, Microphone::On(_)) => Listening::On,
+        (Voice::Listening, _) => Listening::Starting,
+        (Voice::Finishing, _) => Listening::Finishing,
     }
 }
 

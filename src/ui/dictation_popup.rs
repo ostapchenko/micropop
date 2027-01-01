@@ -7,11 +7,12 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSButton, NSColor, NSFont, NSFontWeightMedium, NSImageView, NSStackView, NSStackViewGravity,
-    NSTextField, NSView,
+    NSBox, NSButton, NSColor, NSFont, NSFontWeightMedium, NSImageView, NSLayoutConstraint,
+    NSStackView, NSStackViewGravity, NSTextField, NSView, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSEdgeInsets, NSObject, NSPoint, NSString, ns_string};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSPoint, NSString, ns_string};
 
+use super::controls::{IconButton, listen_button, rounded};
 use super::keys::{KeyAction, KeyPress, edit_command, key_action};
 use super::language_menu::LanguageMenu;
 use super::menu_bar::Command;
@@ -19,8 +20,9 @@ use super::microphone_menu::MicrophoneMenu;
 use super::notice::NoticeView;
 use super::panel::Panel;
 use super::text_box::TextBox;
+use super::tip::Side;
 use super::waveform::{Motion, Waveform};
-use super::{column, line, symbol};
+use super::{column, line, shade, symbol};
 use crate::dictation::{Event, Next, State};
 use crate::level::Level;
 use crate::microphones::{Device, Devices, MenuEvent};
@@ -30,6 +32,10 @@ use crate::services::Switcher;
 const WIDTH: f64 = 480.0;
 const MARGIN: f64 = 16.0;
 const MAX_LINES: usize = 10;
+/// How far the field reaches beyond the text in it, and how it looks.
+const FIELD_MARGIN: (f64, f64) = (8.0, 5.0);
+const FIELD_RADIUS: f64 = 8.0;
+const FIELD_SHADE: f64 = 0.08;
 
 /// How far a dictation has come, as the owner sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,10 +124,17 @@ impl DictationPopup {
     /// Closes the pop-up and empties it; the next text rendered starts afresh.
     pub fn hide(&self) {
         self.parts.text_box.end_composing();
+        self.parts.listen.end_tip();
         self.parts.panel.hide();
         self.parts.waveform.set(Motion::Hidden);
         self.parts.text_box.set_text("");
         self.parts.shown.replace(None);
+    }
+
+    /// Whether the pop-up has the keyboard.
+    #[must_use]
+    pub fn has_keyboard(&self) -> bool {
+        self.parts.panel.has_keyboard()
     }
 
     /// Gives the open pop-up the keyboard again.
@@ -135,6 +148,11 @@ impl DictationPopup {
     /// until the pop-up has been hidden or listens again.
     pub fn render(&self, stage: &Stage, text: &str, notice: Option<&Notice>) {
         self.parts.render(stage, text, notice);
+    }
+
+    /// Shows whether the text is being read aloud.
+    pub fn set_reading(&self, reading: bool) {
+        listen_button(&self.parts.listen, reading);
     }
 
     /// Offers these microphones and shows the one in use.
@@ -157,10 +175,13 @@ struct Parts {
     languages: LanguageMenu,
     microphones: MicrophoneMenu,
     text_box: TextBox,
+    /// Behind the text once it can be edited, so that it looks like a field.
+    field: Retained<NSBox>,
     notice: NoticeView,
     /// Where the buttons are once there is something to insert.
     waveform: Waveform,
     buttons: [Retained<NSButton>; 2],
+    listen: IconButton,
     hint: Retained<NSTextField>,
     // The buttons hold their target weakly.
     _target: Retained<ButtonTarget>,
@@ -219,11 +240,21 @@ impl Parts {
         )));
         hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let waveform = Waveform::new(mtm, level);
-        let bottom_row = line(mtm, &[waveform.view(), &insert, &copy]);
+        let listen = IconButton::new(mtm, Side::Above, {
+            let this = this.clone();
+            move || {
+                if let Some(parts) = this.upgrade() {
+                    (parts.on_event)(Event::Listen);
+                }
+            }
+        });
+        listen_button(&listen, false);
+        let bottom_row = line(mtm, &[waveform.view(), &insert, &copy, listen.view()]);
         bottom_row.addView_inGravity(&hint, NSStackViewGravity::Trailing);
 
         let rows = [&status_row, text_box.view(), notice.view(), &bottom_row];
         let content = full_rows(mtm, &rows);
+        let field = field_behind(mtm, text_box.view(), &content);
         let panel = Panel::new(mtm, &content, {
             let this = this.clone();
             move |press| this.upgrade().is_some_and(|parts| parts.key(press))
@@ -236,9 +267,11 @@ impl Parts {
             languages,
             microphones,
             text_box,
+            field,
             notice,
             waveform,
             buttons: [insert, copy],
+            listen,
             hint,
             _target: target,
             on_event,
@@ -274,10 +307,12 @@ impl Parts {
                 // An earlier dictation may have ended with this same text.
                 self.text_box.forget_edits();
                 self.text_box.set_editable(true);
-                self.text_box.select_all();
+                // Not selected: a stray key would replace all of it.
+                self.text_box.place_cursor_at_end();
             }
             TextUpdate::Keep => {}
         }
+        self.field.setHidden(!self.text_box.is_editable());
         self.show_choices();
         self.panel.fit();
     }
@@ -302,6 +337,8 @@ impl Parts {
         for button in &self.buttons {
             button.setHidden(!has_buttons(state, empty));
         }
+        let readable = !empty && has_buttons(state, empty);
+        self.listen.view().setHidden(!readable);
     }
 
     fn edited(&self) {
@@ -321,6 +358,7 @@ impl Parts {
             KeyAction::Copy => self.copy(),
             KeyAction::Escape => (self.on_event)(Event::Escape),
             KeyAction::Run(command) => (self.on_command)(command),
+            KeyAction::Swap => return false,
             KeyAction::PassThrough => {
                 let Some(command) = edit_command(press.key, press.modifiers) else {
                     return false;
@@ -400,12 +438,38 @@ fn full_rows(mtm: MainThreadMarker, rows: &[&NSView]) -> Retained<NSStackView> {
     column
 }
 
+/// A hidden field around the text. It takes no room, so that showing it moves nothing.
+fn field_behind(mtm: MainThreadMarker, text: &NSView, content: &NSStackView) -> Retained<NSBox> {
+    let field = rounded(mtm, FIELD_RADIUS);
+    field.setBorderWidth(0.0);
+    field.setFillColor(&shade(FIELD_SHADE));
+    field.setHidden(true);
+    field.setTranslatesAutoresizingMaskIntoConstraints(false);
+    content.addSubview_positioned_relativeTo(&field, NSWindowOrderingMode::Below, None);
+    let (x, y) = FIELD_MARGIN;
+    NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&[
+        field
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&text.topAnchor(), -y),
+        field
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&text.bottomAnchor(), y),
+        field
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&text.leadingAnchor(), -x),
+        field
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&text.trailingAnchor(), x),
+    ]));
+    field
+}
+
 /// What a render does to the text box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextUpdate {
     /// Show the live text, read-only, with its end in view.
     Follow,
-    /// Show the final text, select it and let the owner edit it.
+    /// Show the final text with the cursor at its end, and let the owner edit it.
     HandOver,
     /// Leave the box alone: the owner's edits in it are newer than what is rendered.
     Keep,
@@ -452,7 +516,7 @@ fn status(stage: &Stage) -> &'static str {
         Stage::WaitingForPermission => "Waiting for microphone permission",
         Stage::Running(State::Listening) => "Listening",
         Stage::Running(State::Finishing { .. }) => "Finishing…",
-        Stage::Running(State::Finished) => "Finished",
+        Stage::Running(State::Finished) => "Ready to edit or insert",
         Stage::Running(State::Failed(_)) => "Failed",
         Stage::Running(State::Closed) => "Closed",
     }
@@ -519,7 +583,7 @@ mod tests {
             ),
             (Stage::Running(State::Listening), "Listening"),
             (Stage::Running(FINISHING), "Finishing…"),
-            (Stage::Running(State::Finished), "Finished"),
+            (Stage::Running(State::Finished), "Ready to edit or insert"),
             (Stage::Running(failed()), "Failed"),
         ] {
             assert_eq!(status(&stage), words);

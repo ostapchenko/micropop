@@ -7,12 +7,14 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAttributedStringNSStringDrawing, NSAutoresizingMaskOptions, NSColor, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutConstraint, NSScrollView,
-    NSStringDrawing, NSTextInputClient, NSTextInputTraitType, NSTextView, NSView,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutConstraint, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSScrollView, NSStringDrawing, NSTextInputClient,
+    NSTextInputTraitType, NSTextView, NSView,
 };
 use objc2_foundation::{NSDictionary, NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::keys::EditCommand;
+use super::rich_text::rich;
 use super::shade;
 use crate::conversation::Cursor;
 
@@ -215,6 +217,33 @@ impl TextBox {
         }
     }
 
+    /// Shows Markdown as it is meant to look. What is selected stays, as far as it is there.
+    pub(super) fn show_markdown(&self, text: &str) {
+        let selected = self.view.selectedRange();
+        let text = rich(text, FONT_SIZE);
+        // SAFETY: the view keeps its text storage for as long as it lives.
+        if let Some(storage) = unsafe { self.view.textStorage() } {
+            self.view.quietly(|| storage.setAttributedString(&text));
+        }
+        let end = text.length();
+        let start = selected.location.min(end);
+        let length = selected.length.min(end - start);
+        self.view.setSelectedRange(NSRange::new(start, length));
+    }
+
+    /// Shows a text in the one style there is, after [`show_markdown`](Self::show_markdown).
+    pub(super) fn show_source(&self, text: &str) {
+        // An empty text in between takes the styles with it.
+        self.set_text("");
+        // SAFETY: the attributes have the types their names ask for.
+        unsafe { self.view.setTypingAttributes(&plain_style()) };
+        self.set_text(text);
+        self.view
+            .setFont(Some(&NSFont::systemFontOfSize(FONT_SIZE)));
+        self.view.setTextColor(Some(&NSColor::labelColor()));
+        self.forget_edits();
+    }
+
     /// The text before, in and after the selection.
     #[must_use]
     pub fn cursor(&self) -> Cursor {
@@ -225,6 +254,18 @@ impl TextBox {
             selected: text.substringWithRange(selected).to_string(),
             after: text.substringFromIndex(selected.end()).to_string(),
         }
+    }
+
+    /// Puts the cursor at the end of the text, and brings it into view.
+    pub fn place_cursor_at_end(&self) {
+        self.place_cursor(self.view.string().length());
+        self.scroll_to_cursor();
+    }
+
+    /// Whether the owner can change the text.
+    #[must_use]
+    pub fn is_editable(&self) -> bool {
+        self.view.isEditable()
     }
 
     /// Puts the cursor after this many UTF-16 units.
@@ -285,7 +326,12 @@ impl TextBox {
                     undo.undo();
                 }
             }
-            EditCommand::Cut | EditCommand::Paste | EditCommand::Undo => {}
+            EditCommand::Redo if editable => {
+                if let Some(undo) = self.view.undoManager() {
+                    undo.redo();
+                }
+            }
+            EditCommand::Cut | EditCommand::Paste | EditCommand::Undo | EditCommand::Redo => {}
         }
     }
 
@@ -308,14 +354,46 @@ impl TextBox {
 
     /// Gives the box the height its text needs. The width must have been laid out.
     pub fn fit(&self) {
+        if self.scroll.is_none() {
+            if let Some(height) = self.exact_height() {
+                self.height.setConstant(height.max(self.line_height));
+            }
+        } else if let Some(lines) = self.lines() {
+            self.set_lines(lines);
+        }
+    }
+
+    /// How many lines the text takes, up to the limit.
+    pub(super) fn lines(&self) -> Option<usize> {
         // SAFETY: the view keeps both for as long as it lives.
         let (layout, container) = unsafe { (self.view.layoutManager(), self.view.textContainer()) };
-        if let (Some(layout), Some(container)) = (layout, container) {
-            layout.ensureLayoutForTextContainer(&container);
-            let used = layout.usedRectForTextContainer(&container).size.height;
-            let lines = line_count(used, self.line_height, self.max_lines);
-            self.height
-                .setConstant(box_height(lines, self.line_height, self.max_lines));
+        let (layout, container) = (layout?, container?);
+        layout.ensureLayoutForTextContainer(&container);
+        let used = layout.usedRectForTextContainer(&container).size.height;
+        Some(line_count(used, self.line_height, self.max_lines))
+    }
+
+    /// The height of what is in the box, whose parts can have different ones.
+    fn exact_height(&self) -> Option<f64> {
+        // SAFETY: the view keeps both for as long as it lives.
+        let (layout, container) = unsafe { (self.view.layoutManager(), self.view.textContainer()) };
+        let (layout, container) = (layout?, container?);
+        layout.ensureLayoutForTextContainer(&container);
+        Some(
+            layout
+                .usedRectForTextContainer(&container)
+                .size
+                .height
+                .ceil(),
+        )
+    }
+
+    /// Makes the box this many lines high, all of which can be clicked.
+    pub(super) fn set_lines(&self, lines: usize) {
+        let height = box_height(lines, self.line_height, self.max_lines);
+        self.height.setConstant(height);
+        if self.scroll.is_some() {
+            self.view.setMinSize(NSSize::new(0.0, height));
         }
     }
 
@@ -375,6 +453,22 @@ fn fixed_height(view: &NSView, line_height: f64) -> Retained<NSLayoutConstraint>
     let height = view.heightAnchor().constraintEqualToConstant(line_height);
     height.setActive(true);
     height
+}
+
+/// How plain text looks, for what is typed next.
+fn plain_style() -> Retained<NSDictionary<NSString, AnyObject>> {
+    // SAFETY: the constants are immutable strings that AppKit provides.
+    let keys = unsafe {
+        [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ]
+    };
+    let (font, color) = (NSFont::systemFontOfSize(FONT_SIZE), NSColor::labelColor());
+    let paragraph = NSParagraphStyle::defaultParagraphStyle();
+    let values: [&AnyObject; 3] = [&font, &color, &paragraph];
+    NSDictionary::from_slices(&keys, &values)
 }
 
 /// The text selected in this view, or `None` when nothing is selected.

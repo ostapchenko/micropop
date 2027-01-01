@@ -36,10 +36,11 @@ const ROW_HEIGHT: f64 = 24.0;
 /// Titles and widths. The last column takes what is left.
 const COLUMNS: [(&str, f64); 3] = [("Time", 130.0), ("Status", 150.0), ("Text", 200.0)];
 
-const TABS: [(Tab, &str); 3] = [
+const TABS: [(Tab, &str); 4] = [
     (Tab::All, "All"),
     (Tab::Dictations, "Dictations"),
     (Tab::Conversations, "Conversations"),
+    (Tab::Translations, "Translations"),
 ];
 
 /// What the window says about a part of History.
@@ -53,8 +54,8 @@ struct Words {
 fn words(tab: Tab) -> Words {
     match tab {
         Tab::All => Words {
-            question: "Delete all dictations and conversations? This can't be undone.",
-            empty: "Nothing here yet. Your dictations and conversations will appear here.",
+            question: "Delete all dictations, conversations and translations? This can't be undone.",
+            empty: "Nothing here yet. Your dictations, conversations and translations will appear here.",
             label: "Kind",
         },
         Tab::Dictations => Words {
@@ -66,6 +67,11 @@ fn words(tab: Tab) -> Words {
             question: "Delete all conversations? This can't be undone.",
             empty: "No conversations yet. What you ask and the answers will appear here.",
             label: "Prompt",
+        },
+        Tab::Translations => Words {
+            question: "Delete all translations? This can't be undone.",
+            empty: "No translations yet. What you translate will appear here.",
+            label: "Languages",
         },
     }
 }

@@ -6,19 +6,23 @@ use objc2_app_kit::{NSStackView, NSView};
 
 use super::Page;
 use super::form::{Card, entry, hint, label, notice, page, row, section, title};
+use super::permission_row::PermissionRow;
 use super::switch::Switch;
-use crate::settings_model::{Action, GeneralAction, KEEP_CHOICES, LoginAction, SettingsModel};
+use crate::settings_model::{
+    Action, GeneralAction, KEEP_CHOICES, LoginAction, Permission, SettingsModel,
+};
 use crate::ui::notice::NoticeView;
 use crate::ui::settings_controls::{ActionButton, PopUp, Send};
 use crate::ui::{line, name};
 
-/// The controls for opening Micropop, for its sounds and for how long History is kept.
+/// The controls for opening Micropop, for its sounds and permissions, and for how long History is kept.
 pub(super) struct GeneralPage {
     view: Retained<NSStackView>,
     login: Switch,
     login_notice: NoticeView,
     system_settings: ActionButton,
     sounds: Switch,
+    permissions: [PermissionRow; 2],
     keep: PopUp,
     question: NoticeView,
     confirm: ActionButton,
@@ -68,6 +72,23 @@ impl GeneralPage {
                 ),
             ],
         );
+        let permissions = [
+            PermissionRow::new(
+                mtm,
+                send,
+                Permission::Microphone,
+                "Microphone",
+                "Lets Micropop hear you, only while it listens.",
+            ),
+            PermissionRow::new(
+                mtm,
+                send,
+                Permission::Accessibility,
+                "Accessibility",
+                "Lets Micropop type text into the app you came from.",
+            ),
+        ];
+        let allowed = Card::new(mtm, &permissions.each_ref().map(PermissionRow::view));
         let history = Card::new(
             mtm,
             &[&row(
@@ -78,8 +99,8 @@ impl GeneralPage {
                     &answers,
                     &hint(
                         mtm,
-                        "Applies to dictations and conversations alike. Older ones are deleted; \
-                         a conversation's time starts again with each message.",
+                        "Applies to dictations, conversations and translations. Older ones are \
+                         deleted; a conversation's time starts again with each message.",
                     ),
                 ],
             )],
@@ -89,6 +110,7 @@ impl GeneralPage {
             &[
                 &title(mtm, "General"),
                 &section(mtm, "", opening.view(), ""),
+                &section(mtm, "Permissions", allowed.view(), ""),
                 &section(mtm, "History", history.view(), ""),
             ],
         );
@@ -98,6 +120,7 @@ impl GeneralPage {
             login_notice,
             system_settings,
             sounds,
+            permissions,
             keep,
             question,
             confirm,
@@ -119,6 +142,10 @@ impl Page for GeneralPage {
         let open = Action::Login(LoginAction::OpenSystemSettings);
         self.system_settings
             .set(login.blocked.then_some(("Open Login Items…", open)));
+
+        for row in &self.permissions {
+            row.render(model);
+        }
 
         let general = model.general();
         let can_change = model.can_change();

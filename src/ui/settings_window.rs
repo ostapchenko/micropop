@@ -7,11 +7,15 @@ mod form;
 mod general;
 mod key_row;
 mod model_field;
+mod model_row;
 mod option_row;
+mod permission_row;
+mod shortcut_row;
 mod sidebar;
 mod suggestions;
 mod switch;
 mod text;
+mod translation;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -42,8 +46,9 @@ use form::{PAGE_WIDTH, notice_of_width, set_width};
 use general::GeneralPage;
 use sidebar::Sidebar;
 use text::TextPage;
+use translation::TranslationPage;
 
-const SIZE: NSSize = NSSize::new(SIDEBAR_WIDTH + PAGE_WIDTH + 2.0 * MARGIN, 620.0);
+const SIZE: NSSize = NSSize::new(SIDEBAR_WIDTH + PAGE_WIDTH + 2.0 * MARGIN, 672.0);
 const SIDEBAR_WIDTH: f64 = 190.0;
 const MARGIN: f64 = 24.0;
 
@@ -189,6 +194,7 @@ fn pages(mtm: MainThreadMarker, send: &Send) -> Vec<(Pane, Box<dyn Page>)> {
             Pane::Conversations,
             Box::new(ConversationsPage::new(mtm, send)),
         ),
+        (Pane::Translation, Box::new(TranslationPage::new(mtm, send))),
         (Pane::Audio, Box::new(AudioPage::new(mtm, send))),
         (Pane::Text, Box::new(TextPage::new(mtm, send))),
     ]

@@ -12,6 +12,8 @@ use objc2::MainThreadMarker;
 
 /// The name of the shortcut that starts a dictation.
 pub const DICTATION: &str = "dictation";
+/// The name of the shortcut that opens a translation.
+pub const TRANSLATION: &str = "translation";
 
 /// Why a shortcut could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]

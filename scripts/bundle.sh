@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Builds and signs target/Micropop.app; with --install, also puts it in /Applications.
+# With --ad-hoc, signs without a certificate, as GitHub has none for a release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 app=target/Micropop.app
 installed=/Applications/Micropop.app
 
+install=false
+ad_hoc=false
 case "${1-}" in
-    "") install=false ;;
+    "") ;;
     --install) install=true ;;
+    --ad-hoc) ad_hoc=true ;;
     *)
-        echo "usage: scripts/bundle.sh [--install]" >&2
+        echo "usage: scripts/bundle.sh [--install | --ad-hoc]" >&2
         exit 2
         ;;
 esac
@@ -31,9 +35,13 @@ clean_up() {
     rm -rf "$staging"
 }
 
-# The certificate's hash, so that its name never appears in any output.
-identity=$(security find-identity -v -p codesigning |
-    awk '/^ *[0-9]+\) [0-9A-F]+ "Apple Development/ && !found++ { print $2 }')
+if $ad_hoc; then
+    identity=-
+else
+    # The certificate's hash, so that its name never appears in any output.
+    identity=$(security find-identity -v -p codesigning |
+        awk '/^ *[0-9]+\) [0-9A-F]+ "Apple Development/ && !found++ { print $2 }')
+fi
 if [[ -z $identity ]]; then
     echo "bundle.sh: no valid Apple Development certificate found" >&2
     exit 1

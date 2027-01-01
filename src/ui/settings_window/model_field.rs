@@ -14,11 +14,8 @@ use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSRect, NSStr
 
 use super::form::set_width;
 use super::suggestions::Suggestions;
-use crate::settings_model::{
-    Action, ModelList, TextAction, TextView, best, found, matching, search_hint,
-};
+use crate::settings_model::{ModelList, TextView, best, found, matching, search_hint};
 use crate::ui::name;
-use crate::ui::settings_controls::Send;
 
 const WIDTH: f64 = 240.0;
 /// The part at the right end of a combo box that is its button.
@@ -71,7 +68,8 @@ pub(super) struct Ivars {
     chosen: RefCell<String>,
     /// Whether the owner has typed something that is not a choice yet.
     typing: Cell<bool>,
-    send: Send,
+    /// Takes the ID of the chosen model.
+    on_choice: Box<dyn Fn(String)>,
 }
 
 define_class!(
@@ -128,7 +126,7 @@ impl ModelField {
     pub(super) fn new(
         mtm: MainThreadMarker,
         hint: Retained<NSTextField>,
-        send: Send,
+        on_choice: impl Fn(String) + 'static,
     ) -> Retained<Self> {
         // Known only once everything inside is there.
         let known = Rc::new(RefCell::new(Weak::<Self>::default()));
@@ -163,7 +161,7 @@ impl ModelField {
             service: RefCell::default(),
             chosen: RefCell::default(),
             typing: Cell::new(false),
-            send,
+            on_choice: Box::new(on_choice),
         });
         // SAFETY: NSObject's `init` takes no arguments and returns the initialised object.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -336,6 +334,6 @@ impl ModelField {
 
     fn choose(&self, model: String) {
         self.ivars().typing.set(false);
-        (self.ivars().send)(Action::Text(TextAction::SetModel(model)));
+        (self.ivars().on_choice)(model);
     }
 }

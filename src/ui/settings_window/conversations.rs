@@ -19,7 +19,9 @@ use super::form::{
     CARD_WIDTH, Card, PAGE_WIDTH, entry, hint, label, minor_label, notice, page, row, section,
     set_width, title,
 };
-use crate::settings_model::{Action, Editor, PromptAction, PromptRow, SettingsModel};
+use super::model_row::OwnModelCard;
+use super::switch::Switch;
+use crate::settings_model::{Action, Editor, Feature, PromptAction, PromptRow, SettingsModel};
 use crate::ui::notice::NoticeView;
 use crate::ui::settings_controls::{ActionButton, Send};
 use crate::ui::{line, name, symbol};
@@ -86,6 +88,8 @@ pub(super) struct ConversationsPage {
     card: Card,
     rows: RefCell<Vec<ListRow>>,
     add: ActionButton,
+    takes_selection: Switch,
+    model: OwnModelCard,
     editor: EditorView,
     send: Send,
 }
@@ -94,6 +98,27 @@ impl ConversationsPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
         let card = Card::new(mtm, &[]);
         let add = ActionButton::push(mtm, send);
+        let takes_selection = Switch::new(
+            mtm,
+            send,
+            "Start with selected text",
+            Action::ConversationTakesSelection,
+        );
+        let opening = Card::new(
+            mtm,
+            &[&row(
+                mtm,
+                &[
+                    &takes_selection.entry(mtm),
+                    &hint(
+                        mtm,
+                        "A shortcut fills in what is selected in the app in front. Nothing is \
+                         sent until you press Enter. Some apps don't share their selection.",
+                    ),
+                ],
+            )],
+        );
+        let model = OwnModelCard::new(mtm, send, Feature::Conversations);
         let overview = page(
             mtm,
             &[
@@ -106,6 +131,8 @@ impl ConversationsPage {
                      with what you write. Its shortcut opens a new conversation in any app.",
                 ),
                 add.view(),
+                &section(mtm, "Opening", opening.view(), ""),
+                &section(mtm, "Model", model.view(), ""),
             ],
         );
         let editor = EditorView::new(mtm, send);
@@ -117,6 +144,8 @@ impl ConversationsPage {
             card,
             rows: RefCell::default(),
             add,
+            takes_selection,
+            model,
             editor,
             send: Rc::clone(send),
         }
@@ -154,6 +183,9 @@ impl Page for ConversationsPage {
         self.add
             .set(Some(("Add Prompt", Action::Prompt(PromptAction::Add))));
         self.add.view().setEnabled(model.can_change());
+        self.takes_selection
+            .set(model.conversation_takes_selection(), model.can_change());
+        self.model.render(model);
         self.editor.render(editor.as_ref(), model.can_change());
     }
 }

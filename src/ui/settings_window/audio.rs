@@ -1,14 +1,15 @@
-//! The page about the provider that turns speech into text.
+//! The page about the providers that turn speech into text, and text into speech.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSStackView, NSView};
+use objc2_app_kit::{NSStackView, NSTextField, NSView};
+use objc2_foundation::NSString;
 
 use super::Page;
-use super::form::{Card, entry, label, page, row, section, title};
+use super::form::{Card, entry, hint, label, page, row, section, title};
 use super::key_row::{KeyActions, KeyRow};
 use super::option_row::OptionRow;
 use crate::settings_model::{Action, AudioAction, SettingsModel};
@@ -21,7 +22,7 @@ const KEY_ACTIONS: KeyActions = KeyActions {
     save: |key| Action::Audio(AudioAction::SaveKey(key)),
 };
 
-/// The controls for the audio provider, its key and its options.
+/// The controls for the audio provider, its key and its options, and for the voice provider.
 pub(super) struct AudioPage {
     view: Retained<NSStackView>,
     provider: PopUp,
@@ -29,6 +30,8 @@ pub(super) struct AudioPage {
     /// Holds a row for each option of the chosen provider.
     options_view: Retained<NSStackView>,
     options: RefCell<Vec<OptionRow>>,
+    voice: PopUp,
+    voice_help: Retained<NSTextField>,
     send: Send,
 }
 
@@ -44,16 +47,35 @@ impl AudioPage {
             &[&entry(mtm, &label(mtm, "Provider"), &[provider.view()])],
         );
         let card = Card::new(mtm, &[&provider_row, key.view(), &options_view]);
+        let voice = PopUp::choice(mtm, send);
+        name(voice.view(), "Voice provider");
+        let voice_help = hint(mtm, "");
+        let voice_card = Card::new(
+            mtm,
+            &[&row(
+                mtm,
+                &[
+                    &entry(mtm, &label(mtm, "Provider"), &[voice.view()]),
+                    &voice_help,
+                ],
+            )],
+        );
         let view = page(
             mtm,
             &[
                 &title(mtm, "Audio"),
                 &section(
                     mtm,
-                    "",
+                    "Speech to Text",
                     card.view(),
                     "Turns what you say into text, wherever you use the microphone. Changes \
                      apply from the next recording; the key is saved only when you click Save.",
+                ),
+                &section(
+                    mtm,
+                    "Read Aloud",
+                    voice_card.view(),
+                    "The voice behind every Listen button.",
                 ),
             ],
         );
@@ -63,8 +85,28 @@ impl AudioPage {
             key,
             options_view,
             options: RefCell::new(Vec::new()),
+            voice,
+            voice_help,
             send: Rc::clone(send),
         }
+    }
+
+    fn render_voice(&self, model: &SettingsModel) {
+        let voices = model.voices();
+        self.voice.set(
+            voices
+                .iter()
+                .map(|voice| (voice.name, Action::ChooseVoice(voice.id)))
+                .collect(),
+        );
+        let chosen = model.voice();
+        let id = chosen.map(|voice| voice.id);
+        let place = voices.iter().position(|voice| Some(voice.id) == id);
+        self.voice.select(place);
+        self.voice.view().setEnabled(model.can_change());
+        let help = chosen.map_or("", |voice| voice.help);
+        self.voice_help.setStringValue(&NSString::from_str(help));
+        self.voice_help.setHidden(help.is_empty());
     }
 
     fn render_options(&self, model: &SettingsModel) {
@@ -111,5 +153,6 @@ impl Page for AudioPage {
         self.provider.view().setEnabled(model.can_choose_audio());
         self.key.render(&model.audio_key());
         self.render_options(model);
+        self.render_voice(model);
     }
 }

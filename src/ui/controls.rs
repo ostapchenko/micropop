@@ -3,12 +3,12 @@
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
-    NSImageSymbolConfiguration, NSImageView, NSTitlePosition, NSView,
+    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl, NSFont,
+    NSImageSymbolConfiguration, NSImageView, NSTextField, NSTitlePosition, NSView,
 };
 
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSNotificationName, NSObject, NSString,
+    NSNotification, NSNotificationCenter, NSNotificationName, NSObject, NSString, ns_string,
 };
 
 use super::tip::{Side, Tip};
@@ -143,6 +143,35 @@ impl IconButton {
     pub(super) fn view(&self) -> &NSButton {
         &self.button.view
     }
+}
+
+/// Has a button offer to read a text aloud, or to stop.
+pub(super) fn listen_button(button: &IconButton, reading: bool) {
+    let (image, label) = if reading {
+        ("stop.fill", "Stop")
+    } else {
+        ("speaker.wave.2", "Listen")
+    };
+    button.set(image, label, "", &NSColor::secondaryLabelColor());
+}
+
+/// A small label for what is less important.
+pub(super) fn small_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(ns_string!(""), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label
+}
+
+/// A rounded background, without a color yet.
+pub(super) fn rounded(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
+    let back = NSBox::new(mtm);
+    back.setBoxType(NSBoxType::Custom);
+    back.setTitlePosition(NSTitlePosition::NoTitle);
+    back.setCornerRadius(radius);
+    back
 }
 
 /// A white symbol on a small rounded tile of this color.

@@ -69,6 +69,8 @@ pub enum Event {
         /// The selected text, if any.
         selection: Option<String>,
     },
+    /// The Listen button was clicked.
+    Listen,
     /// Escape was pressed.
     Escape,
     /// Micropop is quitting.
@@ -103,6 +105,8 @@ pub enum Effect {
     Discard,
     /// Put this text on the clipboard.
     CopyText(String),
+    /// Read the text aloud, or stop reading it.
+    Listen,
     /// Type this text into the previous app.
     Insert(String),
     /// Close the pop-up.
@@ -156,6 +160,9 @@ impl Dictation {
             // The words are still changing, so all of them are copied once they are complete.
             Event::Copy { .. } if self.is_live() => self.end_with(Next::Copy, now),
             Event::Copy { selection } => self.copy(selection),
+            Event::Listen if self.ended_status().is_some() && !self.text.is_empty() => {
+                vec![Effect::Listen]
+            }
             Event::Escape | Event::Quit => self.dismiss(),
             Event::Away => self.leave(now),
             Event::Edited(text) => {
@@ -169,7 +176,7 @@ impl Dictation {
                 None => Vec::new(),
             },
             Event::Tick if self.is_live() => self.save_if_due(now).into_iter().collect(),
-            Event::Enter { repeat: true } | Event::Tick => Vec::new(),
+            Event::Enter { repeat: true } | Event::Tick | Event::Listen => Vec::new(),
         }
     }
 

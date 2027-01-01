@@ -16,14 +16,18 @@ use crate::prompts::Prompt;
 use crate::secrets::ApiKey;
 use crate::services::Switcher;
 use crate::settings::{OptionValues, Settings};
-use crate::settings_model::{SettingsModel, Test, TestedKey};
+use crate::settings_model::{Permission, SettingsModel, Test, TestedKey};
 use crate::shortcuts::ShortcutError;
 use crate::speech::microphone::MicAccess;
-use crate::store::{ConversationEntry, DictationEntry, Record, SaveKind};
+use crate::store::{
+    ConversationEntry, DictationEntry, Record, SaveKind, Translated, TranslationEntry,
+};
 use crate::text::{Request, Sending, TextService};
 use crate::typing::{Readiness, RunningApp, TypingError};
 use crate::ui::conversation_popup::Scene;
 use crate::ui::dictation_popup::Stage;
+use crate::ui::translation_popup::Scene as TranslationScene;
+use crate::voice::{Passage, Reading, VoiceService};
 
 use super::{Popup, Session, Sound, Timer};
 
@@ -96,6 +100,28 @@ pub(crate) trait Asking: Keys {
     ) -> Sending;
 }
 
+/// The text that is selected in the app in front.
+pub(crate) trait Selection {
+    /// Reads it. Answers with [`Controller::selection_read`].
+    fn read_selection(&mut self, session: Session);
+}
+
+/// What reading a text aloud needs, whatever feature has it.
+pub(crate) trait Speaking: Keys {
+    /// Starts reading aloud, until what is returned is dropped. Answers with
+    /// [`Controller::read_aloud`].
+    fn read_aloud(
+        &mut self,
+        session: Session,
+        service: Arc<dyn VoiceService>,
+        key: ApiKey,
+        text: String,
+        language: &str,
+    ) -> Reading;
+    /// Shows in the open pop-up which of its texts is being read aloud.
+    fn show_reading(&mut self, passage: Option<Passage>);
+}
+
 /// The pop-ups, and who has the keyboard.
 pub(crate) trait Popups {
     /// Opens the pop-up and gives it the keyboard.
@@ -116,10 +142,12 @@ pub(crate) trait Popups {
     fn render(&mut self, stage: &Stage, text: &str, notice: Option<&Notice>);
     /// Shows a conversation in its pop-up.
     fn render_conversation(&mut self, scene: &Scene<'_>, notice: Option<&Notice>);
-    /// Whether the conversation pop-up has the keyboard.
-    fn conversation_has_keyboard(&mut self) -> bool;
-    /// The text box of the conversation pop-up, as the owner left it.
-    fn draft_cursor(&mut self) -> Cursor;
+    /// Shows a translation in its pop-up.
+    fn render_translation(&mut self, scene: &TranslationScene<'_>, notice: Option<&Notice>);
+    /// Whether this pop-up has the keyboard.
+    fn has_keyboard(&mut self, popup: Popup) -> bool;
+    /// The text box of this pop-up, as the owner left it.
+    fn cursor(&mut self, popup: Popup) -> Cursor;
     /// Offers these microphones in the pop-up and shows the chosen one.
     fn show_microphones(&mut self, devices: &Devices, chosen: Option<&Device>);
     /// Offers these languages in the dictation pop-up, or none.
@@ -178,6 +206,8 @@ pub(crate) trait Preferences {
     fn change_login(&mut self, on: bool);
     /// Shows the login items in System Settings.
     fn open_login_items(&mut self);
+    /// Opens the page of System Settings where this is allowed. Returns whether that worked.
+    fn open_privacy_settings(&mut self, permission: Permission) -> bool;
     /// Looks for a key. Answers with [`Answer::KeyFound`](crate::settings_model::Answer).
     fn find_key(&mut self, account: String);
     /// Saves a key. Answers with [`Answer::KeySaved`](crate::settings_model::Answer).
@@ -214,6 +244,8 @@ pub(crate) trait Archive {
     fn note_edit(&mut self, entry: &DictationEntry);
     /// Writes a conversation to History. Failures go to [`Controller::history_failed`].
     fn save_conversation(&mut self, entry: &ConversationEntry, record: Record, kind: SaveKind);
+    /// Writes a translation to History. Failures go to [`Controller::history_failed`].
+    fn save_translation(&mut self, entry: &TranslationEntry, translated: Translated);
     /// Reads a conversation. Answers with [`Controller::conversation_loaded`].
     fn load_conversation(&mut self, id: i64);
     /// Deletes what is in History from before this moment, in milliseconds since the Unix epoch. Calls [`Controller::history_purged`] if there were any.
@@ -237,7 +269,15 @@ pub(crate) trait Archive {
 /// Only [`flush`](Archive::flush) waits. What takes time answers later, through the controller
 /// method named.
 pub(crate) trait Platform:
-    Listening + Asking + Popups + Typing + GlobalShortcuts + Preferences + Archive
+    Listening
+    + Asking
+    + Speaking
+    + Selection
+    + Popups
+    + Typing
+    + GlobalShortcuts
+    + Preferences
+    + Archive
 {
     /// Opens the About window or brings it to the front.
     fn show_about(&mut self);

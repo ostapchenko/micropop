@@ -20,8 +20,12 @@ pub enum Key {
     A,
     /// The key for Command+C.
     C,
+    /// The key for Command+H.
+    H,
     /// The key for Command+Q.
     Q,
+    /// The key for Command+S.
+    S,
     /// The key for Command+V.
     V,
     /// The key for Command+X.
@@ -50,6 +54,8 @@ pub enum KeyAction {
     Copy,
     /// Cancel or close.
     Escape,
+    /// Have two sides change places, where there are two.
+    Swap,
     /// Open a window of Micropop, or quit it.
     Run(Command),
     /// Nothing special: the key does what it normally does.
@@ -68,6 +74,8 @@ pub enum EditCommand {
     Paste,
     /// Command+Z.
     Undo,
+    /// Command+Y.
+    Redo,
 }
 
 /// One key going down, or repeating while held.
@@ -114,7 +122,9 @@ fn command_key(mtm: MainThreadMarker, event: &NSEvent) -> Key {
     [
         ('a', Key::A),
         ('c', Key::C),
+        ('h', Key::H),
         ('q', Key::Q),
+        ('s', Key::S),
         ('v', Key::V),
         ('x', Key::X),
         ('y', Key::Y),
@@ -136,8 +146,9 @@ pub fn key_action(key: Key, modifiers: Modifiers, repeat: bool, composing: bool)
         (Key::Enter, Modifiers::Shift) => KeyAction::NewLine,
         (Key::Escape, NONE) => KeyAction::Escape,
         (Key::C, Modifiers::Command) => KeyAction::Copy,
+        (Key::S, Modifiers::Command) => KeyAction::Swap,
         (Key::Comma, Modifiers::Command) => KeyAction::Run(Command::Settings),
-        (Key::Y, Modifiers::Command) => KeyAction::Run(Command::History),
+        (Key::H, Modifiers::Command) => KeyAction::Run(Command::History),
         (Key::Q, Modifiers::Command) => KeyAction::Run(Command::Quit),
         _ => KeyAction::PassThrough,
     }
@@ -153,8 +164,11 @@ pub fn edit_command(key: Key, modifiers: Modifiers) -> Option<EditCommand> {
         Key::A => Some(EditCommand::SelectAll),
         Key::X => Some(EditCommand::Cut),
         Key::V => Some(EditCommand::Paste),
+        Key::Y => Some(EditCommand::Redo),
         Key::Z => Some(EditCommand::Undo),
-        Key::C | Key::Q | Key::Y | Key::Comma | Key::Enter | Key::Escape | Key::Other => None,
+        Key::C | Key::H | Key::Q | Key::S | Key::Comma | Key::Enter | Key::Escape | Key::Other => {
+            None
+        }
     }
 }
 
@@ -207,10 +221,10 @@ mod tests {
     }
 
     #[test]
-    fn command_comma_y_and_q_run_commands() {
+    fn command_comma_h_and_q_run_commands() {
         for (key, command) in [
             (Key::Comma, Command::Settings),
-            (Key::Y, Command::History),
+            (Key::H, Command::History),
             (Key::Q, Command::Quit),
         ] {
             assert_eq!(action(key, COMMAND), KeyAction::Run(command));

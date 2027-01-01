@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use super::{Controller, Platform, Work};
 use crate::settings::{audio_account, text_account};
-use crate::settings_model::{Action, Answer, Effect, Pane, Test, TestedKey};
+use crate::settings_model::{Action, Answer, Effect, Pane, Permission, Test, TestedKey};
 use crate::text::TextService;
-use crate::{conversation, dictation};
+use crate::typing::Readiness;
+use crate::{conversation, dictation, translation};
 
 impl<P: Platform> Controller<P> {
     /// Opens the Settings window, or brings it to the front. Micropop stops listening then, as
@@ -30,6 +31,8 @@ impl<P: Platform> Controller<P> {
             Work::Dictation { .. } => self.popup_event(dictation::Event::Escape, now),
             Work::Conversation(talk) if talk.has_no_words() => self.dismiss(now),
             Work::Conversation(_) => self.converse(conversation::Event::Away, now),
+            Work::Translation(desk) if desk.is_wordless() => self.dismiss(now),
+            Work::Translation(_) => self.translate(translation::Event::Away, now),
         }
     }
 
@@ -82,6 +85,17 @@ impl<P: Platform> Controller<P> {
                 Effect::FindLogin => self.platform.find_login(),
                 Effect::ChangeLogin(on) => self.platform.change_login(on),
                 Effect::OpenLoginItems => self.platform.open_login_items(),
+                Effect::FindPermissions => self.find_permissions(),
+                Effect::AskPermission(Permission::Microphone) => {
+                    // No recording waits for this answer.
+                    let session = self.next_session();
+                    self.platform.request_microphone(session);
+                }
+                Effect::AskPermission(Permission::Accessibility) => {
+                    self.typing_access_requested = true;
+                    self.platform.request_typing_access();
+                }
+                Effect::OpenPrivacySettings(permission) => self.open_privacy_settings(permission),
                 Effect::Store(settings) => {
                     self.platform.show_prompts(&settings.prompts);
                     self.platform.store_settings(settings);
@@ -107,6 +121,23 @@ impl<P: Platform> Controller<P> {
         }
         if self.settings.is_open() {
             self.platform.render_settings(&self.settings);
+        }
+    }
+
+    /// Has Settings show what macOS allows now.
+    pub(super) fn find_permissions(&mut self) {
+        let microphone = self.platform.microphone_access();
+        let accessibility = self.platform.typing_readiness() != Readiness::NeedsPermission;
+        self.settings_answer(Answer::PermissionsFound {
+            microphone,
+            accessibility,
+        });
+    }
+
+    /// Opens the page of System Settings where this is allowed.
+    pub(crate) fn open_privacy_settings(&mut self, permission: Permission) {
+        if !self.platform.open_privacy_settings(permission) {
+            self.warn("System Settings could not be opened.".into());
         }
     }
 
@@ -137,6 +168,7 @@ impl<P: Platform> Controller<P> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Session;
     use super::super::tests::{Call, Rig, typed};
 
     use super::*;
@@ -160,6 +192,7 @@ mod tests {
     use crate::shortcuts::DICTATION;
     use crate::shortcuts::ShortcutError;
 
+    use crate::speech::microphone::MicAccess;
     use crate::store::StoreError;
 
     use global_hotkey::hotkey::HotKey;
@@ -331,6 +364,69 @@ mod tests {
                 Call::ChangeLogin(false)
             ]
         );
+    }
+
+    #[test]
+    fn what_macos_allows_is_looked_up_when_the_window_gets_the_keyboard() {
+        let allowed = |rig: &Rig| {
+            [Permission::Microphone, Permission::Accessibility]
+                .map(|permission| rig.controller.settings.permission(permission).allowed)
+        };
+        let mut rig = in_settings();
+        rig.controller.platform.access = MicAccess::Blocked;
+        rig.controller.platform.readiness = Readiness::NeedsPermission;
+        rig.controller.settings_action(Action::GotKeyboard);
+        assert_eq!(allowed(&rig), [Some(false); 2]);
+
+        // The owner allowed both in System Settings. A password field is no missing permission.
+        rig.controller.platform.access = MicAccess::Allowed;
+        rig.controller.platform.readiness = Readiness::SecureInput;
+        rig.controller.settings_action(Action::GotKeyboard);
+        assert_eq!(allowed(&rig), [Some(true); 2]);
+    }
+
+    #[test]
+    fn allowing_the_microphone_in_settings_shows_the_answer_and_starts_nothing() {
+        let mut rig = in_settings();
+        rig.controller.platform.access = MicAccess::NotAsked;
+        rig.controller.settings_action(Action::GotKeyboard);
+        rig.calls();
+        rig.controller
+            .settings_action(Action::Allow(Permission::Microphone));
+        assert_eq!(deeds(&mut rig), [Call::RequestMicrophone]);
+
+        rig.controller.platform.access = MicAccess::Allowed;
+        let session = Session(rig.controller.sessions);
+        rig.controller.microphone_answered(session, true, rig.now);
+        assert_eq!(deeds(&mut rig), []);
+        let view = rig.controller.settings.permission(Permission::Microphone);
+        assert_eq!(view.allowed, Some(true));
+    }
+
+    #[test]
+    fn accessibility_is_asked_for_and_its_page_opened() {
+        let mut rig = in_settings();
+        rig.controller.platform.readiness = Readiness::NeedsPermission;
+        rig.controller.settings_action(Action::GotKeyboard);
+        rig.calls();
+        rig.controller
+            .settings_action(Action::Allow(Permission::Accessibility));
+        assert_eq!(
+            deeds(&mut rig),
+            [
+                Call::RequestTypingAccess,
+                Call::OpenPrivacySettings(Permission::Accessibility)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_of_system_settings_that_does_not_open_is_reported() {
+        let mut rig = Rig::idle();
+        rig.controller.platform.opens_links = false;
+        rig.controller.open_privacy_settings(Permission::Microphone);
+        let warning = "System Settings could not be opened.";
+        assert_eq!(rig.controller.warnings, [warning]);
     }
 
     #[test]

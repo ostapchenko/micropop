@@ -6,21 +6,16 @@ use std::time::Duration;
 use futures_util::future::{BoxFuture, FutureExt};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{Error, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::audio::{AudioEvent, AudioService, Input, Running};
+use crate::deepgram::{CONNECT_LIMIT, Socket, connect, connection_lost, failure};
 use crate::secrets::ApiKey;
 use crate::services::{Choice, Failure, FailureKind, ModeText, OptionKind, OptionSpec};
 use crate::settings::OptionValues;
 
 const URL: &str = "wss://api.deepgram.com/v1/listen";
-const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// 10 s of 50 ms chunks: the audio that can wait for the connection.
 const INPUT_CAPACITY: usize = 200;
 const MAX_LANGUAGES: usize = 3;
@@ -153,6 +148,32 @@ impl AudioService for Deepgram {
         &[MODEL, LANGUAGE]
     }
 
+    fn listening_for(&self, options: &OptionValues, languages: &[String]) -> OptionValues {
+        let code = |language: &String| {
+            let wanted = match language.as_str() {
+                "zh-TW" => "zh-CN",
+                other => other,
+            };
+            LANGUAGES.iter().find(|known| known.value == wanted)
+        };
+        let codes: Option<Vec<String>> = languages
+            .iter()
+            .map(|language| code(language).map(|known| known.value.to_owned()))
+            .collect();
+        let mut options = options.clone();
+        options.remove(&LANGUAGE.active_id());
+        match codes {
+            Some(codes) if (1..=MAX_LANGUAGES).contains(&codes.len()) => {
+                options.insert(LANGUAGE.id.into(), codes);
+            }
+            // Leaving some out would make them harder to recognize than without any.
+            Some(_) | None => {
+                options.remove(LANGUAGE.id);
+            }
+        }
+        options
+    }
+
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>> {
         let url = format!("{}?{}", self.url, listen_query(&OptionValues::new()));
         let limit = self.connect_limit;
@@ -209,38 +230,6 @@ fn listen_query(options: &OptionValues) -> String {
         "model=nova-3&encoding=linear16&sample_rate=16000&channels=1\
          &interim_results=true&smart_format=true&{language}"
     )
-}
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// Opens the connection, within `limit` for everything up to the WebSocket handshake.
-async fn connect(url: &str, key: &ApiKey, limit: Duration) -> Result<Socket, Failure> {
-    let mut request = url
-        .into_client_request()
-        .map_err(|_| unreachable_service())?;
-    // `to_str` refuses what the handshake could not send.
-    let mut authorization = HeaderValue::from_str(&format!("Token {}", key.as_str()))
-        .ok()
-        .filter(|value| value.to_str().is_ok())
-        .ok_or_else(key_rejected)?;
-    authorization.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, authorization);
-
-    match tokio::time::timeout(limit, connect_async(request)).await {
-        Ok(Ok((socket, _))) => Ok(socket),
-        Ok(Err(Error::Http(response))) => Err(match response.status().as_u16() {
-            401 | 403 => key_rejected(),
-            status => failure(
-                FailureKind::Service,
-                format!("Deepgram refused the connection (HTTP {status})."),
-            ),
-        }),
-        Ok(Err(_)) => Err(unreachable_service()),
-        Err(_) => Err(failure(
-            FailureKind::Connection,
-            "Deepgram did not answer in time.",
-        )),
-    }
 }
 
 /// Sends the audio and reports the results until the session is over. Returns the last event.
@@ -344,31 +333,6 @@ fn transcript_event(is_final: bool, channel: Channel) -> Option<AudioEvent> {
     }
 }
 
-fn failure(kind: FailureKind, message: impl Into<String>) -> Failure {
-    Failure {
-        kind,
-        message: message.into(),
-    }
-}
-
-fn key_rejected() -> Failure {
-    failure(
-        FailureKind::KeyRejected,
-        "Deepgram did not accept the API key.",
-    )
-}
-
-fn unreachable_service() -> Failure {
-    failure(FailureKind::Connection, "Could not connect to Deepgram.")
-}
-
-fn connection_lost() -> Failure {
-    failure(
-        FailureKind::Connection,
-        "The connection to Deepgram was lost.",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +343,27 @@ mod tests {
     fn query(languages: &[&str]) -> String {
         let chosen = languages.iter().map(ToString::to_string).collect();
         listen_query(&OptionValues::from([("languages".into(), chosen)]))
+    }
+
+    #[test]
+    fn a_feature_can_listen_for_languages_of_its_own() {
+        let saved = OptionValues::from([
+            ("languages".into(), vec!["de".into(), "fr".into()]),
+            ("languages.active".into(), vec!["de".into()]),
+        ]);
+        let listening = |languages: &[&str]| {
+            let languages: Vec<_> = languages.iter().map(ToString::to_string).collect();
+            listen_query(&Deepgram::default().listening_for(&saved, &languages))
+        };
+        assert!(listening(&["uk"]).contains("language=uk&"));
+        assert!(listening(&["en", "uk"]).contains("hint=en&language_hint=uk&"));
+        let any = query(&[]);
+        assert_eq!(
+            listening(&["en", "uk", "de", "fr"]),
+            any,
+            "too many for hints"
+        );
+        assert_eq!(listening(&["ka"]), any, "Deepgram does not know Georgian");
     }
 
     #[test]

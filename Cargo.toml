@@ -2,8 +2,10 @@
 name = "micropop"
 version = "0.1.0"
 edition = "2024"
-description = "Dictate into any app, or refine a message and ask a question with AI. The result is typed where the cursor is."
+description = "Dictate into any app, translate, or refine a message and ask a question with AI. The result is typed where the cursor is."
 authors = ["Anton Ostapchenko"]
+license = "MIT"
+repository = "https://github.com/ostapchenko/micropop"
 publish = false
 
 [dependencies]
@@ -14,6 +16,8 @@ objc2-foundation = "=0.3.2"
 objc2-app-kit = "=0.3.2"
 objc2-core-graphics = "=0.3.2"
 objc2-av-foundation = "=0.3.2"
+objc2-avf-audio = "=0.3.2"
+objc2-application-services = "=0.3.2"
 global-hotkey = "=0.11.0"
 cpal = "=0.18.2"
 tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
@@ -35,6 +39,11 @@ harness = false
 
 [[test]]
 name = "conversation"
+# As above.
+harness = false
+
+[[test]]
+name = "translation"
 # As above.
 harness = false
 

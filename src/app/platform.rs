@@ -8,16 +8,16 @@ use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
 use futures_util::future::BoxFuture;
 use global_hotkey::hotkey::HotKey;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSSound};
+use objc2_app_kit::{NSApplication, NSSound, NSWorkspace};
 use objc2_core_graphics::CGRequestPostEventAccess;
-use objc2_foundation::ns_string;
+use objc2_foundation::{NSString, NSURL, ns_string};
 use tokio::runtime::{Handle, Runtime};
 
 use crate::audio::AudioService;
 use crate::clipboard::{self, CopyError};
 use crate::controller::{
     Archive, Asking, GlobalShortcuts, Keys, Listening, Platform, Popup, Popups, Preferences,
-    Session, Sound, Speech, Timer, Typing,
+    Selection, Session, Sound, Speaking, Speech, Timer, Typing,
 };
 use crate::conversation::Cursor;
 use crate::dictation::Status;
@@ -29,13 +29,17 @@ use crate::microphones::{Device, Devices};
 use crate::notice::Notice;
 use crate::prompts::{self, Prompt};
 use crate::secrets::{ApiKey, KeychainSecrets, Secrets};
+use crate::selection;
 use crate::services::{Failure, Switcher};
 use crate::settings::{OptionValues, Settings};
-use crate::settings_model::{Answer, SettingsModel, Test, TestFailure, TestedKey};
-use crate::shortcuts::{DICTATION, ShortcutError, Shortcuts};
+use crate::settings_model::{Answer, Permission, SettingsModel, Test, TestFailure, TestedKey};
+use crate::shortcuts::{DICTATION, ShortcutError, Shortcuts, TRANSLATION};
 use crate::speech::SpeechInput;
 use crate::speech::microphone::{self, MicAccess};
-use crate::store::{ConversationEntry, DictationEntry, Record, SaveKind, StoreError, StoreWorker};
+use crate::store::{
+    ConversationEntry, DictationEntry, Record, SaveKind, StoreError, StoreWorker, Translated,
+    TranslationEntry,
+};
 use crate::text::{Request, Sending, TextService};
 use crate::typing::{self, Readiness, RunningApp, TypingError};
 use crate::ui;
@@ -45,11 +49,18 @@ use crate::ui::dictation_popup::{DictationPopup, Menu, Stage};
 use crate::ui::history_window::HistoryWindow;
 use crate::ui::menu_bar::MenuBar;
 use crate::ui::settings_window::SettingsWindow;
+use crate::ui::translation_popup::{Scene as TranslationScene, TranslationPopup};
+use crate::voice::{Passage, Reading, VoiceService};
 
 use super::{on_main, send, with_app};
 
 /// Compared to the system volume, so that the sounds are soft.
 const SOUND_VOLUME: f32 = 0.4;
+
+const MICROPHONE_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone";
+const ACCESSIBILITY_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility";
 
 /// Carries out the controller's wishes with macOS. It decides nothing itself.
 pub(super) struct MacPlatform {
@@ -58,6 +69,8 @@ pub(super) struct MacPlatform {
     popup: DictationPopup,
     /// `None` until the first conversation.
     conversation: Option<ConversationPopup>,
+    /// `None` until the first translation.
+    translation: Option<TranslationPopup>,
     /// How loud the microphone is, which the pop-up shows.
     level: Level,
     shortcuts: Result<Shortcuts, ShortcutError>,
@@ -97,10 +110,13 @@ impl MacPlatform {
                 send,
             ),
             conversation: None,
+            translation: None,
             level,
             shortcuts: Shortcuts::new(mtm, |name| {
                 if name == DICTATION {
                     on_main(|app| app.controller.shortcut_pressed(Instant::now()));
+                } else if name == TRANSLATION {
+                    on_main(|app| app.controller.translation_pressed(Instant::now()));
                 } else if let Some(id) = prompts::of_shortcut(name) {
                     let id = id.to_owned();
                     on_main(move |app| app.controller.prompt_pressed(&id, Instant::now()));
@@ -148,6 +164,20 @@ impl MacPlatform {
                 self.level.clone(),
                 |event| {
                     on_main(|app| app.controller.conversation_event(event, Instant::now()));
+                },
+                |action| on_main(move |app| app.notice_action(action)),
+                send,
+            )
+        })
+    }
+
+    fn translation(&mut self) -> &TranslationPopup {
+        self.translation.get_or_insert_with(|| {
+            TranslationPopup::new(
+                self.mtm,
+                self.level.clone(),
+                |event| {
+                    on_main(|app| app.controller.translation_event(event, Instant::now()));
                 },
                 |action| on_main(move |app| app.notice_action(action)),
                 send,
@@ -283,12 +313,58 @@ impl Asking for MacPlatform {
     }
 }
 
+impl Speaking for MacPlatform {
+    fn read_aloud(
+        &mut self,
+        session: Session,
+        service: Arc<dyn VoiceService>,
+        key: ApiKey,
+        text: String,
+        language: &str,
+    ) -> Reading {
+        let on_end = move |ended: Result<(), Failure>| {
+            on_main(move |app| app.controller.read_aloud(session, ended));
+        };
+        let runtime = self.runtime.handle();
+        service.read(self.mtm, runtime, key, text, language, Box::new(on_end))
+    }
+
+    fn show_reading(&mut self, passage: Option<Passage>) {
+        self.popup.set_reading(passage == Some(Passage::Dictation));
+        if let Some(conversation) = &self.conversation {
+            conversation.set_reading(match passage {
+                Some(Passage::Message(place)) => Some(place),
+                Some(Passage::Dictation | Passage::Translation(_)) | None => None,
+            });
+        }
+        if let Some(translation) = &self.translation {
+            translation.set_reading(match passage {
+                Some(Passage::Translation(side)) => Some(side),
+                Some(Passage::Dictation | Passage::Message(_)) | None => None,
+            });
+        }
+    }
+}
+
+impl Selection for MacPlatform {
+    fn read_selection(&mut self, session: Session) {
+        let app = typing::front_app(self.mtm);
+        self.devices.exec_async(move || {
+            let text = app.and_then(selection::read);
+            on_main(move |app| {
+                app.controller.selection_read(session, text, Instant::now());
+            });
+        });
+    }
+}
+
 impl Popups for MacPlatform {
     fn show(&mut self, popup: Popup) {
         self.unhide();
         match popup {
             Popup::Dictation => self.popup.show(),
             Popup::Conversation => self.conversation().show(),
+            Popup::Translation => self.translation().show(),
         }
     }
 
@@ -297,6 +373,7 @@ impl Popups for MacPlatform {
         match popup {
             Popup::Dictation => self.popup.bring_back(),
             Popup::Conversation => self.conversation().bring_back(),
+            Popup::Translation => self.translation().bring_back(),
         }
     }
 
@@ -305,6 +382,7 @@ impl Popups for MacPlatform {
         match popup {
             Popup::Dictation => self.popup.focus(),
             Popup::Conversation => self.conversation().focus(),
+            Popup::Translation => self.translation().focus(),
         }
     }
 
@@ -312,6 +390,7 @@ impl Popups for MacPlatform {
         match popup {
             Popup::Dictation => self.popup.hide(),
             Popup::Conversation => self.conversation().hide(),
+            Popup::Translation => self.translation().hide(),
         }
     }
 
@@ -335,12 +414,25 @@ impl Popups for MacPlatform {
         self.conversation().render(scene, notice);
     }
 
-    fn conversation_has_keyboard(&mut self) -> bool {
-        self.conversation().has_keyboard()
+    fn render_translation(&mut self, scene: &TranslationScene<'_>, notice: Option<&Notice>) {
+        self.translation().render(scene, notice);
     }
 
-    fn draft_cursor(&mut self) -> Cursor {
-        self.conversation().cursor()
+    fn has_keyboard(&mut self, popup: Popup) -> bool {
+        match popup {
+            Popup::Dictation => self.popup.has_keyboard(),
+            Popup::Conversation => self.conversation().has_keyboard(),
+            Popup::Translation => self.translation().has_keyboard(),
+        }
+    }
+
+    fn cursor(&mut self, popup: Popup) -> Cursor {
+        match popup {
+            // A dictation has no microphone button.
+            Popup::Dictation => Cursor::default(),
+            Popup::Conversation => self.conversation().cursor(),
+            Popup::Translation => self.translation().cursor(),
+        }
     }
 
     fn show_microphones(&mut self, devices: &Devices, chosen: Option<&Device>) {
@@ -395,8 +487,8 @@ impl GlobalShortcuts for MacPlatform {
     fn set_shortcut(&mut self, name: &str, key: HotKey) -> Result<(), ShortcutError> {
         let set = self.with_shortcuts(|shortcuts| shortcuts.set(name, key));
         // `NotReleased` is about the previous combination; the new one works.
-        if name == DICTATION && matches!(set, Ok(()) | Err(ShortcutError::NotReleased(_))) {
-            self.menu_bar.show_shortcut(&key);
+        if matches!(set, Ok(()) | Err(ShortcutError::NotReleased(_))) {
+            self.menu_bar.show_shortcut(name, &key);
         }
         set
     }
@@ -459,6 +551,15 @@ impl Preferences for MacPlatform {
 
     fn open_login_items(&mut self) {
         login::open_system_settings(self.mtm);
+    }
+
+    fn open_privacy_settings(&mut self, permission: Permission) -> bool {
+        let link = match permission {
+            Permission::Microphone => MICROPHONE_SETTINGS,
+            Permission::Accessibility => ACCESSIBILITY_SETTINGS,
+        };
+        NSURL::URLWithString(&NSString::from_str(link))
+            .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
     }
 
     fn find_key(&mut self, account: String) {
@@ -537,6 +638,12 @@ impl Archive for MacPlatform {
         let entry = entry.clone();
         self.store
             .run(move |store| entry.save(store, &record, kind), written);
+    }
+
+    fn save_translation(&mut self, entry: &TranslationEntry, translated: Translated) {
+        let entry = entry.clone();
+        self.store
+            .run(move |store| entry.save(store, &translated), written);
     }
 
     fn load_conversation(&mut self, id: i64) {

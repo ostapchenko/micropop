@@ -437,6 +437,10 @@ mod tests {
             &[]
         }
 
+        fn listening_for(&self, options: &OptionValues, _: &[String]) -> OptionValues {
+            options.clone()
+        }
+
         fn check_key(&self, _key: ApiKey) -> BoxFuture<'static, Result<(), Failure>> {
             async { Ok(()) }.boxed()
         }

@@ -8,8 +8,11 @@ mod inserting;
 mod languages;
 mod microphones;
 mod platform;
+mod selection;
 mod settings;
 mod text;
+mod translation;
+mod voice;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,26 +20,31 @@ use std::time::{Duration, Instant};
 
 use crate::audio::AudioService;
 use crate::dictation::{Dictation, Event, State};
+use crate::draft::Voice;
 use crate::history_model::HistoryModel;
 use crate::microphones::Devices;
 use crate::notice::{Notice, NoticeAction};
 use crate::secrets::{ApiKey, SecretError};
 use crate::services::{Failure, FailureKind};
 use crate::settings::Settings;
-use crate::settings_model::{AudioInfo, SettingsModel, TextInfo};
-use crate::shortcuts::{self, DICTATION};
+use crate::settings_model::{AudioInfo, SettingsModel, TextInfo, VoiceInfo};
+use crate::shortcuts::{self, DICTATION, TRANSLATION};
 use crate::speech::core::SpeechEvent;
 use crate::store::{DictationEntry, StoreError};
 use crate::text::TextService;
+use crate::voice::VoiceService;
 use audio::{Microphone, Recording, recording};
 use conversation::{DraftKey, Talk};
 use dictation::stage;
 use inserting::Leaving;
+use selection::Selecting;
 use text::TextFlow;
+use translation::Desk;
+use voice::VoiceFlow;
 
 pub(crate) use platform::{
-    Archive, Asking, GlobalShortcuts, Keys, Listening, Platform, Popups, Preferences, Speech,
-    Typing,
+    Archive, Asking, GlobalShortcuts, Keys, Listening, Platform, Popups, Preferences, Selection,
+    Speaking, Speech, Typing,
 };
 
 /// How often time limits are checked and live text is saved.
@@ -58,6 +66,8 @@ pub(crate) enum Timer {
     Insert,
     /// The next character can be typed.
     Type,
+    /// The owner may have stopped typing.
+    Pause,
     /// The regular look for conversations to delete.
     Purge,
 }
@@ -78,6 +88,8 @@ pub(crate) enum Popup {
     Dictation,
     /// The one for conversations.
     Conversation,
+    /// The one for translations.
+    Translation,
 }
 
 /// What the pop-up is open for.
@@ -87,6 +99,7 @@ enum Work {
         entry: DictationEntry,
     },
     Conversation(Box<Talk>),
+    Translation(Box<Desk>),
 }
 
 impl Work {
@@ -94,6 +107,7 @@ impl Work {
         match self {
             Self::Dictation { .. } => Popup::Dictation,
             Self::Conversation(_) => Popup::Conversation,
+            Self::Translation(_) => Popup::Translation,
         }
     }
 
@@ -102,6 +116,7 @@ impl Work {
         match self {
             Self::Dictation { dictation, .. } => *dictation.state() == State::Listening,
             Self::Conversation(talk) => talk.is_listening(),
+            Self::Translation(desk) => desk.voice() == Voice::Listening,
         }
     }
 
@@ -112,6 +127,7 @@ impl Work {
                 matches!(dictation.state(), State::Finishing { .. })
             }
             Self::Conversation(talk) => talk.is_finishing(),
+            Self::Translation(desk) => desk.voice() == Voice::Finishing,
         }
     }
 
@@ -150,7 +166,7 @@ impl<S> Open<S> {
     fn dictation(&self) -> Option<&Dictation> {
         match &self.work {
             Work::Dictation { dictation, .. } => Some(dictation),
-            Work::Conversation(_) => None,
+            Work::Conversation(_) | Work::Translation(_) => None,
         }
     }
 }
@@ -171,6 +187,7 @@ pub(crate) struct Controller<P: Platform> {
     platform: P,
     audio_services: Vec<Arc<dyn AudioService>>,
     text: TextFlow,
+    voice: VoiceFlow,
     settings: SettingsModel,
     history: HistoryModel,
     /// Whether the About window is open.
@@ -181,6 +198,10 @@ pub(crate) struct Controller<P: Platform> {
     sessions: u64,
     /// Text typed in conversations but not sent.
     drafts: HashMap<DraftKey, String>,
+    /// A text of a closed translation that has not been translated.
+    untranslated: Option<String>,
+    /// What waits for the selected text.
+    selecting: Option<Selecting>,
     /// Warnings not shown yet.
     warnings: Vec<String>,
     typing_access_requested: bool,
@@ -195,6 +216,7 @@ impl<P: Platform> Controller<P> {
         platform: P,
         audio_services: Vec<Arc<dyn AudioService>>,
         text_services: Vec<Arc<dyn TextService>>,
+        voice_services: Vec<Arc<dyn VoiceService>>,
     ) -> Self {
         let infos = audio_services
             .iter()
@@ -204,17 +226,26 @@ impl<P: Platform> Controller<P> {
             .iter()
             .map(|text| TextInfo::from(&**text))
             .collect();
+        let voice_infos = voice_services
+            .iter()
+            .map(|voice| VoiceInfo::from(&**voice))
+            .collect();
         Self {
             platform,
             audio_services,
             text: TextFlow::new(text_services),
-            settings: SettingsModel::new(infos).with_text(text_infos),
+            voice: VoiceFlow::new(voice_services),
+            settings: SettingsModel::new(infos)
+                .with_text(text_infos)
+                .with_voices(voice_infos),
             history: HistoryModel::default(),
             about: false,
             devices: None,
             open: None,
             sessions: 0,
             drafts: HashMap::new(),
+            untranslated: None,
+            selecting: None,
             warnings: Vec::new(),
             typing_access_requested: false,
             first_dictation: FirstDictation::No,
@@ -258,12 +289,21 @@ impl<P: Platform> Controller<P> {
             return;
         };
         let dictation = settings.shortcuts.get(DICTATION).cloned();
+        let translation = settings.translation.shortcut.clone();
         let prompts = settings.prompts.clone();
         if let Some(combination) = dictation
             && let Err(error) = self.set_saved_shortcut(DICTATION, &combination)
         {
             self.warn(format!(
                 "The dictation shortcut does not work, but Dictate in the menu bar does. {error}"
+            ));
+        }
+        if let Some(combination) = translation
+            && let Err(error) = self.set_saved_shortcut(TRANSLATION, &combination)
+        {
+            self.warn(format!(
+                "The translation shortcut does not work, but Translate in the menu bar does. \
+                 {error}"
             ));
         }
         for prompt in &prompts {
@@ -299,6 +339,10 @@ impl<P: Platform> Controller<P> {
                 work: Work::Conversation(_),
                 ..
             }) => self.converse(crate::conversation::Event::Speech(event), now),
+            Some(Open {
+                work: Work::Translation(_),
+                ..
+            }) => self.translate(translation::Event::Speech(event), now),
             Some(_) | None => self.handle(Event::Speech(event), now),
         }
     }
@@ -308,11 +352,14 @@ impl<P: Platform> Controller<P> {
         let open = match timer {
             Timer::Purge => return self.purge(),
             Timer::Tick => recording(&mut self.open, session),
-            Timer::Enter | Timer::Insert | Timer::Type => current(&mut self.open, session),
+            Timer::Enter | Timer::Insert | Timer::Type | Timer::Pause => {
+                current(&mut self.open, session)
+            }
         };
         let Some(open) = open else { return };
         match timer {
             Timer::Purge => {}
+            Timer::Pause => self.translate(translation::Event::Paused, now),
             // Once the text is complete, nothing is left to check.
             Timer::Tick if !open.work.is_live() => {}
             Timer::Tick => {
@@ -346,6 +393,8 @@ impl<P: Platform> Controller<P> {
         if self.text.awaits_key(session) {
             let asked = self.text.key_read(&mut self.platform, key);
             self.answer_asked(asked, now);
+        } else if self.voice.awaits_key(session) {
+            self.voice_key_read(key);
         } else {
             self.audio_key_read(session, key, now);
         }
@@ -366,6 +415,7 @@ impl<P: Platform> Controller<P> {
     /// microphone is on.
     pub(crate) fn away(&mut self, now: Instant) {
         self.converse(crate::conversation::Event::Away, now);
+        self.translate(translation::Event::Away, now);
         self.handle(Event::Away, now);
     }
 
@@ -386,6 +436,7 @@ impl<P: Platform> Controller<P> {
 
     /// Closes the pop-up and returns the keyboard to where the owner was.
     fn hide_popup(&mut self, popup: Popup) {
+        self.stop_reading();
         self.platform.hide(popup);
         self.return_keyboard();
     }
@@ -442,6 +493,11 @@ impl<P: Platform> Controller<P> {
                     self.dismiss(now);
                 }
             }
+            Work::Translation(desk) => {
+                if desk.is_empty() {
+                    self.dismiss(now);
+                }
+            }
         }
     }
 
@@ -473,6 +529,10 @@ impl<P: Platform> Controller<P> {
             Work::Conversation(talk) => {
                 let scene = talk.scene(&open.recording.microphone);
                 self.platform.render_conversation(&scene, notice.as_ref());
+            }
+            Work::Translation(desk) => {
+                let scene = desk.scene(&open.recording.microphone);
+                self.platform.render_translation(&scene, notice.as_ref());
             }
         }
     }

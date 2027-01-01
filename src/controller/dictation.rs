@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime};
 use crate::dictation::{Dictation, Effect, Event, State};
 use crate::store::DictationEntry;
 use crate::ui::dictation_popup::Stage;
+use crate::voice::Passage;
 
 use super::audio::Microphone;
 use super::inserting::Leaving;
@@ -12,7 +13,7 @@ use super::{Controller, FirstDictation, Open, Platform, Popup, Work};
 
 impl<P: Platform> Controller<P> {
     /// The shortcut opens a dictation, or finishes and inserts the open one. One that failed or
-    /// has no text is only brought forward. In a conversation it is the microphone button.
+    /// has no text is only brought forward. Elsewhere it is the microphone button.
     pub(crate) fn shortcut_pressed(&mut self, now: Instant) {
         if self.toggles_microphone() {
             return self.toggle_microphone(now);
@@ -24,6 +25,12 @@ impl<P: Platform> Controller<P> {
             matches!(open.leaving, Leaving::No) && (open.work.is_live() || complete)
         });
         if submits {
+            // The owner may have gone to another app meanwhile. Until the last words are there, the
+            // keys are for the pop-up again.
+            let live = self.open.as_ref().is_some_and(|open| open.work.is_live());
+            if live && !self.platform.has_keyboard(Popup::Dictation) {
+                self.platform.focus(Popup::Dictation);
+            }
             self.handle(Event::Submit, now);
         } else {
             self.start_dictation(now);
@@ -37,7 +44,7 @@ impl<P: Platform> Controller<P> {
                 // Showing the pop-up now would make it the target of its own typing.
                 (Leaving::Hidden { .. } | Leaving::Typing { .. }, _) => return,
                 (_, Work::Dictation { .. }) => return self.platform.focus(Popup::Dictation),
-                (_, Work::Conversation(_)) => self.dismiss(now),
+                (_, Work::Conversation(_) | Work::Translation(_)) => self.dismiss(now),
             }
         }
         // Until the settings are loaded it can only be noted.
@@ -89,6 +96,7 @@ impl<P: Platform> Controller<P> {
         for effect in dictation.handle(event, now) {
             self.carry_out(effect, now);
         }
+        self.stop_outdated_reading();
         self.finish_unopened(now);
     }
 
@@ -113,6 +121,7 @@ impl<P: Platform> Controller<P> {
                         .push(format!("{error}. The last dictation is in History."));
                 }
             }
+            Effect::Listen => self.listen_to(Passage::Dictation, None),
             Effect::Insert(text) => self.insert(text, now),
             Effect::Close => self.close_popup(),
         }

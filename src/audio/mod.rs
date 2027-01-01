@@ -68,6 +68,10 @@ pub trait AudioService: Send + Sync {
     /// What can be chosen in Settings.
     fn options(&self) -> &'static [OptionSpec];
 
+    /// These options, but for listening to one of these languages, by the codes of
+    /// [`LANGUAGES`](crate::languages::LANGUAGES).
+    fn listening_for(&self, options: &OptionValues, languages: &[String]) -> OptionValues;
+
     /// Finds out whether the service accepts the key. Must be polled on a tokio runtime.
     fn check_key(&self, key: ApiKey) -> BoxFuture<'static, Result<(), Failure>>;
 

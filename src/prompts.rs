@@ -65,7 +65,7 @@ pub fn ready_made() -> Vec<Prompt> {
         prompt(
             "refine",
             "Refine message",
-            "ctrl+shift+KeyR",
+            "ctrl+shift+KeyE",
             "Improve the clarity, grammar and tone of the user's message. Keep its meaning and \
              language. Reply only with the improved message, as plain text. Apply any follow-up \
              requests to the latest version.",
@@ -73,8 +73,8 @@ pub fn ready_made() -> Vec<Prompt> {
         prompt(
             "question",
             "Quick question",
-            "ctrl+shift+KeyA",
-            "Answer briefly and directly, in plain text.",
+            "ctrl+shift+KeyQ",
+            "Answer briefly and directly.",
         ),
     ]
 }

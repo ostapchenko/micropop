@@ -330,7 +330,8 @@ fn another_entry_with_the_same_text_starts_without_a_selection(mtm: MainThreadMa
 }
 
 fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThreadMarker) {
-    const QUESTION: &str = "Delete all dictations and conversations? This can't be undone.";
+    const QUESTION: &str =
+        "Delete all dictations, conversations and translations? This can't be undone.";
     let mut history = Fixture::new(mtm, Ok(middle_page()));
     assert!(!history.shows(QUESTION));
     for cancel in [(RETURN, "\r"), (ESCAPE, "\u{1b}")] {
@@ -359,7 +360,9 @@ fn deleting_everything_is_asked_about_with_cancel_as_the_default(mtm: MainThread
 
 fn an_empty_history_says_so(mtm: MainThreadMarker) {
     let history = Fixture::new(mtm, Ok(single_page(vec![])));
-    assert!(history.shows("Nothing here yet. Your dictations and conversations will appear here."));
+    assert!(history.shows(
+        "Nothing here yet. Your dictations, conversations and translations will appear here."
+    ));
     assert!(!is_visible(&history.table()));
     assert!(!is_visible(&history.button("Clear All…")));
     history.press_command_c();

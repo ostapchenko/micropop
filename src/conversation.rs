@@ -2,35 +2,16 @@
 
 use std::time::{Duration, Instant};
 
+use crate::draft::{Draft, Step};
+use crate::markdown::plain;
 use crate::speech::core::SpeechEvent;
-use crate::speech::transcript::join;
 use crate::store::SaveKind;
 use crate::text::{Message, Role, TextEvent};
 
+pub use crate::draft::{Cursor, Voice};
+
 /// The shortest time between two saves of an answer on its way.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
-
-/// What the microphone is doing for the text box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Voice {
-    /// It is off.
-    Off,
-    /// Words are taken in as they come. The microphone may still be on its way.
-    Listening,
-    /// It is off and the last words are awaited.
-    Finishing,
-}
-
-/// The text box as the microphone finds it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Cursor {
-    /// The text before the selection.
-    pub before: String,
-    /// The selected text, which spoken words replace.
-    pub selected: String,
-    /// The text after the selection.
-    pub after: String,
-}
 
 /// What is selected where the owner is working.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +38,8 @@ pub enum Event {
     Copy(Selected),
     /// The Copy button of the message at this place was clicked.
     CopyMessage(usize),
+    /// The Listen button of the message at this place was clicked.
+    Listen(usize),
     /// Escape was pressed.
     Escape,
     /// Try Again was clicked.
@@ -98,6 +81,8 @@ pub enum Effect {
     Save(SaveKind),
     /// Put this text on the clipboard.
     CopyText(String),
+    /// Read the message at this place aloud, or stop reading it.
+    Listen(usize),
     /// Type this text into the previous app.
     Insert(String),
     /// Close the pop-up.
@@ -107,14 +92,7 @@ pub enum Effect {
 /// One conversation.
 pub struct Conversation {
     messages: Vec<Message>,
-    draft: String,
-    /// How often the text box was changed other than by the owner.
-    draft_changes: u64,
-    /// Where the cursor belongs after the last such change, in UTF-16 units.
-    draft_cursor: usize,
-    voice: Voice,
-    /// What the microphone found.
-    around: Cursor,
+    draft: Draft,
     answering: bool,
     /// The earliest time for the next save of an answer on its way.
     save_from: Option<Instant>,
@@ -127,11 +105,7 @@ impl Conversation {
     pub fn new(messages: Vec<Message>, draft: String) -> Self {
         Self {
             messages,
-            draft_cursor: draft.encode_utf16().count(),
-            draft,
-            draft_changes: 1,
-            voice: Voice::Off,
-            around: Cursor::default(),
+            draft: Draft::new(draft),
             answering: false,
             save_from: None,
             closed: false,
@@ -147,26 +121,26 @@ impl Conversation {
     /// The text that has not been sent.
     #[must_use]
     pub fn draft(&self) -> &str {
-        &self.draft
+        self.draft.text()
     }
 
     /// Changes whenever the text box has to take over [`draft`](Self::draft). Otherwise what
     /// the owner has typed there is newer.
     #[must_use]
     pub fn draft_changes(&self) -> u64 {
-        self.draft_changes
+        self.draft.changes()
     }
 
     /// Where the cursor belongs then, in UTF-16 units.
     #[must_use]
     pub fn draft_cursor(&self) -> usize {
-        self.draft_cursor
+        self.draft.cursor()
     }
 
     /// What the microphone is doing.
     #[must_use]
     pub fn voice(&self) -> Voice {
-        self.voice
+        self.draft.voice()
     }
 
     /// Whether an answer is on its way.
@@ -197,27 +171,31 @@ impl Conversation {
         match event {
             Event::Enter { repeat: true, .. } => Vec::new(),
             Event::Enter { in_answer, .. } => self.enter(in_answer),
-            Event::Copy(_) if self.voice != Voice::Off => Vec::new(),
+            Event::Copy(_) if self.voice() != Voice::Off => Vec::new(),
             Event::Copy(Selected::Draft(text)) => vec![Effect::CopyText(text)],
             Event::Copy(Selected::Message(text)) => self.copy_and_close(text),
             Event::Copy(Selected::Nothing) => self.copy_answer(),
             Event::CopyMessage(place) => {
                 let message = self.messages.get(place);
                 message
-                    .map(|message| Effect::CopyText(message.text.clone()))
+                    .map(|message| Effect::CopyText(words(message)))
+                    .into_iter()
+                    .collect()
+            }
+            Event::Listen(place) => {
+                let readable = self.messages.get(place).is_some();
+                readable
+                    .then_some(Effect::Listen(place))
                     .into_iter()
                     .collect()
             }
             Event::Escape => self.escape(),
             Event::Retry => self.retry(),
-            Event::Microphone(cursor) => self.microphone(cursor),
-            Event::Speech(speech) => self.speech(speech),
+            Event::Microphone(cursor) => done(self.draft.toggle(cursor)),
+            Event::Speech(speech) => done(self.draft.hear(speech)),
             Event::Text(text) => self.text(text, now),
             Event::DraftEdited(text) => {
-                // While listening the box belongs to the microphone.
-                if self.voice == Voice::Off {
-                    self.draft = text;
-                }
+                self.draft.edit(text);
                 Vec::new()
             }
             Event::AnswerEdited(text) => {
@@ -230,34 +208,35 @@ impl Conversation {
                 Vec::new()
             }
             Event::Inserted | Event::Dismiss => self.close(),
-            Event::Away => self.stop_listening(),
+            Event::Away => done(self.draft.stop()),
         }
     }
 
     fn enter(&mut self, in_answer: bool) -> Vec<Effect> {
-        if self.voice != Voice::Off {
-            return self.stop_listening();
+        if self.voice() != Voice::Off {
+            return done(self.draft.stop());
         }
         if self.answering {
             return Vec::new();
         }
-        if in_answer || self.draft.trim().is_empty() {
+        if in_answer || self.draft().trim().is_empty() {
             return self.insert();
         }
         self.messages.push(Message {
             role: Role::User,
-            text: self.draft.trim().to_owned(),
+            text: self.draft().trim().to_owned(),
             complete: true,
         });
-        self.set_draft(String::new(), 0);
+        self.draft.set(String::new());
         self.send()
     }
 
     fn insert(&self) -> Vec<Effect> {
         self.latest_answer()
             .and_then(|at| self.messages.get(at))
-            .filter(|answer| !answer.text.is_empty())
-            .map(|answer| Effect::Insert(answer.text.clone()))
+            .map(words)
+            .filter(|text| !text.is_empty())
+            .map(Effect::Insert)
             .into_iter()
             .collect()
     }
@@ -330,7 +309,7 @@ impl Conversation {
             .iter()
             .rev()
             .find(|message| message.role == Role::Assistant && message.complete)
-            .map(|answer| answer.text.clone());
+            .map(words);
         answer.map_or_else(Vec::new, |text| self.copy_and_close(text))
     }
 
@@ -345,9 +324,9 @@ impl Conversation {
     }
 
     fn escape(&mut self) -> Vec<Effect> {
-        if self.voice != Voice::Off {
-            self.voice = Voice::Off;
-            return vec![Effect::CancelSpeech, Effect::Render];
+        let canceled = self.draft.cancel();
+        if canceled.is_some() {
+            return done(canceled);
         }
         if self.answering {
             let mut effects = vec![Effect::CancelSend];
@@ -360,7 +339,7 @@ impl Conversation {
     fn close(&mut self) -> Vec<Effect> {
         self.closed = true;
         let mut effects = Vec::new();
-        if self.voice != Voice::Off {
+        if self.voice() != Voice::Off {
             effects.push(Effect::CancelSpeech);
         }
         if self.answering {
@@ -372,68 +351,26 @@ impl Conversation {
         effects.push(Effect::Close);
         effects
     }
+}
 
-    fn microphone(&mut self, cursor: Cursor) -> Vec<Effect> {
-        if self.voice != Voice::Off {
-            return self.stop_listening();
-        }
-        self.voice = Voice::Listening;
-        self.around = cursor;
-        self.place_words("");
-        vec![Effect::StartSpeech, Effect::Render]
+/// What a message says, without the marks of Markdown that only answers have.
+fn words(message: &Message) -> String {
+    match message.role {
+        Role::User => message.text.clone(),
+        Role::Assistant => plain(&message.text),
     }
+}
 
-    fn stop_listening(&mut self) -> Vec<Effect> {
-        if self.voice != Voice::Listening {
-            return Vec::new();
-        }
-        self.voice = Voice::Finishing;
-        vec![Effect::FinishSpeech, Effect::Render]
-    }
-
-    fn speech(&mut self, event: SpeechEvent) -> Vec<Effect> {
-        if self.voice == Voice::Off {
-            return Vec::new();
-        }
-        match event {
-            SpeechEvent::Text(words) => {
-                self.place_words(&words);
-                vec![Effect::Render]
-            }
-            SpeechEvent::Idle => self.stop_listening(),
-            SpeechEvent::Finished => {
-                self.voice = Voice::Off;
-                vec![Effect::Render]
-            }
-            SpeechEvent::Failed(_) => {
-                self.voice = Voice::Off;
-                vec![Effect::CancelSpeech, Effect::Render]
-            }
-        }
-    }
-
-    /// Puts the spoken words where the cursor was. Without any, the text stays as it was.
-    fn place_words(&mut self, words: &str) {
-        let mut text = self.around.before.clone();
-        if words.is_empty() {
-            text += &self.around.selected;
-        } else {
-            join(&mut text, words);
-        }
-        let cursor = text.encode_utf16().count();
-        if words.is_empty() {
-            text += &self.around.after;
-        } else if !self.around.after.is_empty() {
-            join(&mut text, &self.around.after);
-        }
-        self.set_draft(text, cursor);
-    }
-
-    fn set_draft(&mut self, text: String, cursor: usize) {
-        self.draft = text;
-        self.draft_cursor = cursor;
-        self.draft_changes += 1;
-    }
+/// What a step of the microphone means for the controller.
+fn done(step: Option<Step>) -> Vec<Effect> {
+    let Some(step) = step else { return Vec::new() };
+    let act = match step {
+        Step::Start => Some(Effect::StartSpeech),
+        Step::Finish => Some(Effect::FinishSpeech),
+        Step::Cancel => Some(Effect::CancelSpeech),
+        Step::Show => None,
+    };
+    act.into_iter().chain([Effect::Render]).collect()
 }
 
 #[cfg(test)]
@@ -547,6 +484,23 @@ mod tests {
         assert_eq!(talk.talk.draft(), "");
         assert_ne!(talk.talk.draft_changes(), before);
         assert!(talk.talk.is_answering());
+    }
+
+    #[test]
+    fn answers_are_copied_and_inserted_as_plain_text_but_sent_back_as_written() {
+        const ANSWER: &str = "Run **this**:\n\n```bash\ngit remote -v\n```";
+        const PLAIN: &str = "Run this:\n\ngit remote -v";
+        let mut talk = Talk::asked();
+        talk.piece(ANSWER);
+        talk.on(Event::Text(TextEvent::Finished));
+        assert_eq!(talk.on(ENTER), [Effect::Insert(PLAIN.into())]);
+        assert_eq!(
+            talk.on(Event::CopyMessage(1)),
+            [Effect::CopyText(PLAIN.into())]
+        );
+        talk.write("more");
+        let effects = talk.on(ENTER);
+        assert!(sent(&effects).contains(&ANSWER));
     }
 
     #[test]

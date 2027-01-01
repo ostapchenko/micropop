@@ -26,7 +26,7 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSPopUpButton,
+    NSAccessibility, NSBox, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSPopUpButton,
     NSPopUpButtonWillPopUpNotification, NSTextField, NSTextInputClient, NSTextView, NSView,
     NSWindow,
 };
@@ -197,6 +197,7 @@ impl Fixture {
         self.events.take()
     }
 
+    /// The titles of the buttons. Listen is only a symbol.
     fn visible_buttons(&self) -> Vec<String> {
         views::<NSButton>(&self.window)
             .iter()
@@ -254,7 +255,7 @@ fn a_key_offered_as_a_shortcut_reports_once_and_is_taken(mtm: MainThreadMarker) 
     assert!(popup.offer(ESCAPE, NONE));
     assert_eq!(popup.events(), [Event::Escape]);
     assert!(popup.command('c'));
-    assert_eq!(popup.events(), [copied(Some("hello"))]);
+    assert_eq!(popup.events(), [copied(None)], "nothing is selected");
 }
 
 fn enter_on_a_focused_button_does_not_click_it(mtm: MainThreadMarker) {
@@ -432,11 +433,37 @@ fn command_z_undoes_an_edit_once_finished(mtm: MainThreadMarker) {
     assert!(popup.command('z'));
     assert_eq!(popup.text(), "hello");
     assert_eq!(popup.events(), [edited("hello")]);
+
+    assert!(popup.command('y'));
+    assert_eq!(popup.text(), "hello!");
+    assert_eq!(popup.events(), [edited("hello!")]);
+    assert!(popup.command('y'), "with nothing to redo it does nothing");
+    assert_eq!(popup.text(), "hello!");
+    assert_eq!(popup.commands.take(), [], "History stays closed");
 }
 
-fn entering_finished_selects_everything_once(mtm: MainThreadMarker) {
+fn only_text_that_can_be_edited_is_in_a_field(mtm: MainThreadMarker) {
+    let popup = Fixture::new(mtm);
+    let has_field = || {
+        let boxes = views::<NSBox>(&popup.window);
+        boxes.iter().any(|one| !one.isHiddenOrHasHiddenAncestor())
+    };
+    let render = |state| popup.popup.render(&Stage::Running(state), "hello", None);
+    render(State::Listening);
+    assert!(!has_field());
+    let height = popup.window.frame().size.height;
+    render(State::Finished);
+    assert!(has_field() && popup.shows("Ready to edit or insert"));
+    assert!((popup.window.frame().size.height - height).abs() < 12.0);
+    render(State::Listening);
+    assert!(!has_field());
+}
+
+fn finished_text_has_the_cursor_at_its_end_and_nothing_selected(mtm: MainThreadMarker) {
     let popup = Fixture::finished(mtm, "hello");
-    assert_eq!(popup.selected(), (0, 5));
+    assert_eq!(popup.selected(), (5, 0));
+    popup.type_text("!");
+    assert_eq!(popup.text(), "hello!", "a key adds and replaces nothing");
     popup.select(2, 1);
     popup
         .popup
@@ -524,8 +551,8 @@ fn a_pop_up_brought_back_shows_its_text_again(mtm: MainThreadMarker) {
         .popup
         .render(&Stage::Running(State::Finished), "hello, edited", None);
     assert_eq!(popup.text(), "hello, edited");
-    assert_eq!(popup.selected(), (0, 13));
-    assert_eq!(popup.visible_buttons(), ["Insert", "Copy"]);
+    assert_eq!(popup.selected(), (13, 0));
+    assert_eq!(popup.visible_buttons(), ["Insert", "Copy", ""]);
     assert_eq!(popup.events(), []);
 }
 
@@ -543,6 +570,7 @@ fn listening_again_without_hiding_reports_no_edit(mtm: MainThreadMarker) {
 
 fn undo_does_not_bring_back_an_earlier_dictation(mtm: MainThreadMarker) {
     let popup = Fixture::finished(mtm, "secret");
+    popup.select(0, 6);
     popup.type_text("");
     assert_eq!(popup.text(), "");
     popup.events();
@@ -563,7 +591,7 @@ fn a_failure_without_text_offers_only_closing(mtm: MainThreadMarker) {
     assert!(popup.shows("Esc close"));
 
     popup.type_text("a");
-    assert_eq!(popup.visible_buttons(), ["Insert", "Copy"]);
+    assert_eq!(popup.visible_buttons(), ["Insert", "Copy", ""]);
     assert!(popup.shows(FULL_HINT));
 
     popup.select(0, 1);
@@ -573,7 +601,7 @@ fn a_failure_without_text_offers_only_closing(mtm: MainThreadMarker) {
 
     popup.popup.hide();
     popup.popup.render(&Stage::Running(failed()), "words", None);
-    assert_eq!(popup.visible_buttons(), ["Insert", "Copy"]);
+    assert_eq!(popup.visible_buttons(), ["Insert", "Copy", ""]);
     assert!(popup.shows(FULL_HINT));
 }
 
@@ -650,8 +678,8 @@ fn the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks(mtm: MainThread
     assert!(popup.popup.is_handle(middle(&status)));
     let mut buttons = views::<NSButton>(&popup.window);
     buttons.retain(|button| !button.isHiddenOrHasHiddenAncestor());
-    // Insert, Copy and the microphones.
-    assert_eq!(buttons.len(), 3);
+    // Insert, Copy, Listen and the microphones.
+    assert_eq!(buttons.len(), 4);
     for button in &buttons {
         assert!(!popup.popup.is_handle(middle(button)));
     }
@@ -663,12 +691,12 @@ fn the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks(mtm: MainThread
     assert!(popup.popup.is_handle(middle(&popup.text)));
 }
 
-fn command_comma_y_and_q_run_commands(mtm: MainThreadMarker) {
+fn command_comma_h_and_q_run_commands(mtm: MainThreadMarker) {
     let popup = Fixture::new(mtm);
     for state in [State::Listening, State::Finished] {
         popup.popup.render(&Stage::Running(state), "hello", None);
         assert!(popup.command(','));
-        assert!(popup.command('y'));
+        assert!(popup.command('h'));
         assert!(popup.command('q'));
         assert_eq!(
             popup.commands.take(),
@@ -724,7 +752,7 @@ fn typed_line_breaks_arrive_as_spaces(mtm: MainThreadMarker) {
 }
 
 run_checks![
-    command_comma_y_and_q_run_commands,
+    command_comma_h_and_q_run_commands,
     the_pop_up_can_be_dragged_everywhere_but_on_what_takes_clicks,
     every_hint_fits_beside_the_wave,
     the_wave_moves_only_while_listening,
@@ -742,7 +770,8 @@ run_checks![
     live_text_cannot_be_changed,
     typing_while_listening_is_ignored_silently,
     command_z_undoes_an_edit_once_finished,
-    entering_finished_selects_everything_once,
+    finished_text_has_the_cursor_at_its_end_and_nothing_selected,
+    only_text_that_can_be_edited_is_in_a_field,
     a_late_render_keeps_edits_and_cursor,
     rendering_reports_no_edits,
     enter_and_escape_belong_to_an_input_method,

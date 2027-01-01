@@ -22,6 +22,13 @@ pub struct TextInfo {
     pub help: &'static str,
 }
 
+impl TextInfo {
+    /// The default model as it is shown where none is chosen.
+    pub(super) fn default_label(&self) -> Option<String> {
+        self.default_model.map(|model| format!("{model} (default)"))
+    }
+}
+
 impl From<&dyn TextService> for TextInfo {
     fn from(service: &dyn TextService) -> Self {
         Self {
@@ -182,7 +189,14 @@ impl Text {
         self.key.tested(test, result, name);
     }
 
-    pub(super) fn view(&self, service: &TextInfo, model: &str, usable: bool) -> TextView {
+    /// The rows. Without a model, `fallback` says which one is used.
+    pub(super) fn view(
+        &self,
+        service: &TextInfo,
+        model: &str,
+        fallback: Option<String>,
+        usable: bool,
+    ) -> TextView {
         let name = service.name;
         let (list, hint, notice) = match &self.models {
             Models::Unknown if self.key.is_looking() => (
@@ -210,7 +224,7 @@ impl Text {
                     1 => "1 model".to_owned(),
                     count => format!("{count} models"),
                 };
-                let missing = model.is_empty() && service.default_model.is_none();
+                let missing = model.is_empty() && fallback.is_none();
                 (
                     ModelList::Ready(models.clone()),
                     format!("{count} to pick from. Type to search."),
@@ -229,10 +243,7 @@ impl Text {
         TextView {
             key: service.needs_key.then(|| self.key.view(usable)),
             model: model.into(),
-            placeholder: service.default_model.map_or_else(
-                || "Choose a model".into(),
-                |model| format!("{model} (default)"),
-            ),
+            placeholder: fallback.unwrap_or_else(|| "Choose a model".into()),
             list,
             hint,
             notice,
@@ -269,7 +280,8 @@ impl SettingsModel {
         let service = self.text_service()?;
         let model = self.settings.text_model(service.id).unwrap_or_default();
         let usable = self.storage != Storage::Loading;
-        Some(self.text.view(service, model, usable))
+        let fallback = service.default_label();
+        Some(self.text.view(service, model, fallback, usable))
     }
 
     pub(super) fn act_on_text(&mut self, action: TextAction) -> Vec<Effect> {

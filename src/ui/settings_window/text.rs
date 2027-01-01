@@ -1,22 +1,17 @@
 //! The page about the provider that writes text.
 
-use std::rc::Rc;
-
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{
-    NSControlSize, NSProgressIndicator, NSProgressIndicatorStyle, NSStackView, NSTextField, NSView,
-};
+use objc2_app_kit::{NSStackView, NSTextField, NSView};
 use objc2_foundation::NSString;
 
 use super::Page;
-use super::form::{Card, entry, hint, label, notice, page, row, section, title};
+use super::form::{Card, entry, hint, label, page, row, section, title};
 use super::key_row::{KeyActions, KeyRow};
-use super::model_field::ModelField;
-use crate::settings_model::{Action, ModelList, SettingsModel, TextAction, TextView};
+use super::model_row::ModelRow;
+use crate::settings_model::{Action, SettingsModel, TextAction};
 use crate::ui::name;
-use crate::ui::notice::NoticeView;
-use crate::ui::settings_controls::{ActionButton, PopUp, Send};
+use crate::ui::settings_controls::{PopUp, Send};
 
 const KEY_ACTIONS: KeyActions = KeyActions {
     edit: |empty| Action::Text(TextAction::EditKey { empty }),
@@ -30,10 +25,7 @@ pub(super) struct TextPage {
     service: PopUp,
     help: Retained<NSTextField>,
     key: KeyRow,
-    model: Retained<ModelField>,
-    spinner: Retained<NSProgressIndicator>,
-    retry: ActionButton,
-    notice: NoticeView,
+    model: ModelRow,
 }
 
 impl TextPage {
@@ -42,17 +34,12 @@ impl TextPage {
         name(service.view(), "Text provider");
         let help = hint(mtm, "");
         let key = KeyRow::new(mtm, send, KEY_ACTIONS);
-        let spinner = NSProgressIndicator::new(mtm);
-        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
-        spinner.setControlSize(NSControlSize::Small);
-        spinner.setDisplayedWhenStopped(false);
-        name(&spinner, "Loading the models");
-        let retry = ActionButton::push(mtm, send);
-        let notice = notice(mtm);
-        let model_hint = hint(mtm, "");
-        model_hint.setHidden(false);
-        let model = ModelField::new(mtm, model_hint.clone(), Rc::clone(send));
-        let [combo, plain] = model.views();
+        let model = ModelRow::new(
+            mtm,
+            send,
+            |id| Action::Text(TextAction::SetModel(id)),
+            Action::Text(TextAction::ReloadModels),
+        );
 
         let service_row = row(
             mtm,
@@ -61,19 +48,7 @@ impl TextPage {
                 &help,
             ],
         );
-        let model_row = row(
-            mtm,
-            &[
-                &entry(
-                    mtm,
-                    &label(mtm, "Model"),
-                    &[&spinner, combo, plain, retry.view()],
-                ),
-                notice.view(),
-                &model_hint,
-            ],
-        );
-        let card = Card::new(mtm, &[&service_row, key.view(), &model_row]);
+        let card = Card::new(mtm, &[&service_row, key.view(), model.view()]);
         let view = page(
             mtm,
             &[
@@ -94,26 +69,7 @@ impl TextPage {
             help,
             key,
             model,
-            spinner,
-            retry,
-            notice,
         }
-    }
-
-    fn render_model(&self, service: &str, text: &TextView, can_change: bool) {
-        // SAFETY: a missing sender is allowed.
-        unsafe {
-            if text.list == ModelList::Loading {
-                self.spinner.startAnimation(None);
-            } else {
-                self.spinner.stopAnimation(None);
-            }
-        }
-        let again = || ("Try Again", Action::Text(TextAction::ReloadModels));
-        self.retry
-            .set((text.list == ModelList::Unavailable).then(again));
-        self.notice.set(text.notice.as_ref());
-        self.model.render(service, text, can_change);
     }
 }
 
@@ -150,7 +106,8 @@ impl Page for TextPage {
         self.help.setStringValue(&NSString::from_str(help));
         self.help.setHidden(help.is_empty());
         if let Some(text) = &text {
-            self.render_model(chosen.unwrap_or_default(), text, model.can_change());
+            let service = chosen.unwrap_or_default();
+            self.model.render(service, text, model.can_change());
         }
     }
 }

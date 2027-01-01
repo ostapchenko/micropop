@@ -9,6 +9,7 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use crate::markdown::plain;
 use crate::secrets::ApiKey;
 use crate::services::Failure;
 
@@ -44,7 +45,7 @@ impl fmt::Debug for Message {
     }
 }
 
-/// A conversation as one readable text.
+/// A conversation as one readable text, without the marks of Markdown.
 #[must_use]
 pub fn transcript(messages: &[Message]) -> String {
     let parts: Vec<String> = messages
@@ -55,7 +56,11 @@ pub fn transcript(messages: &[Message]) -> String {
                 Role::Assistant if message.complete => "AI",
                 Role::Assistant => "AI (incomplete)",
             };
-            format!("{name}: {}", message.text)
+            let text = match message.role {
+                Role::User => message.text.clone(),
+                Role::Assistant => plain(&message.text),
+            };
+            format!("{name}: {text}")
         })
         .collect();
     parts.join("\n\n")

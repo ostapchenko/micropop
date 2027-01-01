@@ -1,15 +1,17 @@
 # Micropop
 
-This is a small native macOS menu bar app in Rust, built on AppKit through `objc2`. Features (dictation, conversations) sit on top of two kinds of providers (audio, text). [README.md](README.md) says what it does for its owner.
+This is a small native macOS menu bar app in Rust, built on AppKit through `objc2`. Features (dictation, conversations, translation) sit on top of three kinds of providers (audio, text, voice). [README.md](README.md) says what it does for its owner.
 
 ## Project Layout
 
 - `src/app.rs` — Starts the app. `src/app/platform.rs` carries out with macOS what the controller decides.
 - `src/controller.rs` — Decides what each command, key press, callback and timer leads to.
-- `src/controller/` — One file per feature (`dictation.rs`, `conversation.rs`), the flows they share (`audio.rs` listens, `text.rs` asks the AI, `inserting.rs` types into other apps), and `platform.rs`, the traits for what is needed from macOS.
-- `src/dictation.rs` & `src/conversation.rs` — The states of each feature, without any interface code.
+- `src/controller/` — One file per feature (`dictation.rs`, `conversation.rs`, `translation.rs`), the flows they share (`audio.rs` listens, `text.rs` asks the AI, `voice.rs` reads aloud, `selection.rs` starts with the selected text, `inserting.rs` types into other apps), and `platform.rs`, the traits for what is needed from macOS.
+- `src/dictation.rs`, `src/conversation.rs` & `src/translation.rs` — The states of each feature, without any interface code. `src/draft.rs` is the text box that two of them share, with its microphone.
 - `src/audio/` — Audio providers, which turn speech into text, behind `AudioService`.
 - `src/text/` — Text providers, which write text, behind `TextService`.
+- `src/voice/` — Voice providers, which read text aloud, behind `VoiceService` in `src/voice.rs`.
+- `src/markdown.rs` — Reads the Markdown of answers with the parser of macOS. `src/ui/rich_text.rs` draws it.
 - `src/speech/` — The microphone, and a recording from its start to the last word.
 - `src/settings_model/` — The decisions behind Settings. Its pages are in `src/ui/settings_window/`.
 - `src/store.rs` — History and settings in SQLite, with the migrations.
@@ -19,7 +21,7 @@ This is a small native macOS menu bar app in Rust, built on AppKit through `objc
 ## Commands
 
 - Run tests: `make test` (filter by name, e.g. `cargo test --lib shortcut`)
-- Run one window test file: `cargo test --test settings` (also `popup`, `conversation`, `history`; these take no filter)
+- Run one window test file: `cargo test --test settings` (also `popup`, `conversation`, `translation`, `history`; these take no filter)
 - Lint: `make lint` (formatting and Clippy; every warning is an error)
 - Format: `make format`
 - Check packages: `make packages` (needs a network connection)

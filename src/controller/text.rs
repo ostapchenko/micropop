@@ -7,7 +7,7 @@ use super::Session;
 use super::platform::Asking;
 use crate::secrets::{ApiKey, SecretError};
 use crate::services::{Failure, FailureKind};
-use crate::settings::{Settings, text_account};
+use crate::settings::{OwnModel, Settings, text_account};
 use crate::text::{Message, Request, Sending, TextService};
 
 /// How far the request is. There is one at a time, as there is one pop-up.
@@ -47,18 +47,20 @@ impl TextFlow {
         self.services.iter().find(|known| known.id() == id)
     }
 
-    /// Asks the provider and model chosen now, so that another try uses what was just put right
+    /// Asks the feature's own provider and model, or else the ones chosen for all. They are read
+    /// now, so that another try uses what was just put right
     /// in Settings. This takes the place of any request before.
     pub(super) fn ask(
         &mut self,
         platform: &mut impl Asking,
         session: Session,
         settings: Option<&Settings>,
+        own: Option<&OwnModel>,
         instructions: String,
         messages: Vec<Message>,
     ) -> Result<(), Failure> {
         self.cancel();
-        let (service, model) = self.chosen(settings)?;
+        let (service, model) = self.chosen(settings, own)?;
         let (needs_key, account) = (service.needs_key(), text_account(service.id()));
         self.progress = Progress::WaitsForKey {
             session,
@@ -81,15 +83,20 @@ impl TextFlow {
     fn chosen(
         &self,
         settings: Option<&Settings>,
+        own: Option<&OwnModel>,
     ) -> Result<(Arc<dyn TextService>, String), Failure> {
         let service = settings
-            .and_then(|settings| self.service(&settings.text))
+            .and_then(|settings| {
+                let common = &settings.text;
+                self.service(own.map_or(common, |own| &own.provider))
+            })
             .ok_or_else(|| Failure {
                 kind: FailureKind::NoModel,
                 message: "The chosen text provider is not available.".into(),
             })?;
-        let model = settings
-            .and_then(|settings| settings.text_model(service.id()))
+        let model = own
+            .and_then(|own| own.model.as_deref())
+            .or_else(|| settings?.text_model(service.id()))
             .or(service.default_model())
             .ok_or_else(|| Failure {
                 kind: FailureKind::NoModel,

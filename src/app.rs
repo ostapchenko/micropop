@@ -19,7 +19,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior, NSObject,
-    NSObjectProtocol, NSString, NSURL, ns_string,
+    NSObjectProtocol, ns_string,
 };
 use tokio::runtime::Runtime;
 
@@ -27,8 +27,9 @@ use crate::audio::{self};
 use crate::controller::Controller;
 use crate::login;
 use crate::notice::NoticeAction;
-use crate::settings_model::Pane;
+use crate::settings_model::{Pane, Permission};
 use crate::text::{self};
+use crate::voice::{self};
 
 use platform::MacPlatform;
 
@@ -36,10 +37,6 @@ pub use crate::ui::menu_bar::Command;
 
 /// Where Micropop keeps its files, inside the home folder.
 const DATA_FOLDER: &str = "Library/Application Support/Micropop";
-const MICROPHONE_SETTINGS: &str =
-    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone";
-const ACCESSIBILITY_SETTINGS: &str =
-    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility";
 
 thread_local! {
     /// Set on the main thread by [`run`] until the app quits; empty on every other thread.
@@ -55,7 +52,7 @@ impl App {
     fn new(mtm: MainThreadMarker, data_folder: &Path, runtime: Runtime) -> Self {
         let platform = MacPlatform::new(mtm, data_folder, runtime);
         Self {
-            controller: Controller::new(platform, audio::all(), text::all()),
+            controller: Controller::new(platform, audio::all(), text::all(), voice::all()),
         }
     }
 
@@ -78,6 +75,7 @@ impl App {
     pub fn command(&mut self, command: Command) {
         match command {
             Command::Dictate => self.start_dictation(),
+            Command::Translate => self.controller.start_translation(None, Instant::now()),
             Command::Converse(place) => {
                 self.controller
                     .start_listed_conversation(place, Instant::now());
@@ -98,17 +96,14 @@ impl App {
             NoticeAction::OpenTextSettings => {
                 self.controller.open_settings_at(Pane::Text, Instant::now());
             }
-            NoticeAction::OpenMicrophoneSettings => self.open_link(MICROPHONE_SETTINGS),
-            NoticeAction::OpenAccessibilitySettings => self.open_link(ACCESSIBILITY_SETTINGS),
-        }
-    }
-
-    fn open_link(&mut self, link: &str) {
-        let opened = NSURL::URLWithString(&NSString::from_str(link))
-            .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
-        if !opened {
-            self.controller
-                .warn("System Settings could not be opened.".into());
+            NoticeAction::OpenMicrophoneSettings => {
+                self.controller
+                    .open_privacy_settings(Permission::Microphone);
+            }
+            NoticeAction::OpenAccessibilitySettings => {
+                self.controller
+                    .open_privacy_settings(Permission::Accessibility);
+            }
         }
     }
 }

@@ -4,8 +4,12 @@ mod audio;
 mod general;
 mod key;
 mod login;
+mod own_model;
+mod permissions;
 mod prompts;
 mod text;
+mod translation;
+mod voice;
 
 use std::collections::BTreeMap;
 
@@ -16,10 +20,13 @@ use crate::microphones::Device;
 use crate::notice::Notice;
 use crate::secrets::{ApiKey, SecretError};
 use crate::settings::{Settings, text_account};
-use crate::shortcuts::{self, DICTATION, ShortcutError};
+use crate::shortcuts::{self, DICTATION, ShortcutError, TRANSLATION};
+use crate::speech::microphone::MicAccess;
 use crate::store::StoreError;
 use audio::Audio;
 use login::Login;
+use own_model::OwnModels;
+use permissions::Permissions;
 use prompts::Editing;
 use text::Text;
 
@@ -27,8 +34,12 @@ pub use audio::{AudioAction, AudioInfo, OptionView};
 pub use general::{GeneralAction, GeneralView, KEEP_CHOICES};
 pub use key::{KeyView, Test, TestFailure, TestedKey};
 pub use login::{LoginAction, LoginView};
+pub use own_model::{Feature, OwnModelAction, OwnModelView};
+pub use permissions::{Permission, PermissionView};
 pub use prompts::{Editor, PromptAction, PromptRow};
 pub use text::{ModelList, TextAction, TextInfo, TextView, best, found, matching, search_hint};
+pub use translation::{TONES, TranslationAction, TranslationView};
+pub use voice::VoiceInfo;
 
 /// A page of the window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,7 +51,9 @@ pub enum Pane {
     Dictation,
     /// The feature for conversations, with its prompts.
     Conversations,
-    /// The provider that turns speech into text.
+    /// The feature for translating.
+    Translation,
+    /// The providers that turn speech into text, and text into speech.
     Audio,
     /// The provider that writes text.
     Text,
@@ -60,12 +73,22 @@ pub enum Action {
     General(GeneralAction),
     /// Something about opening at login.
     Login(LoginAction),
+    /// Allow what macOS guards, or show where to.
+    Allow(Permission),
     /// Something about the prompts.
     Prompt(PromptAction),
+    /// Something on the Translation page.
+    Translation(TranslationAction),
+    /// Something about the model of a feature.
+    OwnModel(Feature, OwnModelAction),
+    /// Start conversations with the selected text, or empty.
+    ConversationTakesSelection(bool),
     /// Something about the audio provider.
     Audio(AudioAction),
     /// Something about the text provider.
     Text(TextAction),
+    /// Read aloud with the voice provider of this ID.
+    ChooseVoice(&'static str),
     /// Start a dictation when Micropop is opened, or wait in the menu bar.
     DictateWhenOpened(bool),
     /// Start recording the dictation shortcut.
@@ -91,6 +114,10 @@ pub enum Action {
 
 /// What the app must do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a few are made for each click, and never kept"
+)]
 pub enum Effect {
     /// Release the shortcuts, so their keys can be recorded.
     PauseShortcuts,
@@ -106,6 +133,12 @@ pub enum Effect {
     ChangeLogin(bool),
     /// Show the login items in System Settings.
     OpenLoginItems,
+    /// Find out what macOS allows.
+    FindPermissions,
+    /// Have macOS ask the owner to allow this.
+    AskPermission(Permission),
+    /// Show the page of System Settings where this is allowed.
+    OpenPrivacySettings(Permission),
     /// Delete what is in History for longer than it is to be kept.
     DeleteOld,
     /// Write the settings to the database.
@@ -162,6 +195,13 @@ pub enum Answer {
     LoginFound(OpenAtLogin),
     /// After [`Effect::ChangeLogin`].
     LoginChanged(Result<OpenAtLogin, LoginError>),
+    /// After [`Effect::FindPermissions`].
+    PermissionsFound {
+        /// Whether the microphone may be used.
+        microphone: MicAccess,
+        /// Whether Accessibility is allowed.
+        accessibility: bool,
+    },
     /// After [`Effect::Store`].
     Stored(Result<(), StoreError>),
     /// After [`Effect::FindKey`].
@@ -263,7 +303,10 @@ pub struct SettingsModel {
     editing: Option<Editing>,
     audio: Audio,
     text: Text,
+    own_models: OwnModels,
+    voices: Vec<VoiceInfo>,
     login: Login,
+    permissions: Permissions,
     /// How many days the owner wants to keep History, while asked whether to delete the rest.
     shorter_keep: Option<u32>,
 }
@@ -284,7 +327,10 @@ impl SettingsModel {
             editing: None,
             audio: Audio::new(services),
             text: Text::default(),
+            own_models: OwnModels::default(),
+            voices: Vec::new(),
             login: Login::default(),
+            permissions: Permissions::default(),
             shorter_keep: None,
         }
     }
@@ -306,7 +352,11 @@ impl SettingsModel {
     pub fn show_pane(&mut self, pane: Pane) -> Vec<Effect> {
         self.pane = pane;
         self.shorter_keep = None;
-        self.stop_recording()
+        let mut effects = self.stop_recording();
+        if self.open && self.storage != Storage::Loading {
+            effects.extend(self.look_up_page());
+        }
+        effects
     }
 
     /// The settings in use; `None` until loading them has succeeded or failed.
@@ -399,6 +449,7 @@ impl SettingsModel {
         {
             effects.extend(self.text.look_up(&service));
         }
+        effects.extend(self.look_up_page());
         effects
     }
 
@@ -406,12 +457,19 @@ impl SettingsModel {
     pub fn act(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::ShowPane(pane) => self.show_pane(pane),
-            Action::GotKeyboard => vec![Effect::FindLogin],
+            Action::GotKeyboard => vec![Effect::FindLogin, Effect::FindPermissions],
             Action::General(action) => self.act_on_general(action),
             Action::Login(action) => self.act_on_login(action),
+            Action::Allow(permission) => self.allow(permission),
             Action::Prompt(action) => self.act_on_prompts(action),
+            Action::Translation(action) => self.act_on_translation(action),
+            Action::OwnModel(feature, action) => self.act_on_own_model(feature, action),
+            Action::ConversationTakesSelection(on) => {
+                self.change(|settings| settings.conversation_takes_selection = on)
+            }
             Action::Audio(action) => self.act_on_audio(action),
             Action::Text(action) => self.act_on_text(action),
+            Action::ChooseVoice(id) => self.choose_voice(id),
             Action::DictateWhenOpened(on) => {
                 self.change(|settings| settings.dictate_when_opened = on)
             }
@@ -470,16 +528,24 @@ impl SettingsModel {
                 self.login.changed(result);
                 Vec::new()
             }
+            Answer::PermissionsFound {
+                microphone,
+                accessibility,
+            } => {
+                self.permissions.found(microphone, accessibility);
+                Vec::new()
+            }
             Answer::Stored(result) => self.stored(result),
             Answer::KeyFound { account, found } => {
+                let mut effects = self.own_key_found(&account, &found);
                 if self.account().as_ref() == Some(&account) {
                     self.audio.key.found(found);
                 } else if let Some(service) = self.text_service().copied()
                     && text_account(service.id) == account
                 {
-                    return self.text.key_found(&service, found);
+                    effects.extend(self.text.key_found(&service, found));
                 }
-                Vec::new()
+                effects
             }
             Answer::KeySaved { account, result } => self.key_saved(&account, result),
             Answer::TextKeyTested { test, result } => {
@@ -490,6 +556,9 @@ impl SettingsModel {
                 Vec::new()
             }
             Answer::ModelsLoaded { service, result } => {
+                if self.open {
+                    self.own_models_loaded(service, &result);
+                }
                 let wanted = self.text_service().map(|service| service.id);
                 if self.open && wanted == Some(service) {
                     self.text.models_loaded(result);
@@ -586,6 +655,9 @@ impl SettingsModel {
     fn combination(&self, name: &str) -> Option<&String> {
         if name == DICTATION {
             return self.settings.shortcuts.get(DICTATION);
+        }
+        if name == TRANSLATION {
+            return self.settings.translation.shortcut.as_ref();
         }
         let prompts = &self.settings.prompts;
         let prompt = prompts.iter().find(|one| one.shortcut_name() == name)?;
@@ -735,6 +807,8 @@ impl SettingsModel {
             let combination = key.to_string();
             if name == DICTATION {
                 settings.shortcuts.insert(name, combination);
+            } else if name == TRANSLATION {
+                settings.translation.shortcut = Some(combination);
             } else if let Some(prompt) = settings
                 .prompts
                 .iter_mut()

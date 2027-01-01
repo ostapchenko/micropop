@@ -111,6 +111,8 @@ mod tests {
     use super::super::{Action, Answer, Pane};
     use super::*;
 
+    const ASKED: [Effect; 2] = [Effect::FindLogin, Effect::FindPermissions];
+
     fn turn(on: bool) -> Action {
         Action::Login(LoginAction::Turn(on))
     }
@@ -124,12 +126,12 @@ mod tests {
     #[test]
     fn macos_is_asked_each_time_the_window_gets_the_keyboard() {
         let mut model = opened(true);
-        assert_eq!(model.act(Action::GotKeyboard), [Effect::FindLogin]);
+        assert_eq!(model.act(Action::GotKeyboard), ASKED);
         assert!(!model.login().can_change, "nothing is known yet");
         model.answer(Answer::LoginFound(OpenAtLogin::On));
         assert!(model.login().on && model.login().can_change);
         // The owner turned it off in System Settings and came back.
-        assert_eq!(model.act(Action::GotKeyboard), [Effect::FindLogin]);
+        assert_eq!(model.act(Action::GotKeyboard), ASKED);
         model.answer(Answer::LoginFound(OpenAtLogin::Off));
         assert!(!model.login().on);
     }

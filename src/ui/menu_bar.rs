@@ -13,7 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSData, NSObject, NSString, ns_string};
 
 use crate::prompts::Prompt;
-use crate::shortcuts::{self, key_name};
+use crate::shortcuts::{self, DICTATION, TRANSLATION, key_name};
 
 /// What the owner can ask Micropop to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,9 @@ pub enum Command {
     Dictate,
     /// Start a conversation with the prompt at this place.
     Converse(usize),
-    /// Show past dictations.
+    /// Open a translation.
+    Translate,
+    /// Show what is in History.
     History,
     /// Change the settings.
     Settings,
@@ -32,9 +34,10 @@ pub enum Command {
     Quit,
 }
 
-fn menu_items() -> [(&'static str, Command); 5] {
+fn menu_items() -> [(&'static str, Command); 6] {
     [
         ("Dictate", Command::Dictate),
+        ("Translate", Command::Translate),
         ("History", Command::History),
         ("Settings", Command::Settings),
         ("About Micropop", Command::About),
@@ -47,6 +50,7 @@ fn action(command: Command) -> Sel {
     match command {
         Command::Dictate => sel!(dictate:),
         Command::Converse(_) => sel!(converse:),
+        Command::Translate => sel!(translate:),
         Command::History => sel!(history:),
         Command::Settings => sel!(settings:),
         Command::About => sel!(about:),
@@ -58,11 +62,11 @@ fn action(command: Command) -> Sel {
 fn command_key(command: Command) -> &'static str {
     match command {
         Command::Settings => ",",
-        // As in Safari: Command+H hides the app.
-        Command::History => "y",
+        // Elsewhere it hides the app, which Micropop does not offer.
+        Command::History => "h",
         Command::Quit => "q",
-        // The shortcut for Dictate is global and can be changed; see `MenuBar::show_shortcut`.
-        Command::Dictate | Command::Converse(_) | Command::About => "",
+        // Their shortcuts are global and can be changed; see `MenuBar::show_shortcut`.
+        Command::Dictate | Command::Translate | Command::Converse(_) | Command::About => "",
     }
 }
 
@@ -91,6 +95,11 @@ define_class!(
         #[unsafe(method(dictate:))]
         fn dictate(&self, _sender: &NSMenuItem) {
             (self.ivars())(Command::Dictate);
+        }
+
+        #[unsafe(method(translate:))]
+        fn translate(&self, _sender: &NSMenuItem) {
+            (self.ivars())(Command::Translate);
         }
 
         #[unsafe(method(converse:))]
@@ -134,6 +143,7 @@ impl MenuTarget {
 pub(crate) struct MenuBar {
     _status_item: Retained<NSStatusItem>,
     dictate: Option<Retained<NSMenuItem>>,
+    translate: Option<Retained<NSMenuItem>>,
     /// The menu of prompts, and the item it hangs from.
     prompts: (Retained<NSMenuItem>, Retained<NSMenu>),
     // Menu items hold their target weakly.
@@ -146,10 +156,11 @@ impl MenuBar {
         let target = MenuTarget::new(mtm, on_command);
         install_main_menu(mtm, &target);
         let status_item = status_item(mtm, &target);
-        let dictate = status_item.menu(mtm).and_then(|menu| {
+        let [dictate, translate] = [Command::Dictate, Command::Translate].map(|wanted| {
+            let menu = status_item.menu(mtm)?;
             let place = menu_items()
                 .iter()
-                .position(|(_, command)| *command == Command::Dictate)?;
+                .position(|(_, command)| *command == wanted)?;
             menu.itemAtIndex(place.try_into().ok()?)
         });
         let conversation = NSMenuItem::new(mtm);
@@ -163,6 +174,7 @@ impl MenuBar {
         Self {
             _status_item: status_item,
             dictate,
+            translate,
             prompts: (conversation, prompts),
             target,
         }
@@ -185,9 +197,14 @@ impl MenuBar {
         conversation.setHidden(prompts.is_empty());
     }
 
-    /// Shows the shortcut that starts a dictation beside Dictate.
-    pub(crate) fn show_shortcut(&self, shortcut: &HotKey) {
-        if let Some(item) = &self.dictate {
+    /// Shows the shortcut of this name beside what it does.
+    pub(crate) fn show_shortcut(&self, name: &str, shortcut: &HotKey) {
+        let item = match name {
+            DICTATION => &self.dictate,
+            TRANSLATION => &self.translate,
+            _ => return,
+        };
+        if let Some(item) = item {
             show_beside(item, shortcut);
         }
     }
@@ -329,6 +346,7 @@ mod tests {
             menu_items(),
             [
                 ("Dictate", Command::Dictate),
+                ("Translate", Command::Translate),
                 ("History", Command::History),
                 ("Settings", Command::Settings),
                 ("About Micropop", Command::About),
@@ -340,10 +358,10 @@ mod tests {
     #[test]
     fn settings_history_and_quit_have_keys_that_editing_does_not_use() {
         assert_eq!(command_key(Command::Settings), ",");
-        assert_eq!(command_key(Command::History), "y");
+        assert_eq!(command_key(Command::History), "h");
         assert_eq!(command_key(Command::Quit), "q");
         for (_, _, key) in main_menu_items() {
-            assert!(![",", "y", "q"].contains(&key));
+            assert!(![",", "h", "q"].contains(&key));
         }
     }
 

@@ -2,8 +2,9 @@
 
 use std::time::{Instant, SystemTime};
 
-use super::audio::Microphone;
+use super::audio::{Microphone, listening};
 use super::inserting::Leaving;
+use super::selection::Opening;
 use super::{Controller, Open, Platform, Popup, Session, Work, failure_notice};
 use crate::conversation::{Conversation, Effect, Event, Voice};
 use crate::notice::NoticeAction;
@@ -11,7 +12,14 @@ use crate::prompts::Prompt;
 use crate::services::Failure;
 use crate::store::{ConversationEntry, Record, SaveKind, StoreError, epoch_ms};
 use crate::text::{Message, TextEvent};
-use crate::ui::conversation_popup::{Listening, Scene};
+use crate::translation;
+use crate::ui::conversation_popup::Scene;
+use crate::voice::Passage;
+
+/// What the AI is told about how to write. No service has a setting for this.
+const FORMAT: &str = "Unless you are told above to write plain text, format your answer in \
+                      Markdown where that helps, with code in fenced blocks that name the \
+                      language. Do not use HTML or LaTeX.";
 
 /// What unsent text belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,18 +72,18 @@ impl Talk {
         self.conversation.messages().is_empty() && self.conversation.draft().trim().is_empty()
     }
 
+    /// The text of the message at this place.
+    pub(super) fn message(&self, place: usize) -> Option<&str> {
+        let message = self.conversation.messages().get(place)?;
+        Some(&message.text)
+    }
+
     /// What the pop-up shows.
     pub(super) fn scene<S>(&self, microphone: &Microphone<S>) -> Scene<'_> {
         Scene {
             title: &self.record.title,
             conversation: &self.conversation,
-            listening: match (self.conversation.voice(), microphone) {
-                (Voice::Off, _) => Listening::Off,
-                (Voice::Listening, Microphone::Asking(_)) => Listening::WaitingForPermission,
-                (Voice::Listening, Microphone::On(_)) => Listening::On,
-                (Voice::Listening, _) => Listening::Starting,
-                (Voice::Finishing, _) => Listening::Finishing,
-            },
+            listening: listening(self.conversation.voice(), microphone),
         }
     }
 
@@ -93,21 +101,42 @@ impl<P: Platform> Controller<P> {
     pub(crate) fn start_listed_conversation(&mut self, place: usize, now: Instant) {
         let prompts = self.settings.current().map(|settings| &settings.prompts);
         if let Some(prompt) = prompts.and_then(|prompts| prompts.get(place)).cloned() {
-            self.start_conversation(&prompt, now);
+            self.start_conversation(&prompt, None, now);
         }
     }
 
-    /// Opens a conversation with the prompt of this ID.
+    /// Opens a conversation with the prompt of this ID, and with what is selected, if wanted.
     pub(crate) fn prompt_pressed(&mut self, id: &str, now: Instant) {
+        let wanted = self
+            .settings
+            .current()
+            .is_some_and(|settings| settings.conversation_takes_selection);
+        if wanted && !self.talks_about(id) {
+            self.open_with_selection(Opening::Conversation(id.into()), now);
+        } else {
+            self.converse_about(id, None, now);
+        }
+    }
+
+    /// Whether a conversation with the prompt of this ID is open.
+    fn talks_about(&self, id: &str) -> bool {
+        matches!(
+            &self.open,
+            Some(Open { work: Work::Conversation(talk), .. }) if talk.record.prompt == id
+        )
+    }
+
+    /// Opens a conversation with the prompt of this ID and this text in its box.
+    pub(super) fn converse_about(&mut self, id: &str, text: Option<String>, now: Instant) {
         let prompts = self.settings.current().map(|settings| &settings.prompts);
         let prompt = prompts.and_then(|prompts| prompts.iter().find(|prompt| prompt.id == id));
         if let Some(prompt) = prompt.cloned() {
-            self.start_conversation(&prompt, now);
+            self.start_conversation(&prompt, text, now);
         }
     }
 
     /// Opens a new conversation, or returns to the open one with the same prompt.
-    fn start_conversation(&mut self, prompt: &Prompt, now: Instant) {
+    fn start_conversation(&mut self, prompt: &Prompt, text: Option<String>, now: Instant) {
         if let Some(Open {
             work: Work::Conversation(talk),
             leaving: Leaving::No | Leaving::WhenEnterIsUp,
@@ -127,7 +156,7 @@ impl<P: Platform> Controller<P> {
                 instructions: prompt.instructions.clone(),
                 messages: Vec::new(),
             };
-            self.open_conversation(ConversationEntry::default(), record);
+            self.open_conversation(ConversationEntry::default(), record, text);
         }
     }
 
@@ -157,13 +186,13 @@ impl<P: Platform> Controller<P> {
             return self.platform.focus(Popup::Conversation);
         }
         if self.make_room(now) {
-            self.open_conversation(ConversationEntry::saved(id), record);
+            self.open_conversation(ConversationEntry::saved(id), record, None);
         }
     }
 
     /// Closes the open pop-up for a conversation. Returns whether that was possible: a live
     /// dictation is brought forward instead, and typing goes on undisturbed.
-    fn make_room(&mut self, now: Instant) -> bool {
+    pub(super) fn make_room(&mut self, now: Instant) -> bool {
         let Some(open) = &self.open else { return true };
         if let Leaving::Hidden { .. } | Leaving::Typing { .. } = open.leaving {
             return false;
@@ -174,14 +203,23 @@ impl<P: Platform> Controller<P> {
                 return false;
             }
             Work::Dictation { .. } => self.popup_event(crate::dictation::Event::Escape, now),
-            Work::Conversation(_) => self.dismiss(now),
+            Work::Conversation(_) | Work::Translation(_) => self.dismiss(now),
         }
         self.open.is_none()
     }
 
-    fn open_conversation(&mut self, entry: ConversationEntry, record: Record) {
+    fn open_conversation(
+        &mut self,
+        entry: ConversationEntry,
+        record: Record,
+        text: Option<String>,
+    ) {
         let mut talk = Talk::new(entry, record, String::new());
-        if let Some(draft) = self.drafts.remove(&talk.draft_key()) {
+        let draft = self.drafts.remove(&talk.draft_key());
+        // The text comes after what was left unsent.
+        let parts: Vec<String> = draft.into_iter().chain(text).collect();
+        if !parts.is_empty() {
+            let draft = parts.join("\n\n");
             let messages = talk.conversation.messages().to_vec();
             talk.conversation = Conversation::new(messages, draft);
         }
@@ -191,31 +229,30 @@ impl<P: Platform> Controller<P> {
         self.platform.show(Popup::Conversation);
     }
 
-    /// Saves and closes an open conversation.
+    /// Saves and closes an open conversation or translation.
     pub(super) fn dismiss(&mut self, now: Instant) {
         self.converse(Event::Dismiss, now);
+        self.translate(translation::Event::Dismiss, now);
     }
 
-    /// Whether the dictation shortcut is for the open conversation: while it has the keyboard,
-    /// or has the microphone on.
+    /// Whether the dictation shortcut is for the open conversation or translation: while it has
+    /// the keyboard, or has the microphone on.
     pub(super) fn toggles_microphone(&mut self) -> bool {
         match &self.open {
             Some(Open {
-                work: Work::Conversation(_),
+                work: work @ (Work::Conversation(_) | Work::Translation(_)),
                 leaving: Leaving::No,
                 ..
-            }) => self.is_live() || self.platform.conversation_has_keyboard(),
+            }) => work.is_live() || self.platform.has_keyboard(work.popup()),
             Some(_) | None => false,
         }
     }
 
-    fn is_live(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.work.is_live())
-    }
-
     pub(super) fn toggle_microphone(&mut self, now: Instant) {
-        let cursor = self.platform.draft_cursor();
-        self.converse(Event::Microphone(cursor), now);
+        let Some(open) = &self.open else { return };
+        let cursor = self.platform.cursor(open.work.popup());
+        self.converse(Event::Microphone(cursor.clone()), now);
+        self.translate(translation::Event::Microphone(cursor), now);
     }
 
     /// Takes in what the owner did in the conversation pop-up.
@@ -238,6 +275,7 @@ impl<P: Platform> Controller<P> {
         for effect in talk.conversation.handle(event, now) {
             self.carry_out_talk(effect, now);
         }
+        self.stop_outdated_reading();
         self.finish_unopened(now);
         // A copy that failed may have left the pop-up open.
         if !self.warnings.is_empty() {
@@ -271,6 +309,7 @@ impl<P: Platform> Controller<P> {
                     self.warnings.push(format!("{error}."));
                 }
             }
+            Effect::Listen(place) => self.listen_to(Passage::Message(place), None),
             Effect::Insert(text) => self.insert(text, now),
             Effect::Close => {
                 if let Some(talk) = self.talk() {
@@ -308,16 +347,23 @@ impl<P: Platform> Controller<P> {
         if !self.text.is_coming(session) {
             return;
         }
-        let Some(talk) = self.talk() else { return };
-        talk.record.active_ms = epoch_ms(SystemTime::now());
+        if let Some(talk) = self.talk() {
+            talk.record.active_ms = epoch_ms(SystemTime::now());
+        }
         match event {
             TextEvent::Failed(failure) => self.answer_failed(&failure, now),
             TextEvent::Finished => {
                 self.text.cancel();
-                self.converse(Event::Text(TextEvent::Finished), now);
+                self.pass_on_text(TextEvent::Finished, now);
             }
-            TextEvent::Piece(_) => self.converse(Event::Text(event), now),
+            TextEvent::Piece(_) => self.pass_on_text(event, now),
         }
+    }
+
+    /// Hands what was written to the work the pop-up is open for.
+    fn pass_on_text(&mut self, event: TextEvent, now: Instant) {
+        self.converse(Event::Text(event.clone()), now);
+        self.translate(translation::Event::Text(event), now);
     }
 
     fn ask(&mut self, messages: Vec<Message>, now: Instant) {
@@ -331,7 +377,12 @@ impl<P: Platform> Controller<P> {
             &mut self.platform,
             session,
             self.settings.current(),
-            talk.record.instructions.clone(),
+            self.settings
+                .current()
+                .and_then(|settings| settings.conversation_model.as_ref()),
+            format!("{}\n\n{FORMAT}", talk.record.instructions)
+                .trim_start()
+                .to_owned(),
             messages,
         );
         self.answer_asked(asked, now);
@@ -349,7 +400,7 @@ impl<P: Platform> Controller<P> {
         if let Some(open) = &mut self.open {
             open.notice = Some(failure_notice(failure, NoticeAction::OpenTextSettings));
         }
-        self.converse(Event::Text(TextEvent::Failed(failure.clone())), now);
+        self.pass_on_text(TextEvent::Failed(failure.clone()), now);
     }
 }
 
@@ -396,16 +447,29 @@ mod tests {
     const ANSWER_KEY: &str = "chat-key";
 
     impl Rig {
+        /// Presses the shortcut of this prompt, with nothing selected.
+        pub(in crate::controller) fn press(&mut self, id: &str) {
+            self.controller.prompt_pressed(id, self.now);
+            self.select(None);
+        }
+
+        /// Answers what is selected.
+        pub(in crate::controller) fn select(&mut self, text: Option<&str>) {
+            let session = Session(self.controller.sessions);
+            let text = text.map(str::to_owned);
+            self.controller.selection_read(session, text, self.now);
+        }
+
         /// An open conversation with this prompt, and nothing recorded in the log.
-        fn talking(id: &str) -> Self {
+        pub(in crate::controller) fn talking(id: &str) -> Self {
             let mut rig = Self::idle();
-            rig.controller.prompt_pressed(id, rig.now);
+            rig.press(id);
             rig.calls();
             rig
         }
 
         /// A conversation whose question has been answered.
-        fn answered() -> Self {
+        pub(in crate::controller) fn answered() -> Self {
             let mut rig = Self::talking("refine");
             rig.ask("question");
             rig.text(TextEvent::Piece("answer\nin two lines".into()));
@@ -414,12 +478,12 @@ mod tests {
             rig
         }
 
-        fn on(&mut self, event: Event) {
+        pub(in crate::controller) fn on(&mut self, event: Event) {
             self.controller.conversation_event(event, self.now);
         }
 
         /// Types and sends this.
-        fn ask(&mut self, text: &str) {
+        pub(in crate::controller) fn ask(&mut self, text: &str) {
             self.on(Event::DraftEdited(text.into()));
             self.on(ENTER);
             self.chat_key();
@@ -429,7 +493,7 @@ mod tests {
             self.key_result(Ok(Some(ApiKey::new(ANSWER_KEY))));
         }
 
-        fn text(&mut self, event: TextEvent) {
+        pub(in crate::controller) fn text(&mut self, event: TextEvent) {
             let session = self.answer_session();
             self.controller.text_event(session, event, self.now);
         }
@@ -458,7 +522,7 @@ mod tests {
             entries
                 .filter_map(|entry| match entry.id {
                     EntryId::Conversation(id) => Some((id, entry.text)),
-                    EntryId::Dictation(_) => None,
+                    EntryId::Dictation(_) | EntryId::Translation(_) => None,
                 })
                 .collect()
         }
@@ -493,8 +557,8 @@ mod tests {
     #[test]
     fn a_prompt_s_shortcut_opens_an_empty_conversation() {
         let mut rig = Rig::idle();
-        rig.controller.prompt_pressed("question", rig.now);
-        assert_eq!(rig.calls(), [Call::Render, Call::Show]);
+        rig.press("question");
+        assert_eq!(rig.calls(), [Call::ReadSelection, Call::Render, Call::Show]);
         assert_eq!(rig.controller.platform.popup, Some(Popup::Conversation));
         let scene = rig.scene();
         assert_eq!(scene.title, "Quick question");
@@ -502,9 +566,23 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_s_shortcut_only_brings_its_conversation_back_from_behind_another_app() {
+        let mut asked = Rig::talking("refine");
+        asked.ask("question");
+        let mut listening = Rig::talking("refine");
+        listening.on(Event::Microphone(Cursor::default()));
+        for mut rig in [Rig::talking("refine"), Rig::answered(), asked, listening] {
+            rig.calls();
+            rig.controller.platform.chat_focused = false;
+            rig.controller.prompt_pressed("refine", rig.now);
+            assert_eq!(rig.calls(), [Call::Focus]);
+        }
+    }
+
+    #[test]
     fn the_same_prompt_again_returns_to_the_conversation() {
         let mut rig = Rig::answered();
-        rig.controller.prompt_pressed("refine", rig.now);
+        rig.press("refine");
         assert_eq!(rig.calls(), [Call::Focus]);
         assert_eq!(rig.scene().messages.len(), 2);
     }
@@ -529,15 +607,15 @@ mod tests {
     #[test]
     fn a_listening_dictation_is_brought_forward_instead() {
         let mut rig = Rig::listening();
-        rig.controller.prompt_pressed("refine", rig.now);
-        assert_eq!(rig.calls(), [Call::Focus]);
+        rig.press("refine");
+        assert_eq!(rig.calls(), [Call::ReadSelection, Call::Focus]);
         assert_eq!(rig.controller.platform.popup, Some(Popup::Dictation));
     }
 
     #[test]
     fn a_finished_dictation_makes_room() {
         let mut rig = Rig::finished("words");
-        rig.controller.prompt_pressed("refine", rig.now);
+        rig.press("refine");
         assert_eq!(rig.scene().title, "Refine message");
         assert_eq!(rig.controller.platform.popup, Some(Popup::Conversation));
     }
@@ -549,14 +627,14 @@ mod tests {
         rig.on(Event::Escape);
         assert!(!rig.is_open());
 
-        rig.controller.prompt_pressed("question", rig.now);
+        rig.press("question");
         assert_eq!(rig.scene().draft, "");
-        rig.controller.prompt_pressed("refine", rig.now);
+        rig.press("refine");
         assert_eq!(rig.scene().draft, "unsent");
 
         rig.ask("sent");
         rig.on(Event::Dismiss);
-        rig.controller.prompt_pressed("refine", rig.now);
+        rig.press("refine");
         assert_eq!(rig.scene().draft, "", "sent text does not come back");
     }
 
@@ -579,6 +657,7 @@ mod tests {
         assert_eq!(key.as_str(), ANSWER_KEY);
         assert_eq!(request.model, "claude-opus-5-6");
         assert!(request.instructions.starts_with("Improve the clarity"));
+        assert!(request.instructions.ends_with(FORMAT));
         assert_eq!(request.messages.len(), 1);
         assert!(rig.scene().answering);
     }
@@ -931,7 +1010,7 @@ mod tests {
             let session = rig.controller.open.as_ref().unwrap().recording.session;
             rig.controller
                 .key_read(session, Ok(Some(ApiKey::new("secret-key"))), rig.now);
-            assert!(rig.controller.is_live());
+            assert!(rig.controller.open.as_ref().unwrap().work.is_live());
             rig.controller.open_settings(rig.now);
             let open = rig.controller.open.as_ref();
             assert!(!open.is_some_and(|open| open.work.is_listening()));

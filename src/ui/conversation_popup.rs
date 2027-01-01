@@ -2,26 +2,28 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::time::Instant;
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, Message as _};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSFont, NSFontWeightMedium,
-    NSImageSymbolConfiguration, NSLayoutAttribute, NSLayoutConstraint, NSScrollView,
-    NSScrollerStyle, NSStackView, NSStackViewGravity, NSTextField, NSTitlePosition, NSView,
+    NSButton, NSCellImagePosition, NSColor, NSFont, NSFontWeightMedium, NSImageSymbolConfiguration,
+    NSLayoutAttribute, NSLayoutConstraint, NSScrollView, NSScrollerStyle, NSStackView,
+    NSStackViewGravity, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSEdgeInsets, NSInteger, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
-use super::controls::{ComputedButton, IconButton};
-use super::keys::{KeyAction, KeyPress, edit_command, key_action};
+use super::controls::{ComputedButton, IconButton, listen_button, rounded, small_label};
+use super::keys::{EditCommand, KeyAction, KeyPress, edit_command, key_action};
+use super::listening::{microphone_button, motion, status};
 use super::menu_bar::Command;
-use super::motion::{Ticker, after, fade_in, is_reduced};
+use super::motion::{Ticker, after, fade_in, is_reduced, typed_further};
 use super::notice::NoticeView;
 use super::panel::Panel;
 use super::text_box::TextBox;
-use super::tip::{Side, Tip};
+use super::tip::Side;
 use super::waiting::Waiting;
 use super::waveform::{Motion, Waveform};
 use super::{TopDown, column, line, shade, symbol};
@@ -29,6 +31,8 @@ use crate::conversation::{Conversation, Cursor, Event, Selected};
 use crate::level::Level;
 use crate::notice::{Notice, NoticeAction};
 use crate::text::Role;
+
+pub use super::listening::Listening;
 
 const WIDTH: f64 = 560.0;
 const MARGIN: f64 = 16.0;
@@ -55,23 +59,6 @@ const BUTTON: f64 = 28.0;
 const LINE: f64 = 18.0;
 /// Seconds for which a click on Copy is confirmed.
 const CONFIRMED: f64 = 1.2;
-/// Seconds until an answer says that it can be edited: longer, as reading it is more usual.
-const EDIT_TIP_DELAY: f64 = 1.0;
-
-/// How far listening has come, as the owner sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Listening {
-    /// The microphone is not in use.
-    Off,
-    /// Getting ready; the microphone is not on yet.
-    Starting,
-    /// macOS is asking the owner to allow the microphone.
-    WaitingForPermission,
-    /// The microphone is on.
-    On,
-    /// The microphone is off and the last words are awaited.
-    Finishing,
-}
 
 /// What the pop-up shows.
 pub struct Scene<'a> {
@@ -141,6 +128,13 @@ impl ConversationPopup {
         self.parts.panel.focus();
     }
 
+    /// Shows that the message at this place is being read aloud, or none.
+    pub fn set_reading(&self, place: Option<usize>) {
+        for (row, message) in self.parts.rows.borrow().iter().enumerate() {
+            listen_button(&message.listen, place == Some(row));
+        }
+    }
+
     /// Whether the pop-up has the keyboard.
     #[must_use]
     pub fn has_keyboard(&self) -> bool {
@@ -183,15 +177,21 @@ struct Row {
     actions: Retained<NSStackView>,
     copy: Rc<IconButton>,
     insert: IconButton,
-    /// Says that the answer can be edited.
-    tip: Tip,
+    listen: IconButton,
+    edit: IconButton,
     incomplete: Retained<NSTextField>,
-    /// Whether the owner can edit it now.
+    /// Whether it is the answer that can be edited and inserted.
     editable: Cell<bool>,
+    /// Whether it is being edited, and so shows its Markdown.
+    editing: Cell<bool>,
+    /// The text on screen as it was written. What is seen of an answer is without its marks.
+    shown: RefCell<String>,
     /// What the row is to show, once all of it has been typed out.
     wanted: RefCell<Wanted>,
     /// Whether the text is still being typed out.
     typing: Cell<bool>,
+    /// When to type on. Drawing a long answer takes a while, and must not take all the time.
+    rests_until: Cell<Option<Instant>>,
 }
 
 /// What a row is to show.
@@ -505,15 +505,33 @@ impl Parts {
                 });
             }
         });
+        let listen = IconButton::new(mtm, Side::AfterLine, {
+            let this = self.this.clone();
+            move || with(&this, |parts| parts.report(Event::Listen(place)))
+        });
+        listen_button(&listen, false);
         let plain = NSColor::secondaryLabelColor();
         copy.set(COPY.0, COPY.1, "", &plain);
         insert.set("text.insert", "Insert into the app", "↩", &plain);
-        let tip = Tip::new(mtm, &text.input().retain(), Side::Above, EDIT_TIP_DELAY);
+        let edit = IconButton::new(mtm, Side::AfterLine, {
+            let this = self.this.clone();
+            move || with(&this, |parts| parts.toggle_editing(place))
+        });
+        edit_button(&edit, false);
         let incomplete = small_label(mtm);
         incomplete.setStringValue(ns_string!("Incomplete"));
-        let actions = line(mtm, &[copy.view(), insert.view(), &incomplete]);
+        let actions = line(
+            mtm,
+            &[
+                copy.view(),
+                listen.view(),
+                edit.view(),
+                insert.view(),
+                &incomplete,
+            ],
+        );
         actions.setSpacing(12.0);
-        for button in [copy.view(), insert.view()] {
+        for button in [copy.view(), listen.view(), edit.view(), insert.view()] {
             button
                 .heightAnchor()
                 .constraintEqualToConstant(LINE)
@@ -532,11 +550,15 @@ impl Parts {
             actions,
             copy,
             insert,
-            tip,
+            listen,
+            edit,
             incomplete,
             editable: Cell::new(false),
+            editing: Cell::new(false),
+            shown: RefCell::default(),
             wanted: RefCell::default(),
             typing: Cell::new(false),
+            rests_until: Cell::new(None),
         }
     }
 
@@ -571,14 +593,7 @@ impl Parts {
         }
         // While listening, the box belongs to the microphone.
         self.draft.set_editable(listening == Listening::Off);
-        let (image, tint, words) = match listening {
-            Listening::Off => ("mic", NSColor::secondaryLabelColor(), "Dictate"),
-            Listening::Starting | Listening::WaitingForPermission | Listening::Finishing => {
-                ("mic", NSColor::systemRedColor(), "Stop dictating")
-            }
-            Listening::On => ("mic.fill", NSColor::systemRedColor(), "Stop dictating"),
-        };
-        self.microphone.set(image, words, "", &tint);
+        microphone_button(&self.microphone, listening);
     }
 
     /// Shows the hint and the round button that fit what can be done now.
@@ -610,11 +625,40 @@ impl Parts {
     }
 
     fn answer_edited(&self, place: usize) {
-        let text = self.rows.borrow().get(place).map(|row| row.text.text());
+        let text = self.rows.borrow().get(place).map(|row| {
+            let text = row.text.text();
+            row.shown.replace(text.clone());
+            text
+        });
         if let Some(text) = text {
             self.fit(false);
             self.report(Event::AnswerEdited(text));
         }
+    }
+
+    /// Shows the Markdown of an answer to edit it, or how it looks again.
+    fn toggle_editing(&self, place: usize) {
+        let editing = {
+            let rows = self.rows.borrow();
+            let Some(row) = rows.get(place).filter(|row| row.editable.get()) else {
+                return;
+            };
+            row.set_editing(!row.editing.get());
+            if row.editing.get() {
+                self.panel.focus_view(row.text.input());
+                row.text.place_cursor_at_end();
+            }
+            row.editing.get()
+        };
+        if !editing {
+            self.focus_draft();
+        }
+        self.fit(true);
+    }
+
+    /// The answer that is being edited.
+    fn edited(&self) -> Option<usize> {
+        self.rows.borrow().iter().position(|row| row.editing.get())
     }
 
     fn is_at_end(&self) -> bool {
@@ -681,12 +725,22 @@ impl Parts {
             }
             KeyAction::NewLine => self.with_focused(TextBox::add_line),
             KeyAction::Copy => self.copy(),
-            KeyAction::Escape => self.report(Event::Escape),
+            KeyAction::Escape => match self.edited() {
+                // The edits are kept.
+                Some(place) => self.toggle_editing(place),
+                None => self.report(Event::Escape),
+            },
             KeyAction::Run(command) => (self.on_command)(command),
+            KeyAction::Swap => return false,
             KeyAction::PassThrough => {
                 let Some(command) = edit_command(press.key, press.modifiers) else {
                     return false;
                 };
+                let reads = !self.with_focused(TextBox::is_editable);
+                if command == EditCommand::Paste && reads {
+                    // An older answer was clicked, and the text is meant for the box.
+                    self.focus_draft();
+                }
                 // The edit is reported while the rows are in use, so they are only read there.
                 self.with_focused(|text| text.edit(command));
             }
@@ -718,63 +772,91 @@ impl Row {
 
     /// Whether there is text that has not been typed out.
     fn is_behind(&self) -> bool {
-        self.text.text() != self.wanted.borrow().text
+        *self.shown.borrow() != self.wanted.borrow().text
     }
 
     fn type_on(&self) {
         if !self.typing.get() {
             return;
         }
-        let shown = self.text.text();
-        let next = typed_further(&shown, &self.wanted.borrow().text).to_owned();
-        self.text.follow(&next);
+        let started = Instant::now();
+        if self.rests_until.get().is_some_and(|until| started < until) {
+            return;
+        }
+        let next = typed_further(&self.shown.borrow(), &self.wanted.borrow().text).to_owned();
+        self.show(&next);
+        self.rests_until
+            .set(Some(Instant::now() + started.elapsed() * 2));
         if !self.is_behind() {
             self.settle();
         }
     }
 
+    /// Shows this text, an answer as it is meant to look.
+    fn show(&self, text: &str) {
+        if *self.shown.borrow() == text {
+            return;
+        }
+        self.shown.replace(text.to_owned());
+        match self.role {
+            Role::User => self.text.follow(text),
+            Role::Assistant => self.text.show_markdown(text),
+        }
+    }
+
+    fn set_editing(&self, editing: bool) {
+        self.editing.set(editing);
+        edit_button(&self.edit, editing);
+        let text = self.shown.borrow();
+        if editing {
+            self.text.show_source(&text);
+        } else {
+            self.text.end_composing();
+            self.text.show_markdown(&text);
+            self.text.forget_edits();
+        }
+        self.text.set_editable(editing);
+    }
+
     fn end_tips(&self) {
         self.copy.end_tip();
         self.insert.end_tip();
-        self.tip.end();
+        self.listen.end_tip();
+        self.edit.end_tip();
     }
 
     /// Shows the whole text and what can be done with it.
     fn settle(&self) {
         let wanted = self.wanted.borrow();
-        // Once the owner can edit it, what is on screen is newer.
-        if !(wanted.editable && self.editable.get()) {
-            self.text.follow(&wanted.text);
+        if self.editing.get() && !wanted.editable {
+            self.set_editing(false);
+        }
+        // While the owner edits it, what is on screen is newer.
+        if !self.editing.get() {
+            self.show(&wanted.text);
         }
         if !wanted.coming {
             self.typing.set(false);
         }
         self.editable.set(wanted.editable);
-        self.text.set_editable(wanted.editable);
         if self.role == Role::User {
             let natural = self.text.natural_width();
             self.width.setConstant(natural.min(BUBBLE_WIDTH));
         }
-        self.tip
-            .set(if wanted.editable { "Click to edit" } else { "" }, "");
         self.actions.setHidden(wanted.coming);
         self.insert.view().setHidden(!wanted.editable);
+        self.edit.view().setHidden(!wanted.editable);
         self.incomplete.setHidden(wanted.complete);
     }
 }
 
-/// The part of `whole` to show after `shown`. The further behind, the bigger the step, so that
-/// the typing is never late by much.
-fn typed_further<'a>(shown: &str, whole: &'a str) -> &'a str {
-    let Some(rest) = whole.strip_prefix(shown) else {
-        return whole;
+fn edit_button(button: &IconButton, editing: bool) {
+    let (image, label) = if editing {
+        ("checkmark", "Done editing")
+    } else {
+        ("pencil", "Edit this answer")
     };
-    let step = rest.chars().count().div_ceil(6);
-    let end = rest
-        .char_indices()
-        .nth(step)
-        .map_or(rest.len(), |(place, _)| place);
-    whole.get(..shown.len() + end).unwrap_or(whole)
+    button.set(image, label, "", &NSColor::secondaryLabelColor());
 }
 
 /// The symbol and name of the Copy button.
@@ -844,14 +926,6 @@ fn input_box(mtm: MainThreadMarker, draft: &NSView, buttons: [&NSButton; 2]) -> 
     framed(mtm, &back, &row, NSSize::new(BOX_PADDING, 9.0))
 }
 
-fn rounded(mtm: MainThreadMarker, radius: f64) -> Retained<NSBox> {
-    let back = NSBox::new(mtm);
-    back.setBoxType(NSBoxType::Custom);
-    back.setTitlePosition(NSTitlePosition::NoTitle);
-    back.setCornerRadius(radius);
-    back
-}
-
 /// A view on a background that is larger by this much on every side.
 fn framed(
     mtm: MainThreadMarker,
@@ -901,15 +975,6 @@ fn full_rows(mtm: MainThreadMarker, rows: &[&NSView]) -> Retained<NSStackView> {
     content
 }
 
-fn small_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let label = NSTextField::labelWithString(ns_string!(""), mtm);
-    label.setFont(Some(&NSFont::systemFontOfSize(
-        NSFont::smallSystemFontSize(),
-    )));
-    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    label
-}
-
 /// The messages in a view that scrolls once they are higher than the returned constraint says.
 fn scrolled(
     mtm: MainThreadMarker,
@@ -948,53 +1013,5 @@ fn hint(situation: Situation, blank: bool) -> &'static str {
             has_answer: true, ..
         } => "Enter insert · ⌘C copy · Esc close",
         _ => "Esc close",
-    }
-}
-
-/// What the microphone is doing, in words.
-fn status(listening: Listening) -> &'static str {
-    match listening {
-        Listening::Starting => "Starting…",
-        Listening::WaitingForPermission => "Waiting for microphone permission",
-        Listening::On => "Listening",
-        Listening::Finishing => "Finishing…",
-        Listening::Off => "",
-    }
-}
-
-/// The wave moves only while the microphone is on.
-fn motion(listening: Listening) -> Motion {
-    match listening {
-        Listening::Off => Motion::Hidden,
-        Listening::Starting | Listening::WaitingForPermission | Listening::Finishing => {
-            Motion::Resting
-        }
-        Listening::On => Motion::Moving,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn typing_moves_on_faster_the_further_it_is_behind() {
-        assert_eq!(typed_further("", "Hello"), "H");
-        assert_eq!(typed_further("Hell", "Hello"), "Hello");
-        assert_eq!(typed_further("", &"a".repeat(600)).len(), 100);
-        assert_eq!(typed_further("é", "éß👋"), "éß");
-        assert_eq!(typed_further("old", "new"), "new", "another text");
-    }
-
-    #[test]
-    fn even_a_long_answer_is_typed_out_within_seconds() {
-        let whole = "word ".repeat(2_000);
-        let mut shown = "";
-        let mut frames = 0;
-        while shown != whole {
-            shown = typed_further(shown, &whole);
-            frames += 1;
-        }
-        assert!(frames < 90, "{frames}");
     }
 }

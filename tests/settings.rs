@@ -19,11 +19,13 @@ use global_hotkey::hotkey::Modifiers;
 use micropop::login::{LoginError, OpenAtLogin};
 use micropop::secrets::ApiKey;
 use micropop::services::{Choice, ModeText, OptionKind, OptionSpec};
-use micropop::settings::Settings;
+use micropop::settings::{Settings, Tone};
 use micropop::settings_model::{
-    Action, Answer, AudioAction, AudioInfo, GeneralAction, LoginAction, Pane, PromptAction,
-    SettingsModel, TestFailure, TextAction, TextInfo,
+    Action, Answer, AudioAction, AudioInfo, Feature, GeneralAction, LoginAction, OwnModelAction,
+    Pane, Permission, PromptAction, SettingsModel, TestFailure, TextAction, TextInfo,
+    TranslationAction, VoiceInfo,
 };
+use micropop::speech::microphone::MicAccess;
 use micropop::store::StoreError;
 use micropop::ui::about_window::AboutWindow;
 use micropop::ui::settings_window::SettingsWindow;
@@ -105,6 +107,7 @@ struct Fixture {
 impl Fixture {
     fn new(mtm: MainThreadMarker, loaded: Result<Settings, StoreError>, has_key: bool) -> Self {
         let service = |id, name, options| AudioInfo { id, name, options };
+        let voice = |id, name, help| VoiceInfo { id, name, help };
         let mut model = SettingsModel::new(vec![
             service("deepgram", "First", &[TONE, TOPICS]),
             service("second", "Second", &[]),
@@ -112,6 +115,10 @@ impl Fixture {
         .with_text(vec![
             text_service("claude", "Thinker", true),
             text_service("local", "Local", false),
+        ])
+        .with_voices(vec![
+            voice("macos", "macOS", "Stays here."),
+            voice("echo", "Echo", "Goes out."),
         ]);
         model.loaded(loaded);
         model.open();
@@ -209,8 +216,11 @@ impl Fixture {
         views::<NSPopUpButton>(&self.window)
             .into_iter()
             .find(|menu| {
-                menu.accessibilityLabel()
-                    .is_some_and(|label| label.to_string() == name)
+                // Other pages may have one of the same name.
+                !menu.isHiddenOrHasHiddenAncestor()
+                    && menu
+                        .accessibilityLabel()
+                        .is_some_and(|label| label.to_string() == name)
             })
             .unwrap()
     }
@@ -395,6 +405,14 @@ fn losing_the_keyboard_and_closing_are_reported(mtm: MainThreadMarker) {
     assert!(settings.sent().contains(&Action::Close));
 }
 
+fn the_voice_is_chosen_below_the_audio_provider(mtm: MainThreadMarker) {
+    let mut settings = Fixture::ready(mtm, false);
+    assert!(settings.shows("Stays here."));
+    let chosen = Action::ChooseVoice("echo");
+    assert_eq!(settings.choose("Voice provider", "Echo"), [chosen]);
+    assert!(settings.shows("Goes out.") && !settings.shows("Stays here."));
+}
+
 fn an_option_with_one_choice_is_a_menu(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, false);
     assert_eq!(
@@ -577,8 +595,9 @@ fn about_says_what_micropop_is_and_links_to_the_website(mtm: MainThreadMarker) {
 const GENERAL: usize = 0;
 const DICTATION: usize = 2;
 const CONVERSATIONS: usize = 3;
-const AUDIO: usize = 5;
-const TEXT: usize = 6;
+const TRANSLATION: usize = 4;
+const AUDIO: usize = 6;
+const TEXT: usize = 7;
 
 /// The window on the page at this place.
 fn on_page(mtm: MainThreadMarker, place: usize) -> Fixture {
@@ -603,8 +622,11 @@ where
         .into_iter()
         .find(|view| {
             let view: &NSView = (**view).as_ref();
-            view.accessibilityLabel()
-                .is_some_and(|label| label.to_string() == name)
+            // Other pages may have one of the same name.
+            !view.isHiddenOrHasHiddenAncestor()
+                && view
+                    .accessibilityLabel()
+                    .is_some_and(|label| label.to_string() == name)
         })
         .unwrap()
 }
@@ -622,7 +644,7 @@ fn type_into(settings: &Fixture, view: &NSView, text: &str) {
 fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
     let mut settings = Fixture::ready(mtm, true);
     let sidebar = views::<NSTableView>(&settings.window).remove(0);
-    assert_eq!(sidebar.numberOfRows(), 7);
+    assert_eq!(sidebar.numberOfRows(), 8);
     assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(AUDIO));
     assert!(settings.shows("Turns what you say into text"));
     assert_eq!(settings.sent(), [], "showing a page is not choosing it");
@@ -631,6 +653,7 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
         (GENERAL, Pane::General, "Keep history"),
         (DICTATION, Pane::Dictation, "Speak instead of typing"),
         (CONVERSATIONS, Pane::Conversations, "Refine message"),
+        (TRANSLATION, Pane::Translation, "Translate while typing"),
         (AUDIO, Pane::Audio, "Turns what you say into text"),
         (TEXT, Pane::Text, "Writes the answers"),
     ] {
@@ -645,13 +668,72 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
     assert_eq!(settings.sent(), []);
 }
 
+fn the_translation_page_changes_languages_and_how_to_translate(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, TRANSLATION);
+    let page = Action::Translation;
+    assert!(settings.shows("2 of 10. At least two are needed."));
+    assert!(!settings.button("English").isEnabled());
+    let add = page(TranslationAction::Add("de"));
+    assert_eq!(settings.choose("Add a language", "German"), [add]);
+    assert!(settings.shows("3 of 10"));
+    let remove = page(TranslationAction::Remove("en"));
+    assert_eq!(settings.click("English"), [remove]);
+    assert!(settings.find_button("English").is_none());
+
+    let formal = page(TranslationAction::SetTone(Tone::Formal));
+    assert_eq!(settings.choose("Tone", "Formal"), [formal]);
+    for (name, action) in [
+        (
+            "Translate while typing",
+            TranslationAction::WhileTyping(false),
+        ),
+        (
+            "Start with selected text",
+            TranslationAction::TakeSelection(false),
+        ),
+    ] {
+        // SAFETY: the sender may be anything, also nothing.
+        unsafe { field_named::<NSSwitch>(&settings, name).performClick(None) };
+        assert_eq!(settings.settle(), [page(action)]);
+    }
+    let record = page(TranslationAction::Record);
+    assert_eq!(settings.click("Record"), [record]);
+    assert!(settings.shows("Press the new shortcut"));
+}
+
+fn a_feature_can_have_a_model_of_its_own(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, TRANSLATION);
+    let own = |action| Action::OwnModel(Feature::Translation, action);
+    let model_field = |settings: &Fixture| {
+        let fields = views::<NSComboBox>(&settings.window).into_iter();
+        fields
+            .filter(|field| !field.isHiddenOrHasHiddenAncestor())
+            .count()
+    };
+    assert_eq!(model_field(&settings), 0, "the common one is used");
+    let local = own(OwnModelAction::Choose("local"));
+    let chosen = settings.choose("Provider and model", "Local");
+    assert_eq!(chosen, [local]);
+    settings.model.answer(Answer::ModelsLoaded {
+        service: "local",
+        result: Ok(vec!["small".into()]),
+    });
+    settings.render();
+    assert_eq!(model_field(&settings), 1);
+    assert!(settings.shows("1 model to pick from. Type to search."));
+    let common = own(OwnModelAction::UseCommon);
+    let chosen = settings.choose("Provider and model", "Same as in Text");
+    assert_eq!(chosen, [common]);
+    assert_eq!(model_field(&settings), 0);
+}
+
 fn headings_in_the_sidebar_are_no_pages(mtm: MainThreadMarker) {
     let settings = Fixture::ready(mtm, true);
     let sidebar = views::<NSTableView>(&settings.window).remove(0);
     assert!(settings.shows("Features") && settings.shows("Providers"));
     assert!(settings.window.makeFirstResponder(Some(&sidebar)));
     // The arrow key passes over the heading.
-    for place in [CONVERSATIONS, DICTATION, GENERAL] {
+    for place in [TRANSLATION, CONVERSATIONS, DICTATION, GENERAL] {
         settings.press(UP, NONE);
         assert_eq!(usize::try_from(sidebar.selectedRow()), Ok(place));
     }
@@ -692,6 +774,32 @@ fn opening_at_login_is_a_switch(mtm: MainThreadMarker) {
     told(&mut settings, Answer::LoginFound(OpenAtLogin::Blocked));
     let open = Action::Login(LoginAction::OpenSystemSettings);
     assert_eq!(settings.click("Open Login Items…"), [open]);
+}
+
+fn permissions_say_whether_they_are_given_and_help_to_give_them(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, GENERAL);
+    let told = |settings: &mut Fixture, microphone, accessibility| {
+        settings.model.answer(Answer::PermissionsFound {
+            microphone,
+            accessibility,
+        });
+        settings.render();
+    };
+    assert!(!settings.shows("Allowed") && !settings.shows("Not allowed"));
+
+    told(&mut settings, MicAccess::NotAsked, true);
+    assert!(settings.shows("Allowed") && settings.shows("Not allowed"));
+    let allow = Action::Allow(Permission::Microphone);
+    assert_eq!(settings.click("Allow…"), [allow]);
+
+    told(&mut settings, MicAccess::Allowed, false);
+    let open = Action::Allow(Permission::Accessibility);
+    assert_eq!(settings.click("Open System Settings…"), [open]);
+
+    told(&mut settings, MicAccess::Allowed, true);
+    assert!(!settings.shows("Not allowed"));
+    assert!(settings.find_button("Open System Settings…").is_none());
+    assert!(settings.find_button("Allow…").is_none());
 }
 
 fn the_general_page_changes_sounds_and_history(mtm: MainThreadMarker) {
@@ -1059,12 +1167,15 @@ fn a_page_starts_at_its_top(mtm: MainThreadMarker) {
     assert!((scroll.documentVisibleRect().origin.y - top).abs() < 1.0);
 }
 
-fn dictation_fits_with_every_language_chosen(mtm: MainThreadMarker) {
+fn audio_fits_with_every_language_chosen(mtm: MainThreadMarker) {
     let speech = micropop::audio::all();
     let services = speech.iter().map(|one| AudioInfo::from(&**one));
-    let mut model = SettingsModel::new(services.collect());
+    let voices = micropop::voice::all();
+    let voices = voices.iter().map(|one| VoiceInfo::from(&**one));
+    let mut model = SettingsModel::new(services.collect()).with_voices(voices.collect());
     model.loaded(Ok(Settings::default()));
     model.open();
+    model.act(Action::ChooseVoice("deepgram"));
     model.show_pane(Pane::Audio);
     model.answer(Answer::KeyFound {
         account: "stt.deepgram".into(),
@@ -1099,9 +1210,12 @@ run_checks![
     opening_micropop_can_start_a_dictation,
     the_general_page_changes_sounds_and_history,
     opening_at_login_is_a_switch,
+    permissions_say_whether_they_are_given_and_help_to_give_them,
     getting_the_keyboard_is_reported,
-    dictation_fits_with_every_language_chosen,
+    audio_fits_with_every_language_chosen,
     the_sidebar_turns_the_pages,
+    the_translation_page_changes_languages_and_how_to_translate,
+    a_feature_can_have_a_model_of_its_own,
     a_prompt_is_edited_in_place,
     another_prompt_brings_its_own_texts_into_the_editor,
     recording_a_prompt_s_shortcut_takes_the_keys,
@@ -1122,6 +1236,7 @@ run_checks![
     command_a_and_z_work_in_the_key_field,
     keys_are_recorded_only_while_recording,
     losing_the_keyboard_and_closing_are_reported,
+    the_voice_is_chosen_below_the_audio_provider,
     an_option_with_one_choice_is_a_menu,
     several_choices_are_added_from_a_menu_up_to_the_limit,
     a_choice_is_removed_with_a_click_or_the_keyboard,

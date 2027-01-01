@@ -100,6 +100,7 @@ impl<P: Platform> Controller<P> {
             self.platform.bring_back(popup);
         } else {
             self.converse(crate::conversation::Event::Inserted, now);
+            self.translate(crate::translation::Event::Inserted, now);
             self.handle(Event::Inserted, now);
         }
     }

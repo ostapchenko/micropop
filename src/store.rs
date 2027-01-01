@@ -14,8 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::dictation::Status;
+use crate::languages;
 use crate::settings::Settings;
 use crate::text::{Message, Role, transcript};
+use crate::translation;
 
 /// How many entries a History page holds.
 const PAGE_SIZE: u32 = 20;
@@ -52,6 +54,32 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conversation, place)
     ) WITHOUT ROWID;
 ",
+    "
+    CREATE TABLE translations (
+        id INTEGER PRIMARY KEY,
+        created_ms INTEGER NOT NULL,
+        from_language TEXT,
+        to_language TEXT NOT NULL,
+        text TEXT NOT NULL,
+        result TEXT NOT NULL
+    );
+",
+    // The ready-made prompts got other shortcuts. Ones the owner recorded are written differently
+    // and stay.
+    r#"
+    UPDATE settings SET value = replace(
+        replace(value, '"shortcut":"ctrl+shift+KeyR"', '"shortcut":"ctrl+shift+KeyE"'),
+        '"shortcut":"ctrl+shift+KeyA"', '"shortcut":"ctrl+shift+KeyQ"'
+    );
+"#,
+    // Answers can be Markdown now. Instructions the owner changed stay.
+    r#"
+    UPDATE settings SET value = replace(
+        value,
+        '"instructions":"Answer briefly and directly, in plain text."',
+        '"instructions":"Answer briefly and directly."'
+    );
+"#,
 ];
 
 /// Why the history database could not do its work.
@@ -120,28 +148,37 @@ pub enum About {
         /// How its first message begins.
         first: String,
     },
+    /// A translation.
+    Translation {
+        /// The code of the language of the text, if it is known.
+        from: Option<String>,
+        /// The code of the language of the translation.
+        to: String,
+    },
 }
 
-/// Identifies an entry. Dictations and conversations are numbered apart.
+/// Identifies an entry. Each kind is numbered apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryId {
     /// The dictation with this number.
     Dictation(i64),
     /// The conversation with this number.
     Conversation(i64),
+    /// The translation with this number.
+    Translation(i64),
 }
 
-/// One dictation or conversation in History.
+/// One dictation, conversation or translation in History.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     /// Identifies the entry for updates and deletion.
     pub id: EntryId,
-    /// When the dictation started or the conversation last went on, in milliseconds since the
-    /// Unix epoch.
+    /// When the dictation started, the conversation last went on or the translation was finished,
+    /// in milliseconds since the Unix epoch.
     pub created_ms: i64,
     /// What kind of entry it is.
     pub about: About,
-    /// The dictated text, or the whole conversation.
+    /// The dictated text, the whole conversation, or the text with its translation.
     pub text: String,
 }
 
@@ -181,6 +218,17 @@ pub struct Record {
     pub instructions: String,
     /// Everything said.
     pub messages: Vec<Message>,
+}
+
+/// A translation as it is saved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Translated {
+    /// When it was finished, in milliseconds since the Unix epoch.
+    pub created_ms: i64,
+    /// What was translated, and into what.
+    pub job: translation::Job,
+    /// The translation.
+    pub result: String,
 }
 
 /// Why a conversation is saved, which decides whether one deleted meanwhile comes back.
@@ -254,7 +302,7 @@ impl Store {
     /// # Errors
     /// If the database cannot be read or holds an unknown status.
     pub fn everything(&self, page: usize) -> Result<Page, StoreError> {
-        self.entries(page, true, true)
+        self.entries(page, [true; 3])
     }
 
     /// Returns a page of finished dictations; past the end gives the last page.
@@ -262,7 +310,7 @@ impl Store {
     /// # Errors
     /// If the database cannot be read or holds an unknown status.
     pub fn dictations(&self, page: usize) -> Result<Page, StoreError> {
-        self.entries(page, true, false)
+        self.entries(page, [true, false, false])
     }
 
     /// Returns a page of conversations; past the end gives the last page.
@@ -270,34 +318,52 @@ impl Store {
     /// # Errors
     /// If the database cannot be read.
     pub fn conversations(&self, page: usize) -> Result<Page, StoreError> {
-        self.entries(page, false, true)
+        self.entries(page, [false, true, false])
+    }
+
+    /// Returns a page of translations; past the end gives the last page.
+    ///
+    /// # Errors
+    /// If the database cannot be read.
+    pub fn translations(&self, page: usize) -> Result<Page, StoreError> {
+        self.entries(page, [false, false, true])
     }
 
     fn entries(
         &self,
         page: usize,
-        dictations: bool,
-        conversations: bool,
+        [dictations, conversations, translations]: [bool; 3],
     ) -> Result<Page, StoreError> {
         let hidden = status_name(Status::InProgress);
         let count: u32 = self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM dictations WHERE ?1 AND status != ?3)
-                  + (SELECT COUNT(*) FROM conversations WHERE ?2)",
-            params![dictations, conversations, hidden],
+                  + (SELECT COUNT(*) FROM conversations WHERE ?2)
+                  + (SELECT COUNT(*) FROM translations WHERE ?4)",
+            params![dictations, conversations, hidden, translations],
             |row| row.get(0),
         )?;
         let (page, pages) = place(page, count);
         let mut query = self.conn.prepare(
-            "SELECT 0 AS is_conversation, id, created_ms AS ms, status, text
+            "SELECT 0 AS kind, id, created_ms AS ms, status, text, NULL, NULL
              FROM dictations WHERE ?1 AND status != ?3
              UNION ALL
-             SELECT 1, id, active_ms, title, '' FROM conversations WHERE ?2
-             ORDER BY ms DESC, is_conversation, id DESC LIMIT ?4 OFFSET ?5",
+             SELECT 1, id, active_ms, title, '', NULL, NULL FROM conversations WHERE ?2
+             UNION ALL
+             SELECT 2, id, created_ms, to_language, text, result, from_language
+             FROM translations WHERE ?6
+             ORDER BY ms DESC, kind, id DESC LIMIT ?4 OFFSET ?5",
         )?;
         let offset = i64::from(page) * i64::from(PAGE_SIZE);
         let entries = query
             .query_and_then(
-                params![dictations, conversations, hidden, PAGE_SIZE, offset],
+                params![
+                    dictations,
+                    conversations,
+                    hidden,
+                    PAGE_SIZE,
+                    offset,
+                    translations
+                ],
                 |row| self.read_entry(row),
             )?
             .collect::<Result<_, _>>()?;
@@ -312,7 +378,11 @@ impl Store {
         let id = row.get(1)?;
         let created_ms = row.get(2)?;
         let name: String = row.get(3)?;
-        if row.get(0)? {
+        let kind: u8 = row.get(0)?;
+        if kind == 2 {
+            return read_translation(row, id, created_ms, name);
+        }
+        if kind == 1 {
             let messages = self.messages(id)?;
             let first = messages.first().map(|message| message.text.clone());
             return Ok(Entry {
@@ -495,8 +565,60 @@ impl Store {
         Ok(())
     }
 
-    /// Removes dictations started before this moment and conversations whose last message was
-    /// written before it. Returns whether there were any.
+    /// Writes a translation and returns its ID.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn add_translation(&mut self, translated: &Translated) -> Result<i64, StoreError> {
+        let Translated {
+            created_ms,
+            job,
+            result,
+        } = translated;
+        self.conn.execute(
+            "INSERT INTO translations (created_ms, from_language, to_language, text, result)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![created_ms, job.from, job.to, job.text, result],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Replaces a translation; a deleted one stays deleted.
+    fn update_translation(&mut self, id: i64, translated: &Translated) -> Result<(), StoreError> {
+        let Translated {
+            created_ms,
+            job,
+            result,
+        } = translated;
+        self.conn.execute(
+            "UPDATE translations SET created_ms = ?2, from_language = ?3, to_language = ?4,
+             text = ?5, result = ?6 WHERE id = ?1",
+            params![id, created_ms, job.from, job.to, job.text, result],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one translation.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn delete_translation(&mut self, id: i64) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM translations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Removes every translation.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn clear_translations(&mut self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM translations", [])?;
+        Ok(())
+    }
+
+    /// Removes dictations and translations from before this moment, and conversations whose last
+    /// message was written before it. Returns whether there were any.
     ///
     /// # Errors
     /// If the database cannot be written.
@@ -508,8 +630,10 @@ impl Store {
         )?;
         let conversations =
             transaction.execute("DELETE FROM conversations WHERE active_ms < ?1", [ms])?;
+        let translations =
+            transaction.execute("DELETE FROM translations WHERE created_ms < ?1", [ms])?;
         transaction.commit()?;
-        Ok(dictations + conversations > 0)
+        Ok(dictations + conversations + translations > 0)
     }
 
     /// Returns the saved settings, or the defaults if none were saved.
@@ -650,6 +774,28 @@ impl ConversationEntry {
     }
 }
 
+/// The History entry of one translation, which works like a [`DictationEntry`].
+#[derive(Clone, Default)]
+pub struct TranslationEntry {
+    id: Arc<Mutex<Option<i64>>>,
+}
+
+impl TranslationEntry {
+    /// Writes the translation, creating the entry if there is none. An entry deleted from
+    /// History stays deleted.
+    ///
+    /// # Errors
+    /// If the database cannot be written.
+    pub fn save(&self, store: &mut Store, translated: &Translated) -> Result<(), StoreError> {
+        let mut id = lock(&self.id);
+        if let Some(id) = *id {
+            return store.update_translation(id, translated);
+        }
+        *id = Some(store.add_translation(translated)?);
+        Ok(())
+    }
+}
+
 fn lock(id: &Mutex<Option<i64>>) -> MutexGuard<'_, Option<i64>> {
     // It only ever holds a finished value, so a panic elsewhere does not spoil it.
     id.lock().unwrap_or_else(PoisonError::into_inner)
@@ -660,6 +806,23 @@ fn lock(id: &Mutex<Option<i64>>) -> MutexGuard<'_, Option<i64>> {
 pub fn epoch_ms(moment: SystemTime) -> i64 {
     let since_epoch = moment.duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn read_translation(
+    row: &Row<'_>,
+    id: i64,
+    created_ms: i64,
+    to: String,
+) -> Result<Entry, StoreError> {
+    let (text, result): (String, String) = (row.get(4)?, row.get(5)?);
+    let from: Option<String> = row.get(6)?;
+    let titled = from.as_deref().map_or("Text", languages::name);
+    Ok(Entry {
+        id: EntryId::Translation(id),
+        created_ms,
+        text: format!("{titled}: {text}\n\n{}: {result}", languages::name(&to)),
+        about: About::Translation { from, to },
+    })
 }
 
 /// The page to show and how many there are, for this many entries.
@@ -1119,13 +1282,13 @@ mod tests {
     fn a_new_file_has_the_latest_version() {
         let (_dir, _path, store) = open();
 
-        assert_eq!(version(&store.conn), 2);
+        assert_eq!(version(&store.conn), 5);
     }
 
     #[test]
     fn a_newer_file_is_refused_and_left_unchanged() {
         let (_dir, path, store) = open();
-        store.conn.pragma_update(None, "user_version", 3).unwrap();
+        store.conn.pragma_update(None, "user_version", 6).unwrap();
         store
             .conn
             .execute(
@@ -1557,5 +1720,111 @@ mod tests {
 
         assert_eq!(texts(&store.dictations(0).unwrap()), ["old"]);
         converse(&mut store, &record(1));
+    }
+
+    fn translated(created_ms: i64, from: Option<&str>) -> Translated {
+        Translated {
+            created_ms,
+            job: translation::Job {
+                text: "Hello".into(),
+                from: from.map(str::to_owned),
+                to: "uk".into(),
+            },
+            result: "Привіт".into(),
+        }
+    }
+
+    #[test]
+    fn translations_are_listed_with_everything_else_and_by_themselves() {
+        let (_dir, _path, mut store) = open();
+        add(&mut store, 2, "said", Status::Completed);
+        store.add_translation(&translated(1, Some("en"))).unwrap();
+        store.add_translation(&translated(3, None)).unwrap();
+        let both = [
+            "Text: Hello\n\nUkrainian: Привіт",
+            "English: Hello\n\nUkrainian: Привіт",
+        ];
+        assert_eq!(texts(&store.translations(0).unwrap()), both);
+        let all = store.everything(0).unwrap();
+        assert_eq!(texts(&all), [both[0], "said", both[1]]);
+        assert_eq!(store.dictations(0).unwrap().entries.len(), 1);
+        assert_eq!(store.conversations(0).unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn a_translation_that_goes_on_stays_one_entry_and_a_deleted_one_stays_away() {
+        let (_dir, _path, mut store) = open();
+        let entry = TranslationEntry::default();
+        entry.save(&mut store, &translated(1, None)).unwrap();
+        entry.save(&mut store, &translated(2, Some("en"))).unwrap();
+        let page = store.translations(0).unwrap();
+        assert_eq!(texts(&page), ["English: Hello\n\nUkrainian: Привіт"]);
+        store.clear_translations().unwrap();
+        entry.save(&mut store, &translated(3, None)).unwrap();
+        assert_eq!(store.translations(0).unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn translations_can_be_deleted_one_by_one_by_age_and_together() {
+        let (_dir, _path, mut store) = open();
+        for created_ms in 1..=4 {
+            store
+                .add_translation(&translated(created_ms, None))
+                .unwrap();
+        }
+        let left = |store: &Store| store.translations(0).unwrap().entries.len();
+        let EntryId::Translation(id) = store.translations(0).unwrap().entries[0].id else {
+            panic!("not a translation");
+        };
+        store.delete_translation(id).unwrap();
+        assert_eq!(left(&store), 3);
+        assert!(store.delete_before(3).unwrap());
+        assert_eq!(left(&store), 1);
+        store.clear_translations().unwrap();
+        assert_eq!(left(&store), 0);
+    }
+
+    #[test]
+    fn a_history_from_before_translations_keeps_its_entries() {
+        let (_dir, path) = scratch();
+        make_private(&path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute(
+            "INSERT INTO dictations (created_ms, status, text) VALUES (1, 'completed', 'old')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(texts(&store.everything(0).unwrap()), ["old"]);
+    }
+
+    #[test]
+    fn ready_made_prompts_are_brought_up_to_date_unless_the_owner_changed_them() {
+        let recorded = crate::shortcuts::parse("ctrl+shift+KeyA").unwrap();
+        for (question, expected) in [
+            ("ctrl+shift+KeyA".to_owned(), "ctrl+shift+KeyQ".to_owned()),
+            (recorded.to_string(), recorded.to_string()),
+        ] {
+            let (_dir, path) = scratch();
+            make_private(&path).unwrap();
+            let mut settings = Settings::default();
+            settings.prompts[0].shortcut = Some("ctrl+shift+KeyR".into());
+            settings.prompts[1].shortcut = Some(question);
+            settings.prompts[1].instructions = "Answer briefly and directly, in plain text.".into();
+            let mut conn = Connection::open(&path).unwrap();
+            migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('settings', ?1)",
+                [serde_json::to_string(&settings).unwrap()],
+            )
+            .unwrap();
+            drop(conn);
+            let prompts = Store::open(&path).unwrap().load_settings().unwrap().prompts;
+            assert_eq!(prompts[0].shortcut.as_deref(), Some("ctrl+shift+KeyE"));
+            assert_eq!(prompts[1].shortcut, Some(expected));
+            assert_eq!(prompts[1].instructions, "Answer briefly and directly.");
+        }
     }
 }

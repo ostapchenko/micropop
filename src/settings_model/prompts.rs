@@ -328,7 +328,7 @@ mod tests {
         let said = said(model.editor().unwrap().shortcut.notice);
         assert!(said.contains("Refine message"), "{said}");
         assert_eq!(model.shortcut().notice, None);
-        assert_eq!(model.prompts()[1].shortcut, "⌃⇧A");
+        assert_eq!(model.prompts()[1].shortcut, "⌃⇧Q");
     }
 
     #[test]

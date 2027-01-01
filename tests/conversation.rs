@@ -124,7 +124,8 @@ impl Fixture {
         let whole = &self.talk.messages().last().unwrap().text;
         let answer = self.message(self.talk.messages().len() - 1);
         for _ in 0..100 {
-            if string(&answer) == *whole {
+            // A line break at the end of an answer is not shown.
+            if string(&answer) == whole.trim_end() {
                 return;
             }
             support::settle_notifications();
@@ -286,24 +287,27 @@ fn an_answer_grows_and_then_can_be_edited(mtm: MainThreadMarker) {
     assert_eq!(string(&answer), "Hello");
     let selected = NSTextView::selectedRange(&answer);
     assert_eq!((selected.location, selected.length), (0, 2));
+    assert!(popup.icon("Edit this answer").is_none());
     popup.on(Event::Text(TextEvent::Finished));
+    assert!(!answer.isEditable());
+    popup.click_icon("Edit this answer");
     assert!(answer.isEditable());
     assert_eq!(popup.sent(), []);
-
-    popup.focus(&answer);
-    answer.setSelectedRange(NSRange::new(5, 0));
     Fixture::type_text(&answer, "!");
     assert_eq!(popup.sent(), [Event::AnswerEdited("Hello!".into())]);
     popup.render();
     assert_eq!(string(&answer), "Hello!", "a late render keeps the edit");
     popup.press(RETURN, NONE);
     assert_eq!(popup.sent(), [enter(true)]);
+    popup.press(ESCAPE, NONE);
+    assert_eq!(popup.sent(), [], "it ends the editing first");
+    assert!(!answer.isEditable() && string(&answer) == "Hello!");
 }
 
 fn answers_have_symbols_for_copy_and_the_latest_for_insert(mtm: MainThreadMarker) {
     let popup = Fixture::answered(mtm);
     let editable: Vec<bool> = popup.texts().iter().map(|view| view.isEditable()).collect();
-    assert_eq!(editable, [false, false, false, true, true]);
+    assert_eq!(editable, [false, false, false, false, true]);
     assert_eq!(popup.titles(), [""; 0], "no button needs words");
     let count = |label: &str| {
         let buttons = popup.buttons();
@@ -315,6 +319,7 @@ fn answers_have_symbols_for_copy_and_the_latest_for_insert(mtm: MainThreadMarker
     };
     assert_eq!(count("Copy this answer"), 2);
     assert_eq!(count("Insert into the app"), 1);
+    assert_eq!(count("Edit this answer"), 1);
 
     popup.click_icon("Copy this answer");
     assert_eq!(popup.sent(), [Event::CopyMessage(1)]);
@@ -329,6 +334,60 @@ fn answers_have_symbols_for_copy_and_the_latest_for_insert(mtm: MainThreadMarker
     popup.focus(&popup.message(1));
     popup.press(RETURN, NONE);
     assert_eq!(popup.sent(), [enter(false)]);
+}
+
+const MARKDOWN: &str = "Use **this** in `zsh`:\n\n```bash\ngit remote -v\ngit fetch --all\n```\n\n\
+                        ## Then\n\n1. *Look* at it\n2. See [the docs](https://git-scm.com)\n   - a \
+                        detail\n\n> Be careful.\n\n| Name | Use |\n|---|---|\n| origin | yours |\n| \
+                        upstream | theirs |";
+
+fn an_answer_looks_as_its_markdown_says(mtm: MainThreadMarker) {
+    let popup = Fixture::new(
+        mtm,
+        vec![
+            message(Role::User, "**How?**"),
+            message(Role::Assistant, MARKDOWN),
+        ],
+        "",
+    );
+    assert_eq!(
+        string(&popup.message(0)),
+        "**How?**",
+        "what was typed stays"
+    );
+    let answer = popup.message(1);
+    let shown = string(&answer);
+    assert!(shown.starts_with("Use this in zsh:\ngit remote -v\ngit fetch --all\nThen\n"));
+    assert!(!shown.contains(['`', '*', '#', '|', '>']), "{shown}");
+
+    popup.click_icon("Edit this answer");
+    assert_eq!(string(&answer), MARKDOWN, "the source is what is edited");
+    popup.click_icon("Done editing");
+    assert_eq!(string(&answer), shown);
+    assert!(popup.window.firstResponder().is_some());
+    assert_eq!(popup.sent(), []);
+
+    popup.focus(&answer);
+    answer.setSelectedRange(NSRange::new(17, 13));
+    popup.copy();
+    let code = Selected::Message("git remote -v".into());
+    assert_eq!(popup.sent(), [Event::Copy(code)]);
+}
+
+fn every_answer_can_be_listened_to_and_stopped(mtm: MainThreadMarker) {
+    let popup = Fixture::answered(mtm);
+    popup.click_icon("Listen");
+    assert_eq!(popup.sent(), [Event::Listen(1)]);
+    assert!(popup.icon("Stop").is_none());
+
+    popup.popup.set_reading(Some(3));
+    popup.click_icon("Stop");
+    assert_eq!(popup.sent(), [Event::Listen(3)]);
+    popup.click_icon("Listen");
+    assert_eq!(popup.sent(), [Event::Listen(1)]);
+
+    popup.popup.set_reading(None);
+    assert!(popup.icon("Stop").is_none());
 }
 
 fn the_round_button_sends_and_then_stops(mtm: MainThreadMarker) {
@@ -397,7 +456,7 @@ fn an_answer_is_typed_out_and_can_be_used_once_all_of_it_is_there(mtm: MainThrea
         assert!(!answer.isEditable());
     }
     popup.wait_for_typing();
-    assert!(answer.isEditable());
+    assert!(popup.icon("Edit this answer").is_some());
     assert!(popup.icon("Copy this answer").is_some());
     assert_eq!(popup.sent(), [], "typing it out is not an edit");
 }
@@ -632,6 +691,8 @@ run_checks![
     a_late_render_keeps_what_is_typed_and_sending_empties_the_box,
     an_answer_grows_and_then_can_be_edited,
     answers_have_symbols_for_copy_and_the_latest_for_insert,
+    an_answer_looks_as_its_markdown_says,
+    every_answer_can_be_listened_to_and_stopped,
     the_round_button_sends_and_then_stops,
     the_owner_s_messages_are_on_the_right_and_answers_on_the_left,
     a_long_message_of_the_owner_wraps_in_its_bubble,

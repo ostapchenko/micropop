@@ -1,5 +1,6 @@
 //! The decisions behind the History window, without any interface code.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::iter::successors;
 use std::mem;
@@ -11,6 +12,7 @@ use objc2_foundation::{
 };
 
 use crate::dictation::Status;
+use crate::languages;
 use crate::notice::Notice;
 use crate::store::{About, Entry, EntryId, Page, Store, StoreError};
 
@@ -31,6 +33,8 @@ pub enum Tab {
     Dictations,
     /// What was said to AI.
     Conversations,
+    /// What was translated.
+    Translations,
 }
 
 /// What the owner did in the window. Each names what was on screen at that moment.
@@ -78,11 +82,14 @@ impl Deletion {
         match self {
             Self::Entry(EntryId::Dictation(id)) => store.delete_dictation(id),
             Self::Entry(EntryId::Conversation(id)) => store.delete_conversation(id),
+            Self::Entry(EntryId::Translation(id)) => store.delete_translation(id),
+            Self::All(Tab::Translations) => store.clear_translations(),
             Self::All(Tab::Dictations) => store.clear_dictations(),
             Self::All(Tab::Conversations) => store.clear_conversations(),
             Self::All(Tab::All) => {
                 store.clear_dictations()?;
-                store.clear_conversations()
+                store.clear_conversations()?;
+                store.clear_translations()
             }
         }
     }
@@ -109,6 +116,7 @@ impl Load {
             Tab::All => store.everything(self.page),
             Tab::Dictations => store.dictations(self.page),
             Tab::Conversations => store.conversations(self.page),
+            Tab::Translations => store.translations(self.page),
         }
     }
 }
@@ -345,11 +353,19 @@ pub fn neighbors(page: &Page) -> (Option<usize>, Option<usize>) {
 
 /// The name an entry goes by on this tab, next to its time, and the text it is recognised by.
 #[must_use]
-pub fn label(entry: &Entry, tab: Tab) -> (&str, &str) {
+pub fn label(entry: &Entry, tab: Tab) -> (Cow<'_, str>, &str) {
     match &entry.about {
-        About::Dictation(status) if tab == Tab::All => (kind(*status), &entry.text),
-        About::Dictation(status) => (status_word(*status), &entry.text),
-        About::Conversation { title, first } => (title, first),
+        About::Dictation(status) if tab == Tab::All => (kind(*status).into(), &entry.text),
+        About::Dictation(status) => (status_word(*status).into(), &entry.text),
+        About::Conversation { title, first } => (title.into(), first),
+        About::Translation { from, to } => {
+            let from = from.as_deref().map_or("?", languages::name);
+            (
+                format!("{from} → {}", languages::name(to)).into(),
+                // Without the name of its language, which is beside it.
+                entry.text.split_once(": ").map_or("", |(_, text)| text),
+            )
+        }
     }
 }
 
@@ -484,7 +500,7 @@ mod tests {
     /// The number and entries of the page on screen, and the selected entry.
     fn shown(history: &HistoryModel) -> (usize, Vec<i64>, Option<i64>) {
         let number = |id| match id {
-            EntryId::Dictation(id) | EntryId::Conversation(id) => id,
+            EntryId::Dictation(id) | EntryId::Conversation(id) | EntryId::Translation(id) => id,
         };
         let Contents::Page { page, selected } = contents(history) else {
             panic!("no page is shown");
