@@ -1,5 +1,6 @@
 //! The page about translating.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use objc2::MainThreadMarker;
@@ -15,11 +16,20 @@ use crate::services::Choice;
 use crate::settings_model::{
     Action, Feature, SettingsModel, TONES, TranslationAction, TranslationView,
 };
-use crate::ui::components::card::{Card, entry, hint, page, row, section};
-use crate::ui::components::chips::Chips;
+use crate::ui::components::button::IconButton;
+use crate::ui::components::card::{Card, entry, hint, on_card, page, row, section, section_with};
+use crate::ui::components::color::Ink;
 use crate::ui::components::label::Label;
+use crate::ui::components::layout::{add_trailing, line, set_width};
 use crate::ui::components::picker::Picker;
+use crate::ui::components::sortable::{ROW_WIDTH, SortableList};
 use crate::ui::components::switch::Switch;
+use crate::ui::components::tip::Side;
+
+const ROW_HEIGHT: f64 = 36.0;
+/// The size of the symbols in the list.
+const SYMBOL_SIDE: f64 = 24.0;
+const SYMBOL: f64 = 11.0;
 
 /// The controls for the shortcut, the languages, how to translate, and the model.
 pub(super) struct TranslationPage {
@@ -103,7 +113,14 @@ impl TranslationPage {
             &[
                 Label::title(mtm, "Translation").view(),
                 &section(mtm, "", opening.view(), ""),
-                &section(mtm, "Languages", languages.card.view(), ""),
+                &section_with(
+                    mtm,
+                    "Languages",
+                    &[languages.count.view(), languages.add.view()],
+                    &languages.card,
+                    "Offered on both sides, in this order. Drag to change it. At least two are \
+                     needed.",
+                ),
                 &section(mtm, "Translating", translating.view(), ""),
                 &section(
                     mtm,
@@ -152,43 +169,118 @@ impl Page for TranslationPage {
     }
 }
 
-/// The languages to translate between.
+/// The languages to translate between, in the owner's order.
 struct Languages {
-    card: Card,
-    chips: Chips<&'static str>,
-    hint: Label,
+    mtm: MainThreadMarker,
+    card: Retained<NSView>,
+    list: SortableList,
+    rows: Rc<RefCell<Vec<LanguageRow>>>,
+    count: Label,
+    add: Picker<&'static str>,
+    send: Send,
 }
 
 impl Languages {
     fn new(mtm: MainThreadMarker, send: &Send) -> Self {
-        let (adds, removes) = (Rc::clone(send), Rc::clone(send));
-        let chips = Chips::new(
+        let rows = Rc::<RefCell<Vec<LanguageRow>>>::default();
+        let list = SortableList::new(mtm, ROW_HEIGHT, {
+            let (rows, send) = (Rc::downgrade(&rows), Rc::clone(send));
+            move |from, to| {
+                let language = rows
+                    .upgrade()
+                    .and_then(|rows| rows.borrow().get(from).map(|row| row.language.get()));
+                if let Some(language) = language {
+                    send(Action::Translation(TranslationAction::Move {
+                        language,
+                        to,
+                    }));
+                }
+            }
+        });
+        let adds = Rc::clone(send);
+        let add = Picker::adding(mtm, "Add a language", "Add", move |value| {
+            adds(Action::Translation(TranslationAction::Add(value)));
+        });
+        Self {
             mtm,
-            "Add a language",
-            move |value| adds(Action::Translation(TranslationAction::Add(value))),
-            move |value| removes(Action::Translation(TranslationAction::Remove(value))),
-        );
-        let hint = hint(mtm, "");
-        let card = Card::new(mtm, &[&row(mtm, &[chips.view(), hint.view()])]);
-        Self { card, chips, hint }
+            card: on_card(mtm, list.view()),
+            list,
+            rows,
+            count: Label::small(mtm),
+            add,
+            send: Rc::clone(send),
+        }
     }
 
     fn render(&self, shown: &TranslationView, can_change: bool) {
-        let titled = |language: &Choice| (language.label.to_owned(), language.value);
-        self.chips.set(
-            shown.languages.iter().map(titled).collect(),
-            can_change && shown.can_remove,
-            "",
-        );
-        self.chips.offer(
-            shown.more.iter().map(titled).collect(),
-            can_change,
-            MOST_LANGUAGES,
-        );
-        self.hint.set_or_hide(if shown.can_remove {
-            "Offered on both sides, in this order."
-        } else {
-            "Offered on both sides, in this order. At least two are needed."
-        });
+        let mut rows = self.rows.borrow_mut();
+        while rows.len() > shown.languages.len() {
+            rows.pop();
+            self.list.pop();
+        }
+        while rows.len() < shown.languages.len() {
+            let row = LanguageRow::new(self.mtm, &self.send);
+            self.list.push(self.mtm, &row.view);
+            rows.push(row);
+        }
+        for (place, (row, language)) in rows.iter().zip(&shown.languages).enumerate() {
+            row.render(*language, can_change && shown.can_remove);
+            self.list.name_row(place, language.label);
+        }
+        self.list.settle(can_change);
+
+        let count = shown.languages.len();
+        self.count.set(&format!("{count} of {MOST_LANGUAGES}"));
+        let more = shown.more.iter();
+        self.add
+            .offer(more.map(|one| (one.label.to_owned(), one.value)).collect());
+        self.add
+            .view()
+            .setEnabled(can_change && !shown.more.is_empty());
+    }
+}
+
+/// One language in the list.
+struct LanguageRow {
+    view: Retained<NSStackView>,
+    /// The code of the language shown, which the button is about.
+    language: Rc<Cell<&'static str>>,
+    title: Label,
+    remove: IconButton,
+}
+
+impl LanguageRow {
+    fn new(mtm: MainThreadMarker, send: &Send) -> Self {
+        let language = Rc::<Cell<&'static str>>::default();
+        let remove = IconButton::new(mtm, Side::Above, {
+            let (language, send) = (Rc::clone(&language), Rc::clone(send));
+            move || {
+                send(Action::Translation(TranslationAction::Remove(
+                    language.get(),
+                )));
+            }
+        })
+        .sized(SYMBOL_SIDE, SYMBOL_SIDE, SYMBOL);
+        let title = Label::new(mtm, "");
+        let view = line(mtm, &[title.view()]);
+        add_trailing(&view, &[remove.view()]);
+        set_width(&view, ROW_WIDTH);
+        Self {
+            view,
+            language,
+            title,
+            remove,
+        }
+    }
+
+    fn render(&self, language: Choice, can_remove: bool) {
+        if self.language.replace(language.value) != language.value {
+            self.remove.end_tip();
+        }
+        self.title.set(language.label);
+        let label = format!("Remove {}", language.label);
+        let ink = if can_remove { Ink::Plain } else { Ink::Faint };
+        self.remove.set("xmark", &label, "", ink);
+        self.remove.view().setEnabled(can_remove);
     }
 }

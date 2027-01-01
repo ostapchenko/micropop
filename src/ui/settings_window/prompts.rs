@@ -31,6 +31,7 @@ use crate::ui::components::tip::Side;
 const INSTRUCTIONS_HEIGHT: f64 = 170.0;
 /// Leaves room for the button that closes the editor.
 const TITLE_WIDTH: f64 = PAGE_WIDTH - 130.0;
+const ROW_HEIGHT: f64 = 44.0;
 /// The size of the symbols in the list. They are easy to hit, and as large as the text.
 const SYMBOL_SIDE: f64 = 24.0;
 const SYMBOL: f64 = 13.0;
@@ -58,7 +59,7 @@ pub(super) struct PromptsPage {
 impl PromptsPage {
     pub(super) fn new(mtm: MainThreadMarker, send: &Send) -> Self {
         let rows = Rc::<RefCell<Vec<ListRow>>>::default();
-        let list = SortableList::new(mtm, {
+        let list = SortableList::new(mtm, ROW_HEIGHT, {
             let (rows, send) = (Rc::downgrade(&rows), Rc::clone(send));
             move |from, to| {
                 let id = rows

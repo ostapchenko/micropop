@@ -23,6 +23,13 @@ pub enum TranslationAction {
     Add(&'static str),
     /// No longer offer it.
     Remove(&'static str),
+    /// Move a language to another place in the list.
+    Move {
+        /// The language's code.
+        language: &'static str,
+        /// The place it goes to.
+        to: usize,
+    },
     /// Translate while typing, or only on Enter.
     WhileTyping(bool),
     /// Address the reader in this tone.
@@ -91,6 +98,14 @@ impl SettingsModel {
                 let languages = &mut settings.translation.languages;
                 if languages.len() > FEWEST_LANGUAGES {
                     languages.retain(|known| known != code);
+                }
+            }),
+            TranslationAction::Move { language, to } => self.change(|settings| {
+                let languages = &mut settings.translation.languages;
+                let from = languages.iter().position(|known| known == language);
+                if let Some(from) = from.filter(|_| to < languages.len()) {
+                    let moved = languages.remove(from);
+                    languages.insert(to, moved);
                 }
             }),
             TranslationAction::WhileTyping(on) => {
@@ -162,6 +177,20 @@ mod tests {
         act(&mut model, TranslationAction::Add("de"));
         act(&mut model, TranslationAction::Remove("en"));
         assert_eq!(codes(&model), ["es", "de"]);
+    }
+
+    #[test]
+    fn languages_move_within_the_list() {
+        let mut model = opened(true);
+        act(&mut model, TranslationAction::Add("de"));
+        let go = |language, to| TranslationAction::Move { language, to };
+        act(&mut model, go("de", 0));
+        assert_eq!(codes(&model), ["de", "en", "es"]);
+        act(&mut model, go("de", 1));
+        assert_eq!(codes(&model), ["en", "de", "es"]);
+        for nowhere in [go("de", 1), go("de", 3), go("fr", 0)] {
+            assert_eq!(act(&mut model, nowhere), []);
+        }
     }
 
     #[test]

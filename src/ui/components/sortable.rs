@@ -22,8 +22,6 @@ use super::layout::{TopDown, fill, rounded, separator, set_height, set_width};
 use super::motion::is_reduced;
 use super::name;
 
-/// Every row is as high, so that a place is easy to tell from a position.
-const ROW_HEIGHT: f64 = 44.0;
 /// The width of the symbol that says that a row can be dragged, and the space after it.
 const HANDLE: f64 = 16.0;
 const HANDLE_GAP: f64 = 8.0;
@@ -43,6 +41,8 @@ pub(in crate::ui) struct SortableList {
 }
 
 struct List {
+    /// Every row is as high, so that a place is easy to tell from a position.
+    row_height: f64,
     rows: RefCell<Vec<Row>>,
     drag: Cell<Option<Drag>>,
     enabled: Cell<bool>,
@@ -91,7 +91,7 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let handle = NSSize::new(PADDING + HANDLE + HANDLE_GAP, ROW_HEIGHT);
+            let handle = NSSize::new(PADDING + HANDLE + HANDLE_GAP, self.bounds().size.height);
             if self.ivars().upgrade().is_some_and(|list| list.can_move()) {
                 self.addCursorRect_cursor(
                     NSRect::new(NSPoint::ZERO, handle),
@@ -142,9 +142,10 @@ impl RowView {
 }
 
 impl SortableList {
-    /// An empty list. `on_move` takes the place a row had, and the one it was dropped at.
+    /// An empty list with rows of this height. `on_move` takes the place a row had, and the one it was dropped at.
     pub(in crate::ui) fn new(
         mtm: MainThreadMarker,
+        row_height: f64,
         on_move: impl Fn(usize, usize) + 'static,
     ) -> Self {
         let view = TopDown::new(mtm);
@@ -155,6 +156,7 @@ impl SortableList {
             view,
             height,
             list: Rc::new(List {
+                row_height,
                 rows: RefCell::default(),
                 drag: Cell::new(None),
                 enabled: Cell::new(true),
@@ -185,7 +187,7 @@ impl SortableList {
         }
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
         self.view.addSubview(&view);
-        set_height(&view, ROW_HEIGHT);
+        set_height(&view, self.list.row_height);
         let top = view
             .topAnchor()
             .constraintEqualToAnchor(&self.view.topAnchor());
@@ -265,7 +267,7 @@ impl SortableList {
     }
 
     fn resize(&self) {
-        self.height.setConstant(top_of(self.list.len()));
+        self.height.setConstant(self.list.top_of(self.list.len()));
     }
 
     /// Has `VoiceOver` say what is in the row at this place.
@@ -300,6 +302,11 @@ impl List {
         self.rows.borrow().len()
     }
 
+    /// How far from the top of the list a place is.
+    fn top_of(&self, place: usize) -> f64 {
+        rows_above(place) * self.row_height
+    }
+
     fn can_move(&self) -> bool {
         self.enabled.get() && self.len() > 1
     }
@@ -321,10 +328,10 @@ impl List {
 
     fn drag_to(&self, mouse: f64) {
         let Some(drag) = self.drag.get() else { return };
-        let last = top_of(self.len().saturating_sub(1));
-        let top = (top_of(drag.from) + mouse - drag.start).clamp(0.0, last);
+        let last = self.top_of(self.len().saturating_sub(1));
+        let top = (self.top_of(drag.from) + mouse - drag.start).clamp(0.0, last);
         let drag = Drag {
-            to: nearest(top, self.len()),
+            to: nearest(top / self.row_height, self.len()),
             ..drag
         };
         self.drag.set(Some(drag));
@@ -336,7 +343,7 @@ impl List {
         let Some(drag) = self.drag.take() else { return };
         if self.step(drag.from, Some(drag.to)) {
             // The rows stay as they look until what they show follows.
-            self.arrange(Some((drag, top_of(drag.to))));
+            self.arrange(Some((drag, self.top_of(drag.to))));
         } else {
             self.arrange(None);
         }
@@ -365,7 +372,7 @@ impl List {
                 // in a package that Micropop does not use directly.
                 let () = unsafe { msg_send![&*layer, setZPosition: height] };
             }
-            let top = held.map_or(top_of(shown), |(_, top)| top);
+            let top = held.map_or(self.top_of(shown), |(_, top)| top);
             if dragged.is_some() && held.is_none() && !is_reduced() {
                 row.top.animator().setConstant(top);
             } else {
@@ -375,17 +382,16 @@ impl List {
     }
 }
 
-/// How far from the top of the list a place is.
-fn top_of(place: usize) -> f64 {
-    u32::try_from(place).map_or(f64::MAX, f64::from) * ROW_HEIGHT
-}
-
-/// The place that is nearest to this distance from the top.
-fn nearest(top: f64, count: usize) -> usize {
-    let distance = |place: usize| (top_of(place) - top).abs();
+/// The place that is nearest to this many rows from the top.
+fn nearest(rows: f64, count: usize) -> usize {
+    let distance = |place: usize| (rows_above(place) - rows).abs();
     (0..count)
         .min_by(|one, other| distance(*one).total_cmp(&distance(*other)))
         .unwrap_or(0)
+}
+
+fn rows_above(place: usize) -> f64 {
+    u32::try_from(place).map_or(f64::MAX, f64::from)
 }
 
 /// Where the row at `place` is seen while the one at `from` is held over `to`.
@@ -408,7 +414,7 @@ mod tests {
     #[test]
     fn a_dragged_row_goes_to_the_place_it_covers_most() {
         for (rows, place) in [(0.0, 0), (0.4, 0), (0.6, 1), (1.4, 1), (2.0, 2), (9.0, 2)] {
-            assert_eq!(nearest(rows * ROW_HEIGHT, 3), place, "{rows}");
+            assert_eq!(nearest(rows, 3), place, "{rows}");
         }
     }
 

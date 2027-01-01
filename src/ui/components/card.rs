@@ -34,12 +34,24 @@ pub(in crate::ui) fn section(
     card: &NSView,
     explanation: &str,
 ) -> Retained<NSStackView> {
+    section_with(mtm, heading, &[], card, explanation)
+}
+
+/// The same with what can be done about it beside the heading.
+pub(in crate::ui) fn section_with(
+    mtm: MainThreadMarker,
+    heading: &str,
+    actions: &[&NSView],
+    card: &NSView,
+    explanation: &str,
+) -> Retained<NSStackView> {
     let heading_view = Label::heading(mtm, heading);
-    heading_view.view().setHidden(heading.is_empty());
+    let head = spread(mtm, PAGE_WIDTH, &[heading_view.view()], actions);
+    head.setHidden(heading.is_empty());
     let explanation_view = Label::note(mtm, explanation);
     explanation_view.view().setHidden(explanation.is_empty());
     set_width(explanation_view.view(), PAGE_WIDTH);
-    let section = column(mtm, &[heading_view.view(), card, explanation_view.view()]);
+    let section = column(mtm, &[&head, card, explanation_view.view()]);
     section.setSpacing(8.0);
     section
 }

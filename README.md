@@ -127,7 +127,7 @@ Press a prompt's shortcut. The text selected in the app in front is filled in, a
 
 Press Control+Shift+T. The selected text is filled in, or you write, paste or dictate on the left. The translation appears when you pause, and Enter inserts it. Command+S swaps the languages.
 
-Settings > Translation chooses up to 10 languages and the tone, and can turn off translating while you type.
+Settings > Translation chooses up to 10 languages, their order and the tone, and can turn off translating while you type.
 
 ### Known limits
 

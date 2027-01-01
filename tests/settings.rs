@@ -731,14 +731,15 @@ fn the_sidebar_turns_the_pages(mtm: MainThreadMarker) {
 fn the_translation_page_changes_languages_and_how_to_translate(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, TRANSLATION);
     let page = Action::Translation;
-    assert!(settings.shows("2 of 10") && settings.shows("At least two are needed."));
-    assert!(!settings.button("English").isEnabled());
+    assert!(settings.shows("2 of 10"));
+    let english = field_named::<NSButton>(&settings, "Remove English");
+    assert!(!english.isEnabled());
     let add = page(TranslationAction::Add("de"));
     assert_eq!(settings.choose("Add a language", "German"), [add]);
     assert!(settings.shows("3 of 10"));
     let remove = page(TranslationAction::Remove("en"));
-    assert_eq!(settings.click("English"), [remove]);
-    assert!(settings.find_button("English").is_none());
+    assert_eq!(settings.click_icon("Remove English"), [remove]);
+    assert_eq!(sorted_rows(&settings), ["Spanish", "German"]);
 
     let formal = page(TranslationAction::SetTone(Tone::Formal));
     assert_eq!(settings.choose("Tone", "Formal"), [formal]);
@@ -931,11 +932,12 @@ fn another_prompt_brings_its_own_texts_into_the_editor(mtm: MainThreadMarker) {
     assert_eq!(settings.sent(), [], "filling the fields is not an edit");
 }
 
-/// The names of the prompts from top to bottom, as they are seen.
-fn listed_prompts(settings: &Fixture) -> Vec<String> {
+/// The names in the list on the page from top to bottom, as they are seen.
+fn sorted_rows(settings: &Fixture) -> Vec<String> {
     settings.window.layoutIfNeeded();
     let handles = views::<NSImageView>(&settings.window).into_iter();
     let mut named: Vec<_> = handles
+        .filter(|handle| !handle.isHiddenOrHasHiddenAncestor())
         .filter_map(|handle| {
             let label = handle.accessibilityLabel()?.to_string();
             let title = label.strip_prefix("Reorder ")?.to_owned();
@@ -954,48 +956,62 @@ fn mouse(window: &NSWindow, kind: NSEventType, point: NSPoint) -> Retained<NSEve
     .unwrap()
 }
 
+/// Drags the row with this name so far down. The name is as good to drag by as the symbol.
+fn drag(settings: &mut Fixture, name: &str, down: f64) -> Vec<Action> {
+    settings.window.layoutIfNeeded();
+    let label = views::<NSTextField>(&settings.window)
+        .into_iter()
+        .find(|label| {
+            !label.isHiddenOrHasHiddenAncestor() && label.stringValue().to_string() == name
+        })
+        .unwrap();
+    let from = label.convertRect_toView(label.bounds(), None).min();
+    // The view around it is as large as the window.
+    let row = settings.window.contentView().unwrap().hitTest(from);
+    let row = row.unwrap();
+    let to = NSPoint::new(from.x, from.y - down);
+    row.mouseDown(&mouse(&settings.window, NSEventType::LeftMouseDown, from));
+    row.mouseDragged(&mouse(&settings.window, NSEventType::LeftMouseDragged, to));
+    row.mouseUp(&mouse(&settings.window, NSEventType::LeftMouseUp, to));
+    settings.settle()
+}
+
+fn languages_are_dragged_into_another_order(mtm: MainThreadMarker) {
+    let mut settings = on_page(mtm, TRANSLATION);
+    settings.choose("Add a language", "German");
+    assert_eq!(sorted_rows(&settings), ["English", "Spanish", "German"]);
+    let moved = Action::Translation(TranslationAction::Move {
+        language: "de",
+        to: 0,
+    });
+    assert_eq!(drag(&mut settings, "German", -500.0), [moved]);
+    assert_eq!(sorted_rows(&settings), ["German", "English", "Spanish"]);
+}
+
 fn prompts_are_dragged_into_another_order(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
     settings.window.layoutIfNeeded();
-    assert_eq!(
-        listed_prompts(&settings),
-        ["Refine message", "Quick question"]
-    );
+    assert_eq!(sorted_rows(&settings), ["Refine message", "Quick question"]);
 
-    // The name is as good to drag by as the symbol.
-    let label = views::<NSTextField>(&settings.window)
-        .into_iter()
-        .find(|label| label.stringValue().to_string() == "Refine message")
-        .unwrap();
-    let from = label.convertRect_toView(label.bounds(), None).min();
-    let content = settings.window.contentView().unwrap();
-    // The view around it is as large as the window.
-    let row = content.hitTest(from).unwrap();
-    let drag = |settings: &mut Fixture, down: f64| {
-        let to = NSPoint::new(from.x, from.y - down);
-        row.mouseDown(&mouse(&settings.window, NSEventType::LeftMouseDown, from));
-        row.mouseDragged(&mouse(&settings.window, NSEventType::LeftMouseDragged, to));
-        row.mouseUp(&mouse(&settings.window, NSEventType::LeftMouseUp, to));
-        settings.settle()
-    };
-    assert_eq!(drag(&mut settings, 5.0), [], "it falls back");
+    assert_eq!(
+        drag(&mut settings, "Refine message", 5.0),
+        [],
+        "it falls back"
+    );
     let id = settings.model.prompts()[0].id.clone();
     let moved = Action::Prompt(PromptAction::Move { id, to: 1 });
-    assert_eq!(drag(&mut settings, 500.0), [moved]);
-    assert_eq!(
-        listed_prompts(&settings),
-        ["Quick question", "Refine message"]
-    );
+    assert_eq!(drag(&mut settings, "Refine message", 500.0), [moved]);
+    assert_eq!(sorted_rows(&settings), ["Quick question", "Refine message"]);
 }
 
 fn a_prompt_is_deleted_from_the_list_after_a_question(mtm: MainThreadMarker) {
     let mut settings = on_page(mtm, PROMPTS);
     settings.click_icon("Delete Refine message");
     settings.click("Keep It");
-    assert_eq!(listed_prompts(&settings).len(), 2);
+    assert_eq!(sorted_rows(&settings).len(), 2);
     settings.click_icon("Delete Refine message");
     settings.click("Delete This Prompt");
-    assert_eq!(listed_prompts(&settings), ["Quick question"]);
+    assert!(settings.shows("Quick question") && !settings.shows("Refine message"));
 }
 
 fn recording_a_prompt_s_shortcut_takes_the_keys(mtm: MainThreadMarker) {
@@ -1374,6 +1390,7 @@ run_checks![
     another_prompt_brings_its_own_texts_into_the_editor,
     recording_a_prompt_s_shortcut_takes_the_keys,
     prompts_are_dragged_into_another_order,
+    languages_are_dragged_into_another_order,
     a_prompt_is_deleted_from_the_list_after_a_question,
     typing_searches_the_models_and_return_takes_the_highlighted_one,
     leaving_a_search_keeps_the_model_unless_the_name_is_whole_or_new,
